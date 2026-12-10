@@ -1539,6 +1539,38 @@ fn build_tree() -> Arc<KObject> {
         attr_ro(&mdir, "initstate", move || b"built-in\n".to_vec());
     }
 
+    // /sys/module/printk/parameters: `time` is the reference's printk.time
+    // module parameter (0644, reads Y or N); `caller` is the same kind of
+    // switch for the caller block (printk.rs). Both are read at every
+    // print, so a write shows in the next line.
+    let printk = mk_dir(&module, "printk", KType::Module);
+    attr_ro(&printk, "initstate", || b"built-in\n".to_vec());
+    let params = mk_dir(&printk, "parameters", KType::Module);
+    attr_rw(
+        &params,
+        "time",
+        || if crate::printk::printk_time() { b"Y\n".to_vec() } else { b"N\n".to_vec() },
+        |buf| match core::str::from_utf8(buf).ok().and_then(crate::printk::parse_bool) {
+            Some(on) => {
+                crate::printk::set_printk_time(on);
+                0
+            }
+            None => errno::Errno::InvalidArgument.as_neg_i32(),
+        },
+    );
+    attr_rw(
+        &params,
+        "caller",
+        || if crate::printk::printk_caller() { b"Y\n".to_vec() } else { b"N\n".to_vec() },
+        |buf| match core::str::from_utf8(buf).ok().and_then(crate::printk::parse_bool) {
+            Some(on) => {
+                crate::printk::set_printk_caller(on);
+                0
+            }
+            None => errno::Errno::InvalidArgument.as_neg_i32(),
+        },
+    );
+
     // ---------------- /sys/fs, /sys/firmware, /sys/hypervisor ----------
     // /sys/fs needs the standard mountpoint skeleton (selinux, bpf,
     // cgroup, pstore). On Linux with SELinux built in the kernel itself

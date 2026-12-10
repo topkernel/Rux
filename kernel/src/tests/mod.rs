@@ -206,6 +206,8 @@ pub mod kprobe_all;
 #[cfg(feature = "unit-test")]
 pub mod kernel_misc;
 #[cfg(feature = "unit-test")]
+pub mod printk_format;
+#[cfg(feature = "unit-test")]
 pub mod vfs_edges;
 #[cfg(all(feature = "unit-test", feature = "riscv64"))]
 pub mod syscall_dispatch_probe;
@@ -1038,6 +1040,10 @@ pub fn run_all_tests() {
     // ===== Dark-file sweep (io_uring/module/trace/perf/debug/net-checksum/
     // condvar/panic-policy) — kernel/src/tests/kernel_misc.rs.
     kernel_misc::test_kernel_misc();
+
+    // The kernel log's line format (tests/printk_format.rs): the prefix
+    // before every line, the line split of a record, the parameter values.
+    printk_format::test_printk_format();
 
     // Futex machinery drives (tests/futex_mach_drives.rs): the pure
     // decode/timeout/error-arm surface of sync/futex.rs.

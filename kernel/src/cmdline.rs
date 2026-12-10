@@ -665,6 +665,21 @@ fn install(cmdline: &'static str) {
             crate::printk::set_kmsg_console_mode(m);
         }
     }
+
+    // `printk.time=<bool>` (the reference's `printk_time`, on by default)
+    // and `printk.caller=<bool>` (the caller block, printk.rs). Applied
+    // here so the first boot lines already carry the chosen form.
+    let switches: [(&str, fn(bool)); 2] = [
+        ("printk.time", crate::printk::set_printk_time),
+        ("printk.caller", crate::printk::set_printk_caller),
+    ];
+    for (key, set) in switches {
+        if let Some(value) = get_param(key) {
+            if let Some(on) = crate::printk::parse_bool(value.as_str()) {
+                set(on);
+            }
+        }
+    }
 }
 
 /// Get command line argument string (returns static reference to avoid allocation)

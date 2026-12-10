@@ -12,6 +12,22 @@
 //! ring's raw slot edges, the Sync declaration of its UnsafeCell
 //! holder and the global-logger install live in the root audited
 //! file `crate::boot_edges` (INV-PRINTK-RING-1 / INV-PRINTK-LOGGER-1).
+//!
+//! Line format (the reference's `printk.c`, `info_print_prefix()` and
+//! `record_print_text()`): every line of a record carries the prefix,
+//! and a record whose text does not end in a newline gets one.
+//!
+//! ```text
+//! console              [    5.123456] text
+//! syslog(2), /proc/kmsg <6>[    5.123456] text
+//! /dev/kmsg            6,123,5123456,-;text
+//! ```
+//!
+//! `printk.time=0` drops the timestamp; `printk.caller=1` adds the
+//! caller block after it — `[    T1]` for a task (the thread id),
+//! `[   C0]` from an interrupt context (the CPU) — which the reference
+//! builds in with CONFIG_PRINTK_CALLER. `/dev/kmsg` keeps its
+//! record-per-line header: it is what the log daemons parse.
 
 #![forbid(unsafe_code)]
 
@@ -47,7 +63,7 @@ pub mod loglevel {
 /// Maximum text payload per record (bytes).
 const RECORD_TEXT_SIZE: usize = 256;
 
-/// Record metadata size: level(1) + pid(4) + text_len(2) + seq(8) + timestamp(8) = 24 bytes.
+/// Record metadata size: level(1) + caller_id(4) + text_len(2) + seq(8) + timestamp(8) = 24 bytes.
 const RECORD_META_SIZE: usize = 24;
 
 /// Total size of one record (metadata + text).
@@ -61,12 +77,12 @@ const RING_BUFFER_CAPACITY: usize = crate::config::PRINTK_RING_BUFFER_SIZE / REC
 pub(crate) struct LogRecord {
     /// Log level (0-7).
     level: u8,
-    /// CPU ID that generated this message.
-    cpu_id: u16,
     /// Padding for alignment.
     _pad: u8,
-    /// PID of the process that generated this message.
-    pid: u32,
+    /// The reference's `caller_id`: the thread id of the task that
+    /// printed, or `0x80000000 | cpu` when the line comes from an
+    /// interrupt context.
+    caller_id: u32,
     /// Length of valid text in `text` (0..RECORD_TEXT_SIZE).
     text_len: u16,
     /// Monotonically increasing sequence number (plain data — only
@@ -93,9 +109,8 @@ impl LogRecord {
     const fn empty() -> Self {
         Self {
             level: 0,
-            cpu_id: 0,
             _pad: 0,
-            pid: 0,
+            caller_id: 0,
             text_len: 0,
             seq: 0,
             timestamp: 0,
@@ -185,6 +200,62 @@ static CONSOLE_LOGLEVEL: AtomicU8 = AtomicU8::new(loglevel::DEFAULT_CONSOLE_LOGL
 
 /// Set during boot after printk is ready.
 static PRINTK_INITIALIZED: AtomicBool = AtomicBool::new(false);
+
+/// `printk.time`: every console and syslog line starts with the record's
+/// timestamp (the reference's `printk_time`, on by default).
+static PRINTK_TIME: AtomicBool = AtomicBool::new(true);
+
+/// `printk.caller`: the caller block follows the timestamp. The reference
+/// builds this in with CONFIG_PRINTK_CALLER; here it is a boot parameter
+/// and a sysfs file. Off by default, as in the reference's defconfigs.
+static PRINTK_CALLER: AtomicBool = AtomicBool::new(false);
+
+/// The reference's `kstrtobool()` as the printk parameters use it:
+/// 1/y/yes/on/enabled and 0/n/no/off/disabled, either case. `None` for
+/// anything else.
+pub(crate) fn parse_bool(s: &str) -> Option<bool> {
+    let s = s.trim();
+    let words: [(&[&str], bool); 2] = [
+        (&["1", "y", "yes", "on", "enabled"], true),
+        (&["0", "n", "no", "off", "disabled"], false),
+    ];
+    for (spellings, value) in words {
+        if spellings.iter().any(|w| s.eq_ignore_ascii_case(w)) {
+            return Some(value);
+        }
+    }
+    None
+}
+
+/// Set `printk.time`.
+pub fn set_printk_time(on: bool) {
+    PRINTK_TIME.store(on, Ordering::Relaxed);
+}
+
+/// Is `printk.time` on?
+pub fn printk_time() -> bool {
+    PRINTK_TIME.load(Ordering::Relaxed)
+}
+
+/// Set `printk.caller`.
+pub fn set_printk_caller(on: bool) {
+    PRINTK_CALLER.store(on, Ordering::Relaxed);
+}
+
+/// Is `printk.caller` on?
+pub fn printk_caller() -> bool {
+    PRINTK_CALLER.load(Ordering::Relaxed)
+}
+
+/// The reference's `printk_caller_id()`: the thread id in task context,
+/// `0x80000000 | cpu` from an interrupt.
+fn printk_caller_id() -> u32 {
+    if crate::interrupt::preempt::in_interrupt() {
+        0x8000_0000 | crate::arch::cpu_id() as u32
+    } else {
+        crate::sched::current().map(|t| t.pid() as u32).unwrap_or(0)
+    }
+}
 
 /// Re-entrancy guard to prevent recursive printk. PER-CPU (review批次8):
 /// a single global flag meant a printk running on CPU A silently dropped
@@ -331,16 +402,20 @@ fn printk_ring_always_ex(level: u8, args: fmt::Arguments, echo_console: bool) {
         crate::trace::trace_console(&buf[..tlen]);
     }
 
+    // One timestamp and one caller id for the ring record and its
+    // console line.
+    let timestamp = crate::arch::cpu::read_time();
+    let caller_id = printk_caller_id();
+
     // Write to ring buffer (if initialized)
     if PRINTK_INITIALIZED.load(Ordering::Relaxed) {
-        let timestamp = crate::arch::cpu::read_time();
-        write_to_ring_buffer(level, &buf[..text_len], timestamp);
+        write_to_ring_buffer(level, &buf[..text_len], timestamp, caller_id);
     }
 
     // Console emit (level gated here: printk() pre-filtered already,
     // printk_ring_always callers pass user-chosen levels).
     if echo_console && level <= CONSOLE_LOGLEVEL.load(Ordering::Relaxed) {
-        emit_to_console(&buf[..text_len]);
+        emit_to_console(&buf[..text_len], timestamp, caller_id);
     }
 }
 
@@ -359,7 +434,7 @@ pub fn ring_stash_console(bytes: &[u8]) {
     };
     if PRINTK_INITIALIZED.load(Ordering::Relaxed) {
         let timestamp = crate::arch::cpu::read_time();
-        write_to_ring_buffer(loglevel::KERN_INFO, bytes, timestamp);
+        write_to_ring_buffer(loglevel::KERN_INFO, bytes, timestamp, printk_caller_id());
     }
 }
 
@@ -459,36 +534,70 @@ fn acquire_emit_lock() -> bool {
 
 /// Console (UART) emission path for printk records.
 ///
+/// Emit one record to the console UART: the console prefix before every
+/// line of `text`, each line newline-terminated.
+///
 /// Uses the LOCK-FREE MMIO writer (putchar_no_lock), never the UART
 /// spinlock: printk can run with arbitrary locks held or in IRQ context.
 /// Re-entrancy is already excluded by the IN_PRINTK guard in the callers.
-fn emit_to_console(text: &[u8]) {
+fn emit_to_console(text: &[u8], timestamp: u64, caller_id: u32) {
     if !acquire_emit_lock() {
         CONSOLE_EMIT_SKIPPED.fetch_add(1, Ordering::Relaxed);
         return; // record is in the ring buffer; console line skipped
     }
-    // Leg-54 item C: one batched TX pass per record (CR expansion into a
-    // stack buffer, then Uart::puts_batch — one THRE poll + one string-IO
-    // per 16 bytes instead of two exits per byte).
-    let mut buf = [0u8; RECORD_TEXT_SIZE * 2];
-    let mut n = 0usize;
-    for &b in text {
-        if b == b'\n' {
-            if n < buf.len() {
-                buf[n] = b'\r';
-                n += 1;
-            }
+    let mut prefix = [0u8; PRINTK_PREFIX_MAX];
+    let plen = print_prefix(&mut prefix, 0, false, timestamp, caller_id);
+    let mut out = ConsoleOut { buf: [0; CONSOLE_OUT_SIZE], len: 0, total: 0 };
+    out.record(&prefix[..plen], text);
+    out.flush();
+    crate::debug::syscost::note_printk_con(out.total); // syscost probe
+    CONSOLE_EMIT_LOCK.store(false, Ordering::Release);
+}
+
+/// Size of the console emission scratch (`ConsoleOut`).
+const CONSOLE_OUT_SIZE: usize = 256;
+
+/// Console emission scratch: the record's bytes are staged here with the
+/// newline-to-CRLF expansion and handed to the UART in 256-byte passes,
+/// so a record costs one UART pass per 256 bytes whatever its line count
+/// (one THRE poll + one string-IO per 16 bytes inside a pass).
+struct ConsoleOut {
+    buf: [u8; CONSOLE_OUT_SIZE],
+    len: usize,
+    total: usize,
+}
+
+impl ConsoleOut {
+    fn put(&mut self, b: u8) {
+        if self.len == self.buf.len() {
+            self.flush();
         }
-        if n < buf.len() {
-            buf[n] = b;
-            n += 1;
+        self.buf[self.len] = b;
+        self.len += 1;
+        self.total += 1;
+    }
+
+    fn bytes(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            if b == b'\n' {
+                self.put(b'\r');
+            }
+            self.put(b);
         }
     }
-    let uart = crate::console::Uart::new();
-    uart.puts_batch(&buf[..n]);
-    let emitted = n; // syscost probe
-    crate::debug::syscost::note_printk_con(emitted); // syscost probe
-    CONSOLE_EMIT_LOCK.store(false, Ordering::Release);
+
+    /// The record as the console shows it (`for_each_prefixed_line` in
+    /// UART form).
+    fn record(&mut self, prefix: &[u8], text: &[u8]) {
+        for_each_prefixed_line(prefix, text, |bytes| self.bytes(bytes));
+    }
+
+    fn flush(&mut self) {
+        if self.len > 0 {
+            crate::console::Uart::new().puts_batch(&self.buf[..self.len]);
+            self.len = 0;
+        }
+    }
 }
 
 /// Bounded best-effort acquire of the console emit lock for diagnostic
@@ -596,10 +705,14 @@ fn printk_bytes(level: u8, text: &[u8]) {
         return;
     }
 
+    // One timestamp and one caller id for the ring record and its
+    // console line.
+    let timestamp = crate::arch::cpu::read_time();
+    let caller_id = printk_caller_id();
+
     // Write to ring buffer (if initialized)
     if PRINTK_INITIALIZED.load(Ordering::Relaxed) {
-        let timestamp = crate::arch::cpu::read_time();
-        write_to_ring_buffer(level, text, timestamp);
+        write_to_ring_buffer(level, text, timestamp, caller_id);
     }
 
     // Console emit (level filter already passed above).
@@ -642,7 +755,7 @@ fn printk_bytes(level: u8, text: &[u8]) {
     // preempt_count!=0 || IRQs-off || grq_held_here) is deleted with
     // the arm; re-land it only behind a drain that keeps up with the
     // storm and drains off the tick's IF=0 window.
-    emit_to_console(text);
+    emit_to_console(text, timestamp, caller_id);
 }
 
 /// A console line is waiting to be emitted by the drain (set by printk
@@ -704,7 +817,7 @@ pub fn console_drain_pending(budget: usize) -> usize {
         }
         if rec.level <= CONSOLE_LOGLEVEL.load(Ordering::Relaxed) {
             let tl = rec_text_len(rec);
-            emit_to_console(&rec.text[..tl]);
+            emit_to_console(&rec.text[..tl], rec.timestamp, rec.caller_id);
         }
         CONSOLE_DRAIN_SEQ.store(d + 1, Ordering::Release);
         emitted += 1;
@@ -714,12 +827,8 @@ pub fn console_drain_pending(budget: usize) -> usize {
 
 // ==================== Ring Buffer Write ====================
 
-fn write_to_ring_buffer(level: u8, text: &[u8], timestamp: u64) {
+fn write_to_ring_buffer(level: u8, text: &[u8], timestamp: u64, caller_id: u32) {
     crate::debug::syscost::note_printk_ring(text.len()); // syscost probe
-    let pid = crate::process::current_pid() as u32;
-    // Real CPU id (review批次8: hard-coded 0 attributed every message to
-    // CPU 0, hiding cross-CPU issues in the logs).
-    let cpu_id: u16 = (crate::arch::cpu_id() as u16).min(u16::MAX);
 
     // LOCK-FREE writer (Rule 2, grq-lock-1st): one fetch_add reserves a
     // sequence (and with it a slot — distinct sequences map to distinct
@@ -739,8 +848,7 @@ fn write_to_ring_buffer(level: u8, text: &[u8], timestamp: u64) {
     rec.pub_seq.store(0, Ordering::Relaxed);
     core::sync::atomic::fence(Ordering::Release);
     rec.level = level;
-    rec.pid = pid;
-    rec.cpu_id = cpu_id;
+    rec.caller_id = caller_id;
     rec.timestamp = timestamp;
     rec.seq = seq;
     let copy_len = text.len().min(RECORD_TEXT_SIZE);
@@ -916,224 +1024,152 @@ pub fn sys_syslog(args: [u64; 6]) -> i64 {
 
 // ==================== syslog Read Helpers ====================
 
-/// Maximum length of a formatted record header (human-readable, for /proc/kmsg).
-/// Format: `[    0.000000] info: pid(1) cpu(0): `
-const MAX_HEADER_LEN: usize = 52;
+// ==================== Record prefix ====================
 
-/// Maximum length of syslog-format header.
-/// Format: `<6>[    0.000000] pid(12345) cpu(3): ` — ~40 bytes max.
-const SYSLOG_HEADER_LEN: usize = 48;
+/// The largest prefix `print_prefix` writes: `<7>`, `[SSSSS.UUUUUU]`,
+/// the caller block and the separating space.
+pub const PRINTK_PREFIX_MAX: usize = 48;
 
-/// Format a syslog-format record header for syslog(2) reads.
-///
-/// Format: `<level>[SSSSSS.MMMMMM] pid(N) cpu(M): `
-fn format_syslog_header(buf: &mut [u8; SYSLOG_HEADER_LEN], level: u8, timestamp: u64, pid: u32, cpu_id: u16) -> usize {
-    let secs = timestamp / crate::config::TIMER_CLOCK_FREQ_HZ;
-    let frac_us = ((timestamp % crate::config::TIMER_CLOCK_FREQ_HZ) * 1_000_000) / crate::config::TIMER_CLOCK_FREQ_HZ;
-    let mut pos = 0;
-
-    // "<level>"
-    buf[pos] = b'<';
-    pos += 1;
-    buf[pos] = b'0' + level;
-    pos += 1;
-    buf[pos] = b'>';
-    pos += 1;
-
-    // "[SSSSSS.MMMMMM]"
-    buf[pos] = b'[';
-    pos += 1;
-    let mut sec_buf = [b' '; 6];
-    let mut s = secs;
-    let mut digits = 0usize;
-    if s == 0 {
-        sec_buf[5] = b'0';
-    } else {
-        while s > 0 && digits < 6 {
-            sec_buf[5 - digits] = b'0' + (s % 10) as u8;
-            s /= 10;
-            digits += 1;
+/// Write `v` as decimal at `buf[at..]`, right-aligned in `width` (longer
+/// when the digits need it); `zero` pads with '0' instead of ' ' — the
+/// reference prints the timestamp as `[%5lu.%06lu]`. Returns the offset
+/// after the number.
+fn put_u64(buf: &mut [u8], at: usize, mut v: u64, width: usize, zero: bool) -> usize {
+    let mut digits = [0u8; 20];
+    let mut n = 0usize;
+    loop {
+        digits[n] = b'0' + (v % 10) as u8;
+        n += 1;
+        v /= 10;
+        if v == 0 {
+            break;
         }
     }
-    buf[pos..pos + 6].copy_from_slice(&sec_buf);
-    pos += 6;
-    buf[pos] = b'.';
-    pos += 1;
-    let mut us_buf = [b'0'; 6];
-    let mut u = frac_us.min(999999);
-    let mut udigits = 0usize;
-    if u > 0 {
-        while u > 0 && udigits < 6 {
-            us_buf[5 - udigits] = b'0' + (u % 10) as u8;
-            u /= 10;
-            udigits += 1;
-        }
-    }
-    buf[pos..pos + 6].copy_from_slice(&us_buf);
-    pos += 6;
-    buf[pos] = b']';
-    pos += 1;
-    buf[pos] = b' ';
-    pos += 1;
-
-    // "pid(N) "
-    buf[pos..pos + 4].copy_from_slice(b"pid(");
-    pos += 4;
-    let mut pid_buf = [0u8; 10];
-    let mut pdigits = 0usize;
-    let mut p = pid as usize;
-    if p == 0 {
-        pid_buf[0] = b'0';
-        pdigits = 1;
-    } else {
-        while p > 0 && pdigits < 10 {
-            pid_buf[9 - pdigits] = b'0' + (p % 10) as u8;
-            p /= 10;
-            pdigits += 1;
-        }
-    }
-    buf[pos..pos + pdigits].copy_from_slice(&pid_buf[10 - pdigits..]);
-    pos += pdigits;
-    buf[pos..pos + 2].copy_from_slice(b") ");
-    pos += 2;
-
-    // "cpu(M): "
-    buf[pos..pos + 4].copy_from_slice(b"cpu(");
-    pos += 4;
-    let mut cpu_buf = [0u8; 4];
-    let mut cdigits = 0usize;
-    let mut c = cpu_id as usize;
-    if c == 0 {
-        cpu_buf[0] = b'0';
-        cdigits = 1;
-    } else {
-        while c > 0 && cdigits < 4 {
-            cpu_buf[3 - cdigits] = b'0' + (c % 10) as u8;
-            c /= 10;
-            cdigits += 1;
-        }
-    }
-    buf[pos..pos + cdigits].copy_from_slice(&cpu_buf[4 - cdigits..]);
-    pos += cdigits;
-    buf[pos..pos + 3].copy_from_slice(b"): ");
-    pos += 3;
-
-    pos
+    digits[..n].reverse();
+    let pad = width.saturating_sub(n);
+    buf[at..at + pad].fill(if zero { b'0' } else { b' ' });
+    let start = at + pad;
+    buf[start..start + n].copy_from_slice(&digits[..n]);
+    start + n
 }
 
-/// Format a record header into a buffer, return bytes written.
+/// The prefix the reference's `info_print_prefix()` puts before every
+/// line of a record:
 ///
-/// Format: `[SSSSSS.MMMMMMM] level_name: pid(N) cpu(M): `
-/// Timestamp is seconds from boot (cycles / TIMER_CLOCK_FREQ_HZ).
-fn format_record_header(buf: &mut [u8; MAX_HEADER_LEN], level: u8, pid: u32, cpu_id: u16, timestamp: u64) -> usize {
-    // Convert cycles to seconds (TIMER_FREQ = 10MHz)
-    let secs = timestamp / crate::config::TIMER_CLOCK_FREQ_HZ;
-    let frac_us = ((timestamp % crate::config::TIMER_CLOCK_FREQ_HZ) * 1_000_000) / crate::config::TIMER_CLOCK_FREQ_HZ;
-
-    // Level name
-    let name: &[u8] = match level {
-        0 => b"emerg",
-        1 => b"alert",
-        2 => b"crit",
-        3 => b"err",
-        4 => b"warn",
-        5 => b"notice",
-        6 => b"info",
-        7 => b"debug",
-        _ => b"unknown",
-    };
-
-    let mut pos = 0;
-
-    // Write "[SSSSSS.MMMMMM] " (dmesg-style timestamp)
-    buf[pos] = b'[';
-    pos += 1;
-    // Format seconds as right-aligned in 6 chars (e.g. "     0" or "  1234")
-    let mut sec_buf = [b' '; 6];
-    let mut s = secs;
-    let mut digits = 0usize;
-    if s == 0 {
-        sec_buf[5] = b'0';
-    } else {
-        while s > 0 && digits < 6 {
-            sec_buf[5 - digits] = b'0' + (s % 10) as u8;
-            s /= 10;
+/// * `<level>` when `syslog` (the syslog(2) and /proc/kmsg readers);
+/// * `[SSSSS.UUUUUU]` — seconds since boot, 5 wide, and microseconds,
+///   6 digits — while `printk.time` is on;
+/// * `[    T1]` / `[    C0]` — the caller, 6 wide — while `printk.caller`
+///   is on;
+/// * one space when anything was written.
+///
+/// Returns the length written.
+pub(crate) fn print_prefix(
+    buf: &mut [u8; PRINTK_PREFIX_MAX],
+    level: u8,
+    syslog: bool,
+    timestamp: u64,
+    caller_id: u32,
+) -> usize {
+    let mut at = 0usize;
+    if syslog {
+        buf[at..at + 3].copy_from_slice(b"<0>");
+        buf[at + 1] = b'0' + level.min(9);
+        at += 3;
+    }
+    if PRINTK_TIME.load(Ordering::Relaxed) {
+        let hz = crate::config::TIMER_CLOCK_FREQ_HZ;
+        buf[at] = b'[';
+        at = put_u64(buf, at + 1, timestamp / hz, 5, false);
+        buf[at] = b'.';
+        at = put_u64(buf, at + 1, (timestamp % hz) * 1_000_000 / hz, 6, true);
+        buf[at] = b']';
+        at += 1;
+    }
+    if PRINTK_CALLER.load(Ordering::Relaxed) {
+        let num = u64::from(caller_id & 0x7fff_ffff);
+        let mut digits = 1usize;
+        let mut t = num;
+        while t >= 10 {
+            t /= 10;
             digits += 1;
         }
+        buf[at] = b'[';
+        at += 1;
+        let pad = 5usize.saturating_sub(digits);
+        buf[at..at + pad].fill(b' ');
+        at += pad;
+        buf[at] = if caller_id & 0x8000_0000 != 0 { b'C' } else { b'T' };
+        at = put_u64(buf, at + 1, num, 1, false);
+        buf[at] = b']';
+        at += 1;
     }
-    buf[pos..pos + 6].copy_from_slice(&sec_buf);
-    pos += 6;
-    buf[pos] = b'.';
-    pos += 1;
-    // Format fractional microseconds as 6 digits
-    let mut us_buf = [b'0'; 6];
-    let mut u = frac_us.min(999999);
-    let mut udigits = 0usize;
-    if u == 0 {
-        // already all zeros
+    if at != 0 {
+        buf[at] = b' ';
+        at += 1;
+    }
+    at
+}
+
+/// Hand `out` the pieces of one record as the reference prints it
+/// (`record_print_text()`): the prefix, the line, a newline — for every
+/// line of `text`.
+///
+/// The reference strips a record's ONE trailing newline when the text is
+/// stored (`printk_sprint`) and adds it back per line here; the ring in
+/// this kernel keeps the newline on the record (`printk_ln` adds it), so
+/// the same one newline is stripped here instead — that is what keeps a
+/// one-line record from growing a second, empty prefixed line.
+fn for_each_prefixed_line(prefix: &[u8], text: &[u8], mut out: impl FnMut(&[u8])) {
+    let text = if let Some((&b'\n', head)) = text.split_last() {
+        head
     } else {
-        while u > 0 && udigits < 6 {
-            us_buf[5 - udigits] = b'0' + (u % 10) as u8;
-            u /= 10;
-            udigits += 1;
+        text
+    };
+    let mut rest = text;
+    loop {
+        let nl = rest.iter().position(|&b| b == b'\n');
+        let line = match nl {
+            Some(i) => &rest[..i],
+            None => rest,
+        };
+        out(prefix);
+        out(line);
+        out(b"\n");
+        match nl {
+            Some(i) => rest = &rest[i + 1..],
+            None => break,
         }
     }
-    buf[pos..pos + 6].copy_from_slice(&us_buf);
-    pos += 6;
-    buf[pos] = b']';
-    pos += 1;
-    buf[pos] = b' ';
-    pos += 1;
+}
 
-    // Write "level: "
-    buf[pos..pos + name.len()].copy_from_slice(name);
-    pos += name.len();
-    buf[pos..pos + 2].copy_from_slice(b": ");
-    pos += 2;
+/// `for_each_prefixed_line` into `dst`. Returns the bytes written and
+/// whether all of it fit; what does not fit is cut, not reported.
+pub(crate) fn copy_prefixed(dst: &mut [u8], prefix: &[u8], text: &[u8]) -> (usize, bool) {
+    let mut at = 0usize;
+    let mut fits = true;
+    for_each_prefixed_line(prefix, text, |bytes| {
+        let n = bytes.len().min(dst.len() - at);
+        dst[at..at + n].copy_from_slice(&bytes[..n]);
+        fits &= n == bytes.len();
+        at += n;
+    });
+    (at, fits)
+}
 
-    // Write "pid(N): " — manual integer formatting
-    buf[pos..pos + 4].copy_from_slice(b"pid(");
-    pos += 4;
-    let mut pid_buf = [0u8; 10];
-    let mut pdigits = 0usize;
-    let mut p = pid as usize;
-    if p == 0 {
-        pid_buf[0] = b'0';
-        pdigits = 1;
+/// The number of bytes `copy_prefixed` writes for `text` behind a prefix
+/// of `prefix_len` bytes. One trailing newline is stripped (see
+/// `for_each_prefixed_line`); every remaining newline only SEPARATES
+/// lines, it is not written.
+pub(crate) fn prefixed_len(prefix_len: usize, text: &[u8]) -> usize {
+    let stripped = if let Some((&b'\n', head)) = text.split_last() {
+        head
     } else {
-        while p > 0 && pdigits < 10 {
-            pid_buf[9 - pdigits] = b'0' + (p % 10) as u8;
-            p /= 10;
-            pdigits += 1;
-        }
-    }
-    buf[pos..pos + pdigits].copy_from_slice(&pid_buf[10 - pdigits..]);
-    pos += pdigits;
-    buf[pos..pos + 2].copy_from_slice(b") ");
-    pos += 2;
-
-    // Write "cpu(M): "
-    buf[pos..pos + 4].copy_from_slice(b"cpu(");
-    pos += 4;
-    let mut cpu_buf = [0u8; 4];
-    let mut cdigits = 0usize;
-    let mut c = cpu_id as usize;
-    if c == 0 {
-        cpu_buf[0] = b'0';
-        cdigits = 1;
-    } else {
-        while c > 0 && cdigits < 4 {
-            cpu_buf[3 - cdigits] = b'0' + (c % 10) as u8;
-            c /= 10;
-            cdigits += 1;
-        }
-    }
-    buf[pos..pos + cdigits].copy_from_slice(&cpu_buf[4 - cdigits..]);
-    pos += cdigits;
-    buf[pos..pos + 3].copy_from_slice(b"): ");
-    pos += 3;
-
-    pos
+        text
+    };
+    let separators = stripped.iter().filter(|&&b| b == b'\n').count();
+    let lines = separators + 1;
+    stripped.len() - separators + lines * (prefix_len + 1)
 }
 
 /// Read records sequentially from where the last read left off.
@@ -1169,7 +1205,7 @@ fn syslog_read_sequential(bufp: *mut u8, maxlen: usize) -> i64 {
             (0usize, read_seq)
         } else {
             let mut offset = 0usize;
-            let mut header_buf = [0u8; SYSLOG_HEADER_LEN];
+            let mut prefix = [0u8; PRINTK_PREFIX_MAX];
 
             // Iterate through all slots, find records with seq >= read_seq
             for i in 0..RING_BUFFER_CAPACITY {
@@ -1179,24 +1215,14 @@ fn syslog_read_sequential(bufp: *mut u8, maxlen: usize) -> i64 {
                     continue;
                 }
 
-                // Format: <level>[timestamp] pid(N) cpu(M): text\n
-                let header_len = format_syslog_header(&mut header_buf, record.level, record.timestamp, record.pid, record.cpu_id);
+                // Format: <level>[SSSSS.UUUUUU] text\n
+                let plen = print_prefix(&mut prefix, record.level, true, record.timestamp, record.caller_id);
                 let text_bytes = &record.text[..rec_text_len(record)];
-                let trailing_nl = text_bytes.last() == Some(&b'\n');
-                let needed = header_len + text_bytes.len() + if trailing_nl { 0 } else { 1 };
-
-                if offset + needed > maxlen {
+                let (n, fits) = copy_prefixed(&mut kbuf[offset..], &prefix[..plen], text_bytes);
+                if !fits {
                     break;
                 }
-
-                kbuf[offset..offset + header_len].copy_from_slice(&header_buf[..header_len]);
-                offset += header_len;
-                kbuf[offset..offset + text_bytes.len()].copy_from_slice(text_bytes);
-                offset += text_bytes.len();
-                if !trailing_nl {
-                    kbuf[offset] = b'\n';
-                    offset += 1;
-                }
+                offset += n;
             }
 
             (offset, next_seq)
@@ -1243,7 +1269,7 @@ fn syslog_read_all(bufp: *mut u8, maxlen: usize, clear: bool) -> i64 {
             0usize
         } else {
             let mut offset = 0usize;
-            let mut header_buf = [0u8; SYSLOG_HEADER_LEN];
+            let mut prefix = [0u8; PRINTK_PREFIX_MAX];
             let write_idx = next_seq as usize % RING_BUFFER_CAPACITY;
 
             // Read records from oldest to newest.
@@ -1257,24 +1283,14 @@ fn syslog_read_all(bufp: *mut u8, maxlen: usize, clear: bool) -> i64 {
                     continue;
                 }
 
-                // Format: <level>[timestamp] pid(N) cpu(M): text\n
-                let header_len = format_syslog_header(&mut header_buf, record.level, record.timestamp, record.pid, record.cpu_id);
+                // Format: <level>[SSSSS.UUUUUU] text\n
+                let plen = print_prefix(&mut prefix, record.level, true, record.timestamp, record.caller_id);
                 let text_bytes = &record.text[..rec_text_len(record)];
-                let trailing_nl = text_bytes.last() == Some(&b'\n');
-                let needed = header_len + text_bytes.len() + if trailing_nl { 0 } else { 1 };
-
-                if offset + needed > maxlen {
+                let (n, fits) = copy_prefixed(&mut kbuf[offset..], &prefix[..plen], text_bytes);
+                if !fits {
                     break;
                 }
-
-                kbuf[offset..offset + header_len].copy_from_slice(&header_buf[..header_len]);
-                offset += header_len;
-                kbuf[offset..offset + text_bytes.len()].copy_from_slice(text_bytes);
-                offset += text_bytes.len();
-                if !trailing_nl {
-                    kbuf[offset] = b'\n';
-                    offset += 1;
-                }
+                offset += n;
             }
 
             if clear {
@@ -1355,6 +1371,7 @@ pub fn ring_tail_into(dst: &mut [u8]) -> usize {
     let mut first = ring_next;
     let mut used = 0usize;
     let mut seq = ring_next;
+    let mut prefix = [0u8; PRINTK_PREFIX_MAX];
     while seq > oldest_kept {
         seq -= 1;
         let idx = (seq % RING_BUFFER_CAPACITY as u64) as usize;
@@ -1362,7 +1379,8 @@ pub fn ring_tail_into(dst: &mut [u8]) -> usize {
         if record.pub_seq.load(Ordering::Acquire) != seq + 1 {
             continue;
         }
-        let cost = record.text_len as usize + SYSLOG_HEADER_LEN + 1;
+        let plen = print_prefix(&mut prefix, record.level, true, record.timestamp, record.caller_id);
+        let cost = prefixed_len(plen, &record.text[..rec_text_len(record)]);
         if used + cost > dst.len() {
             break;
         }
@@ -1371,26 +1389,15 @@ pub fn ring_tail_into(dst: &mut [u8]) -> usize {
     }
 
     // Pass 2: emit oldest-first.
-    let mut header_buf = [0u8; SYSLOG_HEADER_LEN];
     for seq in first..ring_next {
         let idx = (seq % RING_BUFFER_CAPACITY as u64) as usize;
         let record = ring_rec(idx as u64);
         if record.pub_seq.load(Ordering::Acquire) != seq + 1 {
             continue;
         }
-        let hlen = format_syslog_header(
-            &mut header_buf,
-            record.level,
-            record.timestamp,
-            record.pid,
-            record.cpu_id,
-        );
-        push(dst, &mut at, &header_buf[..hlen]);
-        push(dst, &mut at, &record.text[..rec_text_len(record)]);
-        // One record per line, the ring_tail convention.
-        if at == 0 || dst[at - 1] != b'\n' {
-            push(dst, &mut at, b"\n");
-        }
+        let plen = print_prefix(&mut prefix, record.level, true, record.timestamp, record.caller_id);
+        let (n, _) = copy_prefixed(&mut dst[at..], &prefix[..plen], &record.text[..rec_text_len(record)]);
+        at += n;
         if at == dst.len() {
             break;
         }
@@ -1400,8 +1407,12 @@ pub fn ring_tail_into(dst: &mut [u8]) -> usize {
 
 // ==================== ProcFS /dev/kmsg Support ====================
 
-/// Generate kmsg content for /proc/kmsg.
-/// Format: "<level>text\n" per record, matching dmesg expected format.
+/// The ring as the console shows it, oldest first.
+///
+/// /proc/kmsg is created with this function as its generator so the
+/// procfs open path can recognise the node (procfs_get_file_ops); reads
+/// on that node go through `PROC_KMSG_OPS` instead, and nothing else
+/// calls this — the function is the node's identity.
 pub fn generate_kmsg() -> alloc::vec::Vec<u8> {
     let rb = RING_BUFFER.lock_irqsave();
     let next_seq = RING_NEXT_SEQ.load(Ordering::Relaxed);
@@ -1411,7 +1422,7 @@ pub fn generate_kmsg() -> alloc::vec::Vec<u8> {
     }
 
     let mut result = alloc::vec::Vec::new();
-    let mut header_buf = [0u8; MAX_HEADER_LEN];
+    let mut prefix = [0u8; PRINTK_PREFIX_MAX];
     let write_idx = next_seq as usize % RING_BUFFER_CAPACITY;
 
     // Read records from oldest to newest
@@ -1423,20 +1434,13 @@ pub fn generate_kmsg() -> alloc::vec::Vec<u8> {
             continue;
         }
 
-        // Skip whitespace-only records (e.g. bare newlines from println!(""))
         let text_bytes = &record.text[..rec_text_len(record)];
-        if text_bytes.iter().all(|&b| b == b'\n' || b == b'\r') {
-            continue;
-        }
 
-        // Format: [timestamp] level: pid(N) cpu(M): text\n
-        let header_len = format_record_header(&mut header_buf, record.level, record.pid, record.cpu_id, record.timestamp);
-        result.extend_from_slice(&header_buf[..header_len]);
-        result.extend_from_slice(text_bytes);
-        // Only append newline if text doesn't already end with one
-        if text_bytes.last() != Some(&b'\n') {
-            result.push(b'\n');
-        }
+        let plen = print_prefix(&mut prefix, record.level, true, record.timestamp, record.caller_id);
+        let end = result.len();
+        result.resize(end + prefixed_len(plen, text_bytes), 0);
+        let (n, _) = copy_prefixed(&mut result[end..], &prefix[..plen], text_bytes);
+        result.truncate(end + n);
     }
 
     result
@@ -1831,8 +1835,8 @@ fn proc_kmsg_close(_file: &crate::fs::file::File) -> i32 {
     0
 }
 
-/// /proc/kmsg read: one record per call, syslog human format
-/// `<level>[SSSSSS.MMMMMM] pid(N) cpu(M): text\n`, destructive via the
+/// /proc/kmsg read: one record per call, the syslog format
+/// `<level>[SSSSS.UUUUUU] text\n`, destructive via the
 /// SHARED `read_seq` cursor (the same cursor syslog(2) READ uses —
 /// Linux shares the syslog buffer consumption between klogctl(2) and
 /// /proc/kmsg). Blocks while caught up (no O_NONBLOCK mode exists for
@@ -1869,33 +1873,11 @@ fn proc_kmsg_read(_file: &crate::fs::file::File, buf: &mut [u8]) -> isize {
                     drop(rb);
                     continue;
                 }
-                let mut header_buf = [0u8; SYSLOG_HEADER_LEN];
-                let header_len = format_syslog_header(
-                    &mut header_buf,
-                    record.level,
-                    record.timestamp,
-                    record.pid,
-                    record.cpu_id,
-                );
-                let text_bytes = &record.text[..rec_text_len(record)];
-
-                // Stage header+text in one line buffer, then truncate to
-                // the caller's request (record consumed regardless).
-                let mut line = [0u8; SYSLOG_HEADER_LEN + RECORD_TEXT_SIZE + 1];
-                let mut len = 0usize;
-                let hcopy = header_len.min(line.len());
-                line[..hcopy].copy_from_slice(&header_buf[..hcopy]);
-                len += hcopy;
-                let tcopy = text_bytes.len().min(line.len() - len);
-                line[len..len + tcopy].copy_from_slice(&text_bytes[..tcopy]);
-                len += tcopy;
-                if len > 0 && len < line.len() && line[len - 1] != b'\n' {
-                    line[len] = b'\n';
-                    len += 1;
-                }
-
-                let copy = len.min(buf.len());
-                buf[..copy].copy_from_slice(&line[..copy]);
+                let mut prefix = [0u8; PRINTK_PREFIX_MAX];
+                let plen = print_prefix(&mut prefix, record.level, true, record.timestamp, record.caller_id);
+                // Straight into the caller's buffer, truncated to it (the
+                // record is consumed regardless).
+                let (copy, _) = copy_prefixed(buf, &prefix[..plen], &record.text[..rec_text_len(record)]);
                 rb.read_seq = seq + 1;
                 copy as isize
             } else {
@@ -2197,40 +2179,6 @@ mod persistent_log {
     /// private to this module; the syslog(2) cursor is untouched).
     static LAST_SEQ: AtomicU64 = AtomicU64::new(0);
 
-    /// One log line, staged for the file: "<seq> <timestamp_us> <level>
-    /// <pid> <cpu> <text>". Pre-rendered because ext4_file_write takes
-    /// one contiguous slice and the record text lives in the printk
-    /// ring's fixed arrays.
-    struct Line {
-        buf: [u8; 320],
-        len: usize,
-    }
-
-    impl Line {
-        fn push(&mut self, bytes: &[u8]) {
-            let n = bytes.len().min(self.buf.len() - self.len);
-            self.buf[self.len..self.len + n].copy_from_slice(&bytes[..n]);
-            self.len += n;
-        }
-        fn push_dec(&mut self, mut v: u64) {
-            let mut digs = [0u8; 20];
-            let mut k = 0;
-            if v == 0 {
-                digs[0] = b'0';
-                k = 1;
-            }
-            while v > 0 {
-                digs[k] = b'0' + (v % 10) as u8;
-                k += 1;
-                v /= 10;
-            }
-            let mut tmp = [0u8; 20];
-            tmp[..k].copy_from_slice(&digs[..k]);
-            tmp[..k].reverse();
-            self.push(&tmp[..k]);
-        }
-    }
-
     /// Is klogd running?
     pub fn is_running() -> bool {
         RUNNING.load(Ordering::Acquire)
@@ -2379,7 +2327,10 @@ mod persistent_log {
 
         // Stage the delta: records with seq > LAST_SEQ, oldest-first,
         // at most MAX_RECORDS_PER_FLUSH of the newest ones.
-        let mut lines: alloc::vec::Vec<(u64, Line)> = alloc::vec::Vec::new();
+        // Each record pre-rendered as one contiguous line: ext4_file_write
+        // takes one slice and the record text lives in the printk ring's
+        // fixed arrays.
+        let mut lines: alloc::vec::Vec<(u64, alloc::vec::Vec<u8>)> = alloc::vec::Vec::new();
         {
             let _rb = RING_BUFFER.lock_irqsave();
             let ring_next = super::RING_NEXT_SEQ.load(Ordering::Relaxed);
@@ -2394,22 +2345,17 @@ mod persistent_log {
                 let idx = (seq % RING_BUFFER_CAPACITY as u64) as usize;
                 let record = super::ring_rec(idx as u64);
                 if record.pub_seq.load(Ordering::Acquire) == seq + 1 && record.text_len != 0 {
-                    let mut line = Line { buf: [0; 320], len: 0 };
-                    let timestamp_us = record.timestamp / 10; // 10 MHz ticks -> us
-                    line.push_dec(record.seq);
-                    line.push(b" ");
-                    line.push_dec(timestamp_us);
-                    line.push(b" ");
-                    line.push_dec(record.level as u64);
-                    line.push(b" ");
-                    line.push_dec(record.pid as u64);
-                    line.push(b" ");
-                    line.push_dec(record.cpu_id as u64);
-                    line.push(b" ");
-                    line.push(&record.text[..super::rec_text_len(record)]);
-                    if line.buf[line.len - 1] != b'\n' {
-                        line.push(b"\n");
-                    }
+                    // The record as the console shows it: the prefix
+                    // before every line, every line newline-terminated.
+                    let mut prefix = [0u8; super::PRINTK_PREFIX_MAX];
+                    let plen = super::print_prefix(
+                        &mut prefix, record.level, false, record.timestamp, record.caller_id);
+                    let mut line: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+                    super::for_each_prefixed_line(
+                        &prefix[..plen],
+                        &record.text[..super::rec_text_len(record)],
+                        |bytes| line.extend_from_slice(bytes),
+                    );
                     lines.push((seq, line));
                 }
                 seq += 1;
@@ -2441,8 +2387,7 @@ mod persistent_log {
         let mut final_seq = LAST_SEQ.load(Ordering::Relaxed);
         let mut written = 0usize;
         for (seq, line) in &lines {
-            let data = &line.buf[..line.len];
-            let n = crate::fs::ext4::file::ext4_kernel_write_at(fs, ino, offset, data);
+            let n = crate::fs::ext4::file::ext4_kernel_write_at(fs, ino, offset, line);
             if n > 0 {
                 offset += n as u64;
                 if offset >= MAX_LOG_SIZE {
