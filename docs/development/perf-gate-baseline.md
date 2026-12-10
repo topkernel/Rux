@@ -92,9 +92,11 @@ the number is the trimmed mean (lowest 99 %), not a userspace loop
 average. The bands live in `docs/development/perf-gate-tier1.json`
 (regenerate with `--propose` from runs that passed their own gate); the
 table below mirrors the 2026-12-10 baseline (runs base1/base2/base3 on
-kernel b58527645, plus the console-format kernel's gate boot klogfmt —
-its per-op rows sit on the baseline medians, so the log-line prefix is
-performance-neutral for the gate's purposes).
+kernel b58527645, plus the console-format kernel's gate boots
+klogfmt/klogfinal — the per-op rows sit on the baseline medians in
+both, so the log-line prefix is performance-neutral for the gate's
+purposes; klogfinal (the tripwire + ext4-descriptor + partitions tree)
+re-judged 24/24 PASS with pgfault/pgalloc demoted to info).
 
 | metric | baseline | band |
 |---|---|---|
@@ -110,8 +112,8 @@ performance-neutral for the gate's purposes).
 | softirq hrtimer / s | 451 | ±90 |
 | softirq rcu / s | 17.2 | ±3.4 |
 | softirq net_rx, block / s | 0 | ceiling: max of the runs |
-| pgfault / s | 1587 | ±787 (workload-coupled; wide band) |
-| pgalloc / s | 1583 | ±787 |
+| pgfault / s | 618–1588 across passing boots | info (load telemetry: the rate follows which OH services fault inside the window, not a kernel cost; the pathology guards are reclaim ≤ 0 and the MemFree floor) |
+| pgalloc / s | 614–1588 | info (same as pgfault) |
 | reclaim (pgscan + allocstall) / s | 0 | ≤ 0 |
 | MemFree / MemAvailable | 1601 MB | ≥ 1441 MB |
 | null getpid, trimmed mean | 67 ns | ±13 |

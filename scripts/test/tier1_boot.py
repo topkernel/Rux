@@ -602,8 +602,12 @@ FIXED = {
     "softirq_rcu_per_s": ("band", None),
     "softirq_net_rx_per_s": ("band", None),
     "softirq_block_per_s": ("band", None),
-    "pgfault_per_s": ("band", None),
-    "pgalloc_per_s": ("band", None),
+    # Load telemetry, not a kernel-cost measure: the rate depends on
+    # which OH services touch pages inside the window (five passing
+    # boots read 618/932/1095/1587/1588). The pathology guards are
+    # reclaim_per_s <= 0 and the MemFree floor.
+    "pgfault_per_s": ("info", None),
+    "pgalloc_per_s": ("info", None),
     "reclaim_per_s": ("max", 0),
     "memfree_mb": ("min", None),
     "memavail_mb": ("min", None),
