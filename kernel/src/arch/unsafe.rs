@@ -11898,18 +11898,6 @@ pub mod x86_64 {
                     while v > 0 && n < buf.len() { buf[n] = HEX[(v % 16) as usize]; v /= 16; n += 1; }
                     for i in (0..n).rev() { pc(buf[i]); }
                 }
-                let rsp = crate::debug::forensics_edges::sp_read_raw();
-                let (lo, hi) = crate::arch::x86_64::smp::ap_boot_stacks_range();
-                let (lo, hi) = (lo as u64, hi as u64);
-                let in_boots = rsp >= lo && rsp < hi;
-                let slot = (rsp - lo) / crate::config::SMP_BOOT_STACK_SIZE as u64;
-                for &b in b"smp: ap_entry cpu=" { pc(b); }
-                pdec(cpu as u64);
-                for &b in b" rsp=0x" { pc(b); }
-                phex(rsp);
-                for &b in b" bootslot=" { pc(b); }
-                if in_boots { pdec(slot); } else { pc(b'-'); }
-                pc(b'\n');
             }
 
             // RACE-FORENSICS (x86-smprace): a second execution of ap_entry64 for
@@ -12670,14 +12658,13 @@ pub mod x86_64 {
                         }
                     }
                     crate::pr_info!(
-                        "fpu: OSXSAVE+XCR0={:#x}{} (cpu feature mask {:#x}, xsave area {:#x} = rt_sigframe fpstate reserve)",
+                        "fpu: OSXSAVE+XCR0={:#x}{} (xsave area {:#x})",
                         ((hi as u64) << 32) | lo as u64,
                         if (((hi as u64) << 32) | lo as u64) & 4 != 0 {
                             " AVX"
                         } else {
                             " NO-AVX"
                         },
-                        mask,
                         d_ebx,
                     );
                 } else {
@@ -13240,22 +13227,6 @@ pub mod x86_64 {
                     // Page handled, re-execute instruction
                 }
                 MmFaultResult::Segfault => {
-                    // HOTPATH-PRINT: budget-gated (8/boot) — one line per user
-                    // SIGSEGV fault otherwise; the per-task death report below
-                    // carries the full forensics.
-                    static SEGV_N: core::sync::atomic::AtomicU32 =
-                        core::sync::atomic::AtomicU32::new(0);
-                    if SEGV_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
-                    crate::pr_err!(
-                        "pagefault: Segfault at {:#x}, rip={:#x}, rsp={:#x}, pid={}, mode={}, fill_site={}",
-                        fault_addr,
-                        regs.rip,
-                        regs.rsp,
-                        crate::sched::get_current_pid(),
-                        if regs.kernel_mode() { "kernel" } else { "user" },
-                        crate::arch::mm::page_fault::FILL_REFUSAL_SITE.load(core::sync::atomic::Ordering::Relaxed)
-                    );
-                    }
                     if regs.user_mode() {
                         // Linux semantics: route user-mode faults through signal
                         // delivery (force_sig_fault) — an installed SIGSEGV
@@ -13607,66 +13578,27 @@ pub mod x86_64 {
                 }
             }
             segv_hist_note(fault_addr);
-            let pid = crate::sched::get_current_pid();
-            // sc112: name the crashing process — the memfd USB DDK PnP NULL-walk
-            // kills an unnamed samgr SA host; comm decides which image cfg to cut.
-            let comm = crate::sched::current()
-                .map(|t|  (*t).comm() )
-                .map(|c| core::str::from_utf8(c).unwrap_or(""))
-                .unwrap_or("")
-                .trim_end_matches('\0');
-            // One bounded report per user SIGSEGV death (8/boot cap; the
-            // old per-class budgets fed a multi-line forensic walk). The
-            // die latch MUST be released on every exit path — a report
-            // exit that returns with it held parked whole CPUs (the
-            // usb_host storm face).
+            // One line per user SIGSEGV death (8/boot cap) — the reference's
+            // show-signal shape (traps: comm[pid] segfault at ...): names the
+            // crashing process without a forensic walk. The reference prints
+            // nothing beyond this line; the leaf-pte/VMA walk lives in the
+            // tracefs fault events when needed.
             static SEGVD_REPORTS: core::sync::atomic::AtomicUsize =
                 core::sync::atomic::AtomicUsize::new(0);
             if SEGVD_REPORTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
+                let comm = crate::sched::current()
+                    .map(|t| (*t).comm())
+                    .map(|c| core::str::from_utf8(c).unwrap_or(""))
+                    .unwrap_or("")
+                    .trim_end_matches('\0');
                 crate::pr_err!(
-                    "USEGV pid={} comm='{}' rip={:#x} cr2={:#x} rsp={:#x}",
-                    pid, comm, regs.rip, fault_addr, regs.rsp
+                    "traps: {}[{}] segfault at {:#x} ip {:#x} sp {:#x}",
+                    comm,
+                    crate::sched::get_current_pid(),
+                    fault_addr,
+                    regs.rip,
+                    regs.rsp
                 );
-                // The mapping that holds the fault address, with its
-                // permissions — a "Permission denied" fault is a write to a
-                // read-only mapping, and the VMA line says which one
-                // (gst-plugin-scanner, 2026-12-10). Same report the riscv64
-                // page-fault path prints.
-                if let Some(t) = crate::sched::current().and_then(|t| t.address_space()) {
-                    let root = t.root_ppn();
-                    let root_ppn = crate::sched::current()
-                        .and_then(|t| t.address_space())
-                        .map(|a| a.root_ppn())
-                        .unwrap_or(0);
-                    match crate::arch::x86_64::mm::page_fault::read_pte_raw(
-                        root_ppn,
-                        crate::arch::x86_64::mm::memory_layout::VirtAddr::new(fault_addr),
-                    ) {
-                        Some(e) => crate::pr_err!("  segv leaf pte: {:#x}", e),
-                        None => crate::pr_err!("  segv leaf pte: walk-failed"),
-                    }
-                }
-                if let Some(aspace) = crate::sched::current()
-                    .and_then(|t| t.address_space())
-                {
-                    let vma = aspace.find_vma(crate::mm::page::VirtAddr::new(fault_addr as usize));
-                    if let Some(v) = vma {
-                        let perms = {
-                            let f = v.flags();
-                            let mut st = alloc::string::String::new();
-                            if f.contains(crate::mm::vma::VmaFlags::READ) { st.push('r'); }
-                            if f.contains(crate::mm::vma::VmaFlags::WRITE) { st.push('w'); }
-                            if f.contains(crate::mm::vma::VmaFlags::EXEC) { st.push('x'); }
-                            st
-                        };
-                        crate::pr_err!(
-                            "  segv vma [{:#x}-{:#x}] {} file-anon origin={:?}",
-                            v.start().as_usize(), v.end().as_usize(), perms, v.origin()
-                        );
-                    } else {
-                        crate::pr_err!("  segv vma[{:#x}]: unmapped", fault_addr);
-                    }
-                }
             }
             crate::debug::oops::die_lock_exit();
         }
@@ -17209,7 +17141,7 @@ irq_exit_maybe_preempt_kernel(regs_ref);
             pub fn init()  {
 
                 {
-                    println!("mm: x86_64 4-level page tables (building real PML4)");
+                    println!("mm: x86_64 4-level page tables");
 
                     let static_root = PtTable::static_root();
                     static_root.zero_entries();
@@ -17299,12 +17231,6 @@ irq_exit_maybe_preempt_kernel(regs_ref);
                     // SAFETY: single-CPU boot section; no concurrent reader exists.
                     { unsafe { KERNEL_MAP.size = image_size } };
 
-                    println!(
-                        "mm: switched CR3 to real PML4 (phys {:#x}), image {:#x}-{:#x}",
-                        root_phys,
-                        kernel_virt,
-                        kernel_virt + image_size as u64
-                    );
 
                     // Arm PCID now: CR3 holds the clean (low bits 0) static root.
                     // Context switches from here on carry a per-mm PCID + NOFLUSH;
@@ -18133,19 +18059,6 @@ irq_exit_maybe_preempt_kernel(regs_ref);
                     vma = vma_mgr.find(page_virt_addr);
                     if vma.is_none() {
                         drop(vma_mgr);
-                        // Budgeted refusal print (12/boot): absent on BOTH
-                        // finds — the true-gap face (the racing thread
-                        // really unmapped), which the expansion fallback
-                        // decides.
-                        static MISS_N: core::sync::atomic::AtomicUsize =
-                            core::sync::atomic::AtomicUsize::new(0);
-                        if MISS_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 12 {
-                            crate::pr_err!(
-                                "UFILL-MISS2 pid={} addr={:#x} — absent on retry",
-                                crate::process::current_pid(),
-                                fault_addr.as_usize()
-                            );
-                        }
                         return try_expand_stack(addr_space, fault_addr, flags, root_ppn);
                     }
                 }
