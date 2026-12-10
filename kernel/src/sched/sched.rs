@@ -6657,7 +6657,16 @@ pub fn wake_up_enqueue_opt(
                         .load(core::sync::atomic::Ordering::Relaxed);
                     let (sp, ra) = {
                         let th = crate::sched::edges::task_shared(task).thread();
-                        (th.sp as u64, th.callee.ret_addr as u64)
+                        // riscv64-port: the resume address lives in callee.ret_addr
+                        // on x86_64 and in ra on the RISC-V thread frame.
+                        #[cfg(target_arch = "x86_64")]
+                        {
+                            (th.sp as u64, th.callee.ret_addr as u64)
+                        }
+                        #[cfg(not(target_arch = "x86_64"))]
+                        {
+                            (th.sp as u64, th.ra as u64)
+                        }
                     };
                     panic!(
                         "R119-STALE-LIVE: RUNNING pid={} carries a live pick mark but is on no queue and no cpu (pick mark leaked) comm={} qword=oncpu={} claim={} pk={} linked={} on_rq={} ti_cpu={} sp={:#x} ra={:#x} psledger={:?} pick_phase={:?} slots={:?}",
