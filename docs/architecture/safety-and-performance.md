@@ -5797,3 +5797,39 @@ session before the first store). The restore makes the fault benign,
 but finding and fixing the writer is the real closure; the new
 `segv leaf pte` print gives every future occurrence the evidence for
 free.
+
+
+## W2 false-alarm investigation round (2026-12-11): the relL panic on
+## the lane branch traced to the already-linked race; main's funnel
+## already supersedes the fix
+
+Evidence: relL (lane branch, full systemd boot) panicked
+`W2-WAKE-REFUSED-SLEEPING` on a snapd thread during
+`kill_other_threads` sibling SIGKILLs; the panic's own anatomy showed
+`se.on_rq=false` with `state=RUNNING claim=1 on_cpu=true` at the
+unlocked re-read — a racing waker had linked and started the target
+microseconds after the funnel's locked read. On the lane branch the
+guard panicked on this benign already-linked refusal; the investigation
+round first shipped an ALREADY_LINKED verdict split on the lane, then
+the merge reconciliation found that main's evolved funnel already
+handles the shape end-to-end: on a refused insert,
+`ensure_linked_locked` reports a physically-linked target, the funnel
+sets RUNNING and reports the wake delivered, and the caller-side W2
+panic is unreachable for the race. No change to main was needed; the
+lane's split is superseded. relS (the round's boot) passed the same
+window with zero W2 reports on main's funnel.
+
+## mprotect reference-parity round (2026-12-11): len==0 is a no-op
+## success and PAGE_ALIGN precedes the range math
+
+Evidence: the reference `do_mprotect_pkey` (mm/mprotect.c) returns 0
+for len==0 and rounds the length up before any boundary math; the old
+code returned EINVAL for len==0 and split VMAs at the raw unaligned
+end while the PTE rewrite rounded its walk up — one syscall
+disagreeing with itself about its own range.
+
+Fix (syscall/memory.rs): addr-unaligned stays EINVAL, len==0 returns
+0, the length is page-rounded once (align overflow ENOMEM, as in the
+reference), and every downstream consumer (USER_END bound, coverage
+walk, EACCES scan, PTE rewrite, VMA surgery) uses the aligned length.
+Unit test 8a (tests/mem_mmap.rs) pins both behaviors.

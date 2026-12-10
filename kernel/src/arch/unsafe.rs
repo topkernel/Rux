@@ -13599,6 +13599,46 @@ pub mod x86_64 {
                     regs.rip,
                     regs.rsp
                 );
+                // The mapping that holds the fault address, with its
+                // permissions — a "Permission denied" fault is a write to a
+                // read-only mapping, and the VMA line says which one
+                // (gst-plugin-scanner, 2026-12-10). Same report the riscv64
+                // page-fault path prints.
+                if let Some(t) = crate::sched::current().and_then(|t| t.address_space()) {
+                    let root = t.root_ppn();
+                    let root_ppn = crate::sched::current()
+                        .and_then(|t| t.address_space())
+                        .map(|a| a.root_ppn())
+                        .unwrap_or(0);
+                    match crate::arch::x86_64::mm::page_fault::read_pte_raw(
+                        root_ppn,
+                        crate::arch::x86_64::mm::memory_layout::VirtAddr::new(fault_addr),
+                    ) {
+                        Some(e) => crate::pr_err!("  segv leaf pte: {:#x}", e),
+                        None => crate::pr_err!("  segv leaf pte: walk-failed"),
+                    }
+                }
+                if let Some(aspace) = crate::sched::current()
+                    .and_then(|t| t.address_space())
+                {
+                    let vma = aspace.find_vma(crate::mm::page::VirtAddr::new(fault_addr as usize));
+                    if let Some(v) = vma {
+                        let perms = {
+                            let f = v.flags();
+                            let mut st = alloc::string::String::new();
+                            if f.contains(crate::mm::vma::VmaFlags::READ) { st.push('r'); }
+                            if f.contains(crate::mm::vma::VmaFlags::WRITE) { st.push('w'); }
+                            if f.contains(crate::mm::vma::VmaFlags::EXEC) { st.push('x'); }
+                            st
+                        };
+                        crate::pr_err!(
+                            "  segv vma [{:#x}-{:#x}] {} file-anon origin={:?}",
+                            v.start().as_usize(), v.end().as_usize(), perms, v.origin()
+                        );
+                    } else {
+                        crate::pr_err!("  segv vma[{:#x}]: unmapped", fault_addr);
+                    }
+                }
             }
             crate::debug::oops::die_lock_exit();
         }
@@ -18009,11 +18049,21 @@ irq_exit_maybe_preempt_kernel(regs_ref);
                         // layout).
                         if is_write && !is_exec {
                             let vma_mgr = addr_space.vma_read();
-                            let vma_ok = vma_mgr
+                            let vma_info = vma_mgr
                                 .find(page_virt_addr)
-                                .map(|v| v.flags().is_writable() && !v.flags().is_shared())
-                                .unwrap_or(false);
+                                .map(|v| {
+                                    (
+                                        v.flags().is_writable() && !v.flags().is_shared(),
+                                        v.start().as_usize(),
+                                        v.end().as_usize(),
+                                        v.flags().bits(),
+                                    )
+                                });
                             drop(vma_mgr);
+                            let vma_ok = vma_info
+                                .as_ref()
+                                .map(|vi| vi.0)
+                                .unwrap_or(false);
                             if vma_ok {
                                 if let Some(old) =
                                     crate::arch::x86_64::mm::page_fault::read_pte_raw(
@@ -18026,6 +18076,27 @@ irq_exit_maybe_preempt_kernel(regs_ref);
                                         | PageTableEntry::W
                                         | PageTableEntry::A
                                         | PageTableEntry::D;
+                                    // Stale-RO hunt (forensics build): report the
+                                    // first restorations — the surviving helper's
+                                    // maps pairs with the exact faulting page.
+                                    {
+                                        use core::sync::atomic::{AtomicU32, Ordering};
+                                        static RO_REST_REPORTS: AtomicU32 = AtomicU32::new(0);
+                                        let n = RO_REST_REPORTS.fetch_add(1, Ordering::Relaxed);
+                                        if n < 32 {
+                                            let vi = vma_info.unwrap_or((false, 0, 0, 0));
+                                            crate::pr_info!(
+                                                "RO-REST pid {} addr {:#x} leaf {:#x}->{:#x} vma [{:#x}-{:#x}] flags {:#x}",
+                                                crate::process::current_pid(),
+                                                fault_addr.bits(),
+                                                old,
+                                                new_bits,
+                                                vi.1,
+                                                vi.2,
+                                                vi.3,
+                                            );
+                                        }
+                                    }
                                     crate::arch::x86_64::mm::page_fault::write_pte_raw(
                                         root_ppn,
                                         fault_addr,
