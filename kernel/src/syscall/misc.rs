@@ -3054,6 +3054,41 @@ pub fn param_stall_dump() {
             }
         });
     }
+    // 120th (EINTR-storm hunt, relQ 2026-12-10): the su child shell spun at
+    // ~500 context switches per second with every pipe read returning -EINTR
+    // — name every task carrying a NONZERO pending signal set with its
+    // pending bitmap and blocked mask, so a stuck/undeliverable pending bit
+    // (queued but never dequeued → every interruptible read EINTRs) is
+    // visible per task. Bounded to the first 8 carriers, dump-only.
+    {
+        let mut shown = 0u32;
+        crate::process::pid_hash::pid_hash_for_each_task_try(|t| {
+            if shown >= 8 {
+                return;
+            }
+            let t = t as *const crate::process::task::Task
+                as *mut crate::process::task::Task;
+            let tk = crate::process::edges::borrow_task(t);
+            let pend = tk.pending.get_all();
+            if pend == 0 {
+                return;
+            }
+            shown += 1;
+            let cb: &[u8; 16] = tk.comm();
+            let cl = cb.iter().position(|&b| b == 0).unwrap_or(16);
+            let comm = core::str::from_utf8(&cb[..cl]).unwrap_or("?");
+            crate::pr_warn!(
+                "PARAM-SIGPEND pid={} tgid={} ({}) pend={:#x} mask={:#x} st={:#x} pk={}",
+                tk.pid(),
+                tk.tgid(),
+                comm,
+                pend,
+                tk.sigmask,
+                tk.state().bits(),
+                tk.pick_state(),
+            );
+        });
+    }
     param_sender_dump();
 }
 
