@@ -423,7 +423,12 @@ EOF
 }
 
 # ---- preflight: sequential boots, at most this script's own QEMU ----
-foreign=$(pgrep -c qemu-system 2>/dev/null || echo 0)
+# Count by process NAME (ps comm), not pgrep -c -f: a -f match also hits
+# this script's own shell wrappers whose command LINE mentions
+# qemu-system (the 12-10 runs refused twice on wrappers, not real
+# guests), and -c can return multi-line output that breaks the integer
+# test.
+foreign=$(ps -eo comm= | grep -c '^qemu' || true)
 if [ "$SKIP_BOOT" = "0" ] && [ "${foreign:-0}" -ge "${GATE_MAX_FOREIGN:-2}" ]; then
     echo "refusing to boot: $foreign foreign QEMUs already running (host capacity)" >&2
     exit 3
