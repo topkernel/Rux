@@ -2,8 +2,10 @@
 
 <div align="center">
 
-**A Linux ABI-compatible operating-system kernel, written from scratch in Rust.**
+**A Linux ABI-compatible operating-system kernel, written from scratch in Rust by AI agents.**
 
+Every line — the design, the code, the tests, the debugging, the performance work — is
+produced by autonomous AI agents; people set the goals and review what gets merged.
 Unmodified Ubuntu boots to a desktop. Unmodified OpenHarmony boots to its applications.
 No patches, no recompiles, no shims.
 
