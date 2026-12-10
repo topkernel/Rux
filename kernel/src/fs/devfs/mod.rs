@@ -281,10 +281,50 @@ fn nulldev_poll(_file: &crate::fs::file::File, _events: u16) -> u16 {
     POLLIN | POLLRDNORM | POLLOUT | POLLWRNORM
 }
 
+/// /dev/null seek: the reference null_lseek (drivers/char/mem.c) rewinds
+/// to 0 and answers 0 whatever the offset and whence — append semantics
+/// ("can fopen() both devices with \"a\" now"). Without an lseek op the
+/// generic path answered ESPIPE, breaking `> /dev/null` writers that
+/// checkpoint their position.
+fn nulldev_lseek(file: &crate::fs::file::File, _offset: isize, _whence: i32) -> isize {
+    file.set_pos(0);
+    0
+}
+
+/// /dev/zero and /dev/full seek: the reference memory_lseek
+/// (drivers/char/mem.c) allows SEEK_SET/SEEK_CUR to any position, rejects
+/// an offset in the errno range with EOVERFLOW ("to avoid userland
+/// mistaking f_pos=-9 as -EBADF=-9") and SEEK_END with EINVAL ("no
+/// meaning"). Rux's lseek convention reports a negative return as -errno,
+/// so the reference's force_successful_syscall_return trick for a
+/// negative f_pos has no equivalent here: below -MAX_ERRNO we answer
+/// EINVAL (a divergence for the pathological case only), and SEEK_CUR
+/// overflow answers EINVAL like every other seek op.
+fn memdev_lseek(file: &crate::fs::file::File, offset: isize, whence: i32) -> isize {
+    const MAX_ERRNO: isize = 1000;
+    let base: i64 = match whence {
+        0 => offset as i64,
+        1 => match (file.get_pos() as i64).checked_add(offset as i64) {
+            Some(v) => v,
+            None => return -(crate::errno::constants::EINVAL as isize),
+        },
+        _ => return -(crate::errno::constants::EINVAL as isize),
+    };
+    if base < 0 && base >= -(MAX_ERRNO as i64) {
+        return -(crate::errno::constants::EOVERFLOW as isize);
+    }
+    if base < 0 {
+        return -(crate::errno::constants::EINVAL as isize);
+    }
+    file.set_pos(base as u64);
+    base as isize
+}
+
 pub static NULLDEV_OPS: crate::fs::file::FileOps = crate::fs::file::FileOps::builder()
     .read(nulldev_read)
     .write(nulldev_write)
     .poll(nulldev_poll)
+    .lseek(nulldev_lseek)
     .build();
 
 /// Stub devices that exist only so the image's boot path finds the node
@@ -462,6 +502,7 @@ pub static ZERODEV_OPS: crate::fs::file::FileOps = crate::fs::file::FileOps::bui
     .read(zerodev_read)
     .write(zerodev_write)
     .poll(zerodev_poll)
+    .lseek(memdev_lseek)
     .build();
 
 /// /dev/full — reads return zeros, writes fail with ENOSPC.
@@ -473,6 +514,7 @@ pub(crate) static FULLDEV_OPS: crate::fs::file::FileOps = crate::fs::file::FileO
     .read(zerodev_read)
     .write(fulldev_write)
     .poll(zerodev_poll)
+    .lseek(memdev_lseek)
     .build();
 
 /// xorshift* PRNG state for /dev/random + /dev/urandom nodes (the real
