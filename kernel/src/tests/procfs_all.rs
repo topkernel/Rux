@@ -68,6 +68,10 @@ pub fn test_procfs_all() {
     crate::fs::procfs::interrupts::soft_inc(0);
     let out = crate::fs::procfs::interrupts::generate();
     crate::test_assert!(!out.is_empty() && utf8_ok(&out), "proc/interrupts: render");
+    crate::fs::procfs::interrupts::timer_inc(0);
+    crate::fs::procfs::interrupts::soft_inc(0);
+    let out = crate::fs::procfs::interrupts::generate();
+    crate::test_assert!(!out.is_empty() && utf8_ok(&out), "proc/interrupts: render");
 
     // ---- /proc/swaps -----------------------------------------------------
     let out = crate::fs::procfs::swaps::generate();
@@ -128,6 +132,9 @@ pub fn test_procfs_all() {
     crate::fs::procfs::stat::charge_tick(true);
     let _ = crate::fs::procfs::stat::total_context_switches();
     let _ = crate::fs::procfs::stat::total_forks();
+    let out = crate::fs::procfs::stat::generate();
+    crate::test_assert!(!out.is_empty() && utf8_ok(&out), "proc/stat: render");
+
     let out = crate::fs::procfs::stat::generate();
     crate::test_assert!(!out.is_empty() && utf8_ok(&out), "proc/stat: render");
 

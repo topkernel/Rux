@@ -78,33 +78,79 @@ impl CpuTime {
 static CPU_TIME: [CpuTime; crate::config::MAX_CPUS] =
     [const { CpuTime::new() }; crate::config::MAX_CPUS];
 
+/// Per-CPU wall-clock credit for the tick accounting: the raw timer
+/// time of the LAST dispatch (0 = this CPU never dispatched) and the
+/// fixed-point remainder (raw ticks × KERNEL_HZ, below one jiffy).
+static LAST_TICK_RAW: [AtomicU64; crate::config::MAX_CPUS] =
+    [const { AtomicU64::new(0) }; crate::config::MAX_CPUS];
+static TICK_CREDIT: [AtomicU64; crate::config::MAX_CPUS] =
+    [const { AtomicU64::new(0) }; crate::config::MAX_CPUS];
+
+/// Pure accrual: how many WHOLE KERNEL_HZ jiffies `delta_raw` raw
+/// timer ticks add on top of the carried remainder `credit_raw`, and
+/// the remainder left behind.
+///
+/// The timer dispatch is hrtimer-boosted (a busy CPU sees 230+/s
+/// dispatches against KERNEL_HZ = 100): charging one jiffy per
+/// dispatch made /proc/stat time run 2.3× faster than the wall clock
+/// (the columns' RATIOS stayed right, the absolute USER_HZ scale did
+/// not). Credit carries the sub-jiffy fraction between dispatches, so
+/// the accrued jiffies track elapsed time at exactly KERNEL_HZ.
+pub(crate) fn accrue_jiffies(delta_raw: u64, credit_raw: u64) -> (u64, u64) {
+    let credit = credit_raw.saturating_add(delta_raw.saturating_mul(crate::config::KERNEL_HZ as u64));
+    (
+        credit / crate::config::TIMER_CLOCK_FREQ_HZ as u64,
+        credit % crate::config::TIMER_CLOCK_FREQ_HZ as u64,
+    )
+}
+
 /// Total context switches since boot (Linux /proc/stat "ctxt").
 static CTXT_SWITCHES: AtomicU64 = AtomicU64::new(0);
 
 /// Total forks since boot (Linux /proc/stat "processes").
 static FORKS: AtomicU64 = AtomicU64::new(0);
 
-/// Charge one tick to the calling CPU's time accounting.
+/// Charge one timer dispatch to the calling CPU's time accounting.
 ///
 /// `user_mode` is the privilege mode the timer hit. The idle task
 /// (pid 0) means the CPU had nothing to run — that is idle time, not
 /// system time.
-pub fn charge_tick(user_mode: bool) {
+///
+/// Returns the number of jiffies the dispatch carried (wall-clock
+/// scaled — see `accrue_jiffies`), so the caller can charge the SAME
+/// amount to the interrupted task's utime/stime and stay on the same
+/// scale.
+pub fn charge_tick(user_mode: bool) -> u64 {
     let cpu = crate::arch::cpu_id() as usize;
     if cpu >= crate::config::MAX_CPUS {
-        return;
+        return 0;
     }
+    let now = crate::arch::cpu::read_time();
+    let last = LAST_TICK_RAW[cpu].swap(now, Ordering::Relaxed);
+    let (jiffies, credit) = if last == 0 {
+        // First dispatch on this CPU: one jiffy, no history to
+        // integrate over.
+        (1u64, 0u64)
+    } else {
+        let (j, c) = accrue_jiffies(now.saturating_sub(last), TICK_CREDIT[cpu].load(Ordering::Relaxed));
+        // A CPU that comes back after a long stop (hotplug, debugger
+        // pause) credits at most 1000 jiffies per dispatch.
+        (j.min(1000), c)
+    };
+    TICK_CREDIT[cpu].store(credit, Ordering::Relaxed);
+
     let idle = match crate::sched::current() {
         Some(task) => task.pid() == 0,
         None => true,
     };
     if idle {
-        CPU_TIME[cpu].idle.fetch_add(1, Ordering::Relaxed);
+        CPU_TIME[cpu].idle.fetch_add(jiffies, Ordering::Relaxed);
     } else if user_mode {
-        CPU_TIME[cpu].user.fetch_add(1, Ordering::Relaxed);
+        CPU_TIME[cpu].user.fetch_add(jiffies, Ordering::Relaxed);
     } else {
-        CPU_TIME[cpu].system.fetch_add(1, Ordering::Relaxed);
+        CPU_TIME[cpu].system.fetch_add(jiffies, Ordering::Relaxed);
     }
+    jiffies
 }
 
 /// Count one context switch and split it into the per-task voluntary /
@@ -290,9 +336,11 @@ pub fn generate() -> Vec<u8> {
         ("procs_running", &procs_running()),
         ("procs_blocked", &procs_blocked()),
     ]));
-    // Linux's aggregate softirq line: one total per vector, in the
-    // kernel's vector order. Dynamic arity (NR_SOFTIRQS sums), so it
-    // stays explicit — see the generate() doc note.
+    // Linux's aggregate softirq line: the grand total FIRST (fs/proc/
+    // stat.c show_stat — mpstat reads field 1 as the total), then one
+    // value per vector in the kernel's vector order. Dynamic arity
+    // (NR_SOFTIRQS sums), so it stays explicit — see the generate()
+    // doc note.
     out.push_str("softirq");
     for vec in 0..crate::interrupt::softirq::NR_SOFTIRQS {
         let mut total = 0u64;
