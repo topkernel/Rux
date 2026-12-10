@@ -312,28 +312,55 @@ pub fn select_zone_mut(gfp_flags: super::zone::GfpFlags, node: &mut PglistData) 
 
 // ==================== Buddyinfo ====================
 
+/// One line of the buddy table, assembled with `write!` and printed in
+/// one piece: the log holds whole lines (kernel/src/printk.rs), so a
+/// table row is never split across records.
+struct Row {
+    buf: [u8; 160],
+    len: usize,
+}
+
+impl core::fmt::Write for Row {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let n = s.len().min(self.buf.len() - self.len);
+        self.buf[self.len..self.len + n].copy_from_slice(&s.as_bytes()[..n]);
+        self.len += n;
+        Ok(())
+    }
+}
+
+impl Row {
+    fn print(&self) {
+        crate::println!("{}", core::str::from_utf8(&self.buf[..self.len]).unwrap_or(""));
+    }
+}
+
 /// Print buddyinfo
 pub fn print_buddyinfo() {
+    use core::fmt::Write;
+
     for node_id in 0..num_online_nodes() {
         if let Some(node) = node_data(node_id) {
-            crate::println!("Node {}, zone{}", node_id, "");
+            crate::println!("Node {}, zone", node_id);
 
             // Print header
-            crate::print!("  Order: ");
+            let mut row = Row { buf: [0; 160], len: 0 };
+            let _ = write!(row, "  Order: ");
             for order in 0..=MAX_ORDER {
-                crate::print!("{:4} ", order);
+                let _ = write!(row, "{:4} ", order);
             }
-            crate::println!("");
+            row.print();
 
             // Print free count per zone
             for zone_type in [ZoneType::ZoneNormal, ZoneType::ZoneDma32, ZoneType::ZoneDma] {
                 if let Some(zone) = node.zone(zone_type) {
                     if zone.is_initialized() {
-                        crate::print!("  {:6} ", zone_type.name());
+                        let mut row = Row { buf: [0; 160], len: 0 };
+                        let _ = write!(row, "  {:6} ", zone_type.name());
                         for order in 0..=MAX_ORDER {
-                            crate::print!("{:4} ", zone.free_pages_order(order));
+                            let _ = write!(row, "{:4} ", zone.free_pages_order(order));
                         }
-                        crate::println!("");
+                        row.print();
                     }
                 }
             }
