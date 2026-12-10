@@ -43,7 +43,7 @@ STAMPID="$RUN/pa-$TAG-stamp.pid"
 # StorageDaemon HandleFileCrypt init_main_user with userspace idle
 # (~74K syscalls/780s) — see run/evidence/2026-10-30-pa110-tier1-
 # lineage.txt. Default to the tok109 asset, else the seed.
-UD_DEFAULT="$IMGDIR/userdata-tok-r4fix.img"
+UD_DEFAULT="$IMGDIR/userdata.img"
 [ -f "$RUN/oh-userdata-tok109.img" ] && UD_DEFAULT="$RUN/oh-userdata-tok109.img"
 UD_SRC="${UD_SRC:-$UD_DEFAULT}"
 UD="$RUN/pa-$TAG-userdata.img"
