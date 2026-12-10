@@ -2139,7 +2139,11 @@ pub(crate) fn dir_file_lseek(file: &File, offset: isize, whence: i32) -> isize {
     let current = file.get_pos() as i64;
     let new_pos = match whence {
         0 => offset as i64,               // SEEK_SET: absolute entry index
-        1 => current + offset as i64,     // SEEK_CUR
+        // checked_add: overflow answers EINVAL, not a panic.
+        1 => match current.checked_add(offset as i64) {
+            Some(v) => v,                 // SEEK_CUR
+            None => return -22,           // EINVAL
+        },
         _ => {
             // SEEK_END on a directory is not supported (entry count is not
             // tracked per open); ESPIPE-like EINVAL, not silence.

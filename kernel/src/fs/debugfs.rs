@@ -622,8 +622,17 @@ fn debugfs_file_lseek(file: &crate::fs::File, offset: isize, whence: i32) -> isi
     let file_size = content.data.len() as isize;
     let new_offset = match whence {
         0 => offset,
-        1 => file.get_pos() as isize + offset,
-        2 => file_size + offset,
+        // checked_add: a huge SEEK_CUR/SEEK_END offset must answer EINVAL
+        // (the reference's vfs_setpos rejects the wrapped result), not
+        // panic under overflow checks (any user, any readable file).
+        1 => match (file.get_pos() as isize).checked_add(offset) {
+            Some(v) => v,
+            None => return errno::Errno::InvalidArgument.as_neg_i32() as isize,
+        },
+        2 => match file_size.checked_add(offset) {
+            Some(v) => v,
+            None => return errno::Errno::InvalidArgument.as_neg_i32() as isize,
+        },
         _ => return errno::Errno::InvalidArgument.as_neg_i32() as isize,
     };
     if new_offset < 0 || new_offset > file_size {

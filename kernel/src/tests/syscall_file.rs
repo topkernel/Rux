@@ -27,6 +27,7 @@ pub fn test_syscall_file() {
 
     // Test 4: lseek syscall
     test_sys_lseek();
+    test_lseek_offset_overflow();
 
     // Test 5: mkdir/rmdir syscalls
     test_sys_mkdir_rmdir();
@@ -326,6 +327,86 @@ fn test_sys_lseek() {
         Err(_) => {
             test_skip("sys_lseek", "no test file");
         }
+    }
+}
+
+/// lseek with an offset that overflows `base + offset` (SEEK_CUR from a
+/// non-zero position, SEEK_END on a non-empty file) must answer EINVAL and
+/// leave the position alone — the reference's vfs_setpos rejects the wrapped
+/// result. The seek ops computed the sum with a plain `+`, which panicked
+/// the kernel under overflow checks (any user, any readable file).
+fn test_lseek_offset_overflow() {
+    const I64_MAX: isize = isize::MAX;
+    // A file of known non-zero size: SEEK_END's base is file_size, so the
+    // overflow needs size >= 1 (a 0-size file answers i64::MAX, which is
+    // the reference's behavior modulo its maxsize bound, not a defect).
+    const OVFILE: &str = "/test_lseek_ovf.txt";
+    let w = match file_open(OVFILE, FileFlags::O_WRONLY | FileFlags::O_CREAT, 0o644) {
+        Ok(fd) => fd,
+        Err(_) => {
+            test_skip("lseek overflow", "cannot create the probe file");
+            return;
+        }
+    };
+    unsafe {
+        match get_file_fd(w) {
+            Some(file) => {
+                let n = file.write(b"0123456789".as_ptr(), 10);
+                if n != 10 {
+                    test_fail("lseek overflow", "probe file write failed");
+                    let _ = file_close(w);
+                    return;
+                }
+            }
+            None => {
+                test_fail("lseek overflow", "probe file lookup failed");
+                let _ = file_close(w);
+                return;
+            }
+        }
+    }
+    let _ = file_close(w);
+    match file_open(OVFILE, FileFlags::O_RDONLY, 0) {
+        Ok(fd) => unsafe {
+            match get_file_fd(fd) {
+                Some(file) => {
+                    // Baseline: a position past 0, then an overflowing
+                    // SEEK_CUR.
+                    let start = file.lseek(4, 0);
+                    let r = file.lseek(I64_MAX, 1);
+                    if r == -22 {
+                        test_pass("lseek overflow SEEK_CUR answers EINVAL");
+                    } else {
+                        test_fail(
+                            "lseek overflow SEEK_CUR",
+                            &alloc::format!("expected -22, got {}", r),
+                        );
+                    }
+                    let after = file.lseek(0, 1);
+                    if after == start {
+                        test_pass("lseek overflow SEEK_CUR keeps the position");
+                    } else {
+                        test_fail(
+                            "lseek overflow SEEK_CUR position",
+                            &alloc::format!("pos changed: {} -> {}", start, after),
+                        );
+                    }
+                    // SEEK_END on a non-empty file: base + i64::MAX overflows.
+                    let r2 = file.lseek(I64_MAX, 2);
+                    if r2 == -22 {
+                        test_pass("lseek overflow SEEK_END answers EINVAL");
+                    } else {
+                        test_fail(
+                            "lseek overflow SEEK_END",
+                            &alloc::format!("expected -22, got {}", r2),
+                        );
+                    }
+                }
+                None => test_fail("lseek overflow", "file not found"),
+            }
+            let _ = file_close(fd);
+        },
+        Err(_) => test_skip("lseek overflow", "no test file"),
     }
 }
 

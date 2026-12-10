@@ -1758,8 +1758,11 @@ fn kmsg_file_lseek(file: &crate::fs::file::File, offset: isize, whence: i32) -> 
             offset
         }
         1 => {
-            // SEEK_CUR
-            let new_pos = file.get_pos() as i64 + offset as i64;
+            // SEEK_CUR — checked_add: overflow answers EINVAL, not a panic.
+            let new_pos = match (file.get_pos() as i64).checked_add(offset as i64) {
+                Some(v) => v,
+                None => return -crate::errno::constants::EINVAL as isize,
+            };
             file.set_pos(new_pos as u64);
             new_pos as isize
         }
