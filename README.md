@@ -96,10 +96,9 @@ Compatibility is proved by booting, not by a syscall list.
 **349 system calls** on the asm-generic table · **LTP 1,139 / 1,869** · a **2,706-case** in-kernel suite, green at every merge
 
 <p align="center">
-  <img src="docs/images/ubuntu-gnome-shell-frame-2026-10-27.png" width="42%">&nbsp;
-  <img src="docs/images/oh-launcher-2026-10-31.png" width="42%">
+  <img src="docs/images/ubuntu-desktop-2026-12-10.gif" width="62%">
 </p>
-<p align="center"><sub>Unmodified Ubuntu 22.04 (GNOME Shell) and OpenHarmony (launcher) — one kernel underneath both.</sub></p>
+<p align="center"><sub>Unmodified Ubuntu 24.04: the kernel build, the boot, the login, the welcome wizard, a graphical terminal and mouse work — GDM and GNOME Shell on one kernel that also boots OpenHarmony (the OpenHarmony boot clip is at the top).</sub></p>
 
 Not finished: file metadata paths, several hundred LTP cases, direct I/O at 0.83×, KASLR, an IOMMU, netfilter, working network, IPC and user namespaces.
 
