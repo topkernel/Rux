@@ -1798,37 +1798,6 @@ pub fn vfs_move_mount(from: &str, to: &str) -> Result<(), i32> {
             }
             root.clear_children();
             mnt.root.rehome_children_into(&root);
-            // lb-lane hunt (switch_root): the moved-in mounts must stay
-            // reachable — post-switch mkdir /storage/media and /mnt/* on
-            // lb3-lb6 say they are NOT (ENOENT/EROFS). Dump the new root's
-            // children with mount bits right after the rehome.
-            {
-                let kids: Vec<(String, bool, bool)> = root
-                    .children
-                    .lock()
-                    .iter()
-                    .map(|(n, d)| {
-                        (
-                            n.clone(),
-                            d.vfsmount.lock().is_some(),
-                            d.get_inode().is_some(),
-                        )
-                    })
-                    .collect();
-                let shown: alloc::string::String = kids
-                    .iter()
-                    .map(|(n, m, i)| {
-                        alloc::format!("{}{}{}", n, if *m { "(M)" } else { "" }, if *i { "" } else { "(noino)" })
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                crate::pr_warn!(
-                    "SWROOT-CHILDREN ({}): {} | src-root-children-now: {}",
-                    kids.len(),
-                    shown,
-                    mnt.root.children.lock().len()
-                );
-            }
             // sc181: rehoming reparented every mountpoint dentry under
             // the moved root — all cached chains changed wholesale.
             mount_index_rebuild(&mut state);
@@ -2620,11 +2589,10 @@ pub fn path_lookup(pathname: &str, flags: u32) -> Result<VfsPath, i32> {
 
     // lb-lane hunt (switch_root /storage invisibility): pid 1's
     // mkdir('/storage/media') gets ENOENT although the moved tmpfs is
-    // confirmed attached at the VFS root's "storage" child
-    // (SWROOT-CHILDREN). The failure exits before the final-dentry
-    // probe, so record the walk's starting identity instead: VFS-root
-    // vs task-root (chroot) dentry pointers and the root's view of
-    // "storage"/"mnt" — the divergence the errnos point at.
+    // confirmed attached at the VFS root. The failure exits before the
+    // final-dentry probe, so record the walk's starting identity instead:
+    // VFS-root vs task-root (chroot) dentry pointers — the divergence the
+    // errnos point at.
     if normalized.as_ref() == "/storage/media" || normalized.as_ref() == "/mnt/sandbox" {
     }
 

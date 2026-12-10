@@ -1048,7 +1048,6 @@ pub fn drm_ioctl(request: u32, arg: usize) -> i64 {
     // released.
     gem_retire_pending();
     let ret = drm_ioctl_inner(request, arg);
-    trace_seq(request, ret);
     trace_ioctl(request, ret);
     ret
 }
@@ -1059,43 +1058,6 @@ pub fn drm_ioctl(request: u32, arg: usize) -> i64 {
 // never reaches the console on this image).
 // ============================================================================
 
-// ============================================================================
-// Full-sequence trace: the Mesa/EGL/composer handshake is a few dozen
-// ioctls at most; per-category counters cannot show WHERE it stops. Log
-// the first 128 ioctls on any /dev/dri node verbatim (pid + request +
-// ret), then keep logging up to 16 DISTINCT request numbers never seen
-// before (Mesa probes several driver-private ioctls mid-sequence).
-// ============================================================================
-
-static SEQ_N: AtomicU32 = AtomicU32::new(0);
-static SEQ_SEEN_REQS: [AtomicU32; 16] = [
-    AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0),
-    AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0),
-    AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0),
-    AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0),
-];
-static SEQ_SEEN_N: AtomicU32 = AtomicU32::new(0);
-
-fn trace_seq(request: u32, ret: i64) {
-    let pid = crate::process::current_pid();
-    let n = SEQ_N.fetch_add(1, Ordering::Relaxed);
-    if n < 128 {
-        crate::pr_warn!("drm[{}] ioctl#{n} {:#x} -> {}", pid, request, ret);
-        return;
-    }
-    // Past the window: only first sightings of a NEW request number —
-    // an unseen probe is the next thing to implement.
-    for slot in SEQ_SEEN_REQS.iter() {
-        if slot.load(Ordering::Relaxed) == request {
-            return;
-        }
-    }
-    let idx = SEQ_SEEN_N.fetch_add(1, Ordering::Relaxed) as usize;
-    if idx < SEQ_SEEN_REQS.len() {
-        SEQ_SEEN_REQS[idx].store(request, Ordering::Relaxed);
-        crate::pr_warn!("drm[{}] new-req {:#x} -> {} (after #{} ioctls)", pid, request, ret, n);
-    }
-}
 static TRACE_COUNTS: [AtomicU32; 8] = [
     AtomicU32::new(0),
     AtomicU32::new(0),

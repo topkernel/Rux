@@ -390,25 +390,6 @@ fn sys_openat_impl(args: SyscallArgs) -> i64 {
                     crate::process::current_pid()
                 );
             }
-        } else if (flags & O_DIRECTORY) != 0 {
-            // The composer's FindAndOpenKmsCard opendir()s /dev/dri and
-            // then openat(dirfd)«card0»s; a successful opendir followed
-            // by NO drm ioctl means readdir/openat/getdents broke —
-            // trace the directory open too so the whole walk is
-            // visible on serial.
-            static DRIDIR_OPEN_N: core::sync::atomic::AtomicUsize =
-                core::sync::atomic::AtomicUsize::new(0);
-            let n = DRIDIR_OPEN_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            if n < 8 {
-                // HOTPATH-PRINT: dri dir-open trace; budget DRIDIR_OPEN_N<8
-                crate::pr_warn!(
-                    "dri-dir-open[{}] '{}' flags {:#x} ok (pid {})",
-                    n,
-                    full_path,
-                    flags,
-                    crate::process::current_pid()
-                );
-            }
         }
     }
 
