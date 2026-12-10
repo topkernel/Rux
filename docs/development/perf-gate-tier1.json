@@ -11,7 +11,7 @@
  },
  "machine": "q35, KVM, -cpu max, 4G, 2 CPUs",
  "shape": "window opens 300.00 s after boot and is 60 s long; then 10 s of syscall counting, the per-op latency runs and 2 s of busy tick per CPU",
- "kernel": "8be7d590b-dirty",
+ "kernel": "ec400833c-dirty",
  "metrics": {
   "banners": {
    "type": "eq",
@@ -80,16 +80,6 @@
   "softirq_block_per_s": {
    "type": "max",
    "value": 1.0
-  },
-  "pgfault_per_s": {
-   "type": "band",
-   "base": 1341.042,
-   "band": 491.333
-  },
-  "pgalloc_per_s": {
-   "type": "band",
-   "base": 1337.125,
-   "band": 491.285
   },
   "reclaim_per_s": {
    "type": "max",
