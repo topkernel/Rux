@@ -84,14 +84,12 @@ else
 fi
 
 # ---- 3. bootreg ----------------------------------------------------------
-# A scripted shell boot: mount /proc, read the clock, write a file,
-# power off by dropping init. PASS = both boots answered, one banner,
-# zero panics.
-bootreg_boot() { # bootreg_boot <qemu...> (stdin = the command script)
-    timeout 120 "$@" > /dev/null 2>&1
-}
-bootreg_run() { # bootreg_run <kernel-path> <image> <qemu-system> <tag> <machine args...>
-    local kernel="$1" img="$2" qemu="$3" tag="$4"; shift 4
+# A scripted shell boot: mount /proc, read the clock, write a file.
+# PASS = the script answered, one banner, zero panics. The qemu budget
+# is per-arch: KVM boots in seconds, the riscv64 TCG boot needs
+# minutes.
+bootreg_run() { # bootreg_run <kernel-path> <image> <qemu-system> <tag> <budget> <machine args...>
+    local kernel="$1" img="$2" qemu="$3" tag="$4" budget="$5"; shift 5
     local log="$OUT/bootreg-$tag.log"
     rm -f "$log"
     {
@@ -104,7 +102,7 @@ bootreg_run() { # bootreg_run <kernel-path> <image> <qemu-system> <tag> <machine
         sleep 1
         echo 'echo BREND'
         sleep 2
-    } | timeout 90 "$qemu" "$@" -display none -serial stdio -monitor none \
+    } | timeout "$budget" "$qemu" "$@" -display none -serial stdio -monitor none \
         -no-reboot -snapshot -kernel "$kernel" \
         -append "root=/dev/vda rw init=/bin/sh console=ttyS0" \
         -drive "file=$img,if=none,id=rootfs,format=raw,file.locking=off" \
@@ -122,12 +120,12 @@ bootreg_run() { # bootreg_run <kernel-path> <image> <qemu-system> <tag> <machine
     return 1
 }
 if [ "$b1" -eq 0 ] && [ -f "$LTP_IMG" ]; then
-    if bootreg_run "$RELEASE_KERNEL" "$LTP_IMG" qemu-system-x86_64 x86 -M q35 -accel kvm -cpu max -m 2G -smp 2; then x=0; else x=1; fi
+    if bootreg_run "$RELEASE_KERNEL" "$LTP_IMG" qemu-system-x86_64 x86 90 -M q35 -accel kvm -cpu max -m 2G -smp 2; then x=0; else x=1; fi
 else
     x=-1
 fi
 if [ "$b2" -eq 0 ] && [ -f "$RISCV_IMG" ]; then
-    if bootreg_run target/riscv64gc-unknown-none-elf/debug/rux "$RISCV_IMG" qemu-system-riscv64 riscv -M virt -accel tcg,thread=multi -cpu rv64 -m 1G -smp 2; then y=0; else y=1; fi
+    if bootreg_run target/riscv64gc-unknown-none-elf/debug/rux "$RISCV_IMG" qemu-system-riscv64 riscv 300 -M virt -accel tcg,thread=multi -cpu rv64 -m 1G -smp 2; then y=0; else y=1; fi
 else
     y=-1
 fi
