@@ -810,21 +810,33 @@ pub fn init_from_cmdline() {
 /// instead of arming. There are no "all"/"none" words in the
 /// reference's set_event — the events/enable file is the all-events
 /// switch.
-fn set_event_write(buf: &[u8]) -> i32 {
+pub(crate) fn set_event_write(buf: &[u8]) -> i32 {
     let text = match core::str::from_utf8(buf) {
         Ok(t) => t,
         Err(_) => return crate::errno::Errno::InvalidArgument.as_neg_i32(),
     };
-    let token = match text.split_whitespace().next() {
-        Some(t) => t,
-        // Only whitespace (the shell's split trailing-newline write):
-        // consumed, nothing applied.
-        None => return 0,
-    };
-    if apply_event_token(token) == 0 {
-        // A token that matches no event is EINVAL (the reference's
-        // __ftrace_set_clr_event_nolock leaves the error set).
-        return crate::errno::Errno::InvalidArgument.as_neg_i32();
+    // The reference processes EVERY token of the write
+    // (ftrace_set_clr_event_nolock walks the buffer line by line), not
+    // just the first one — a single write of
+    // "raw_syscalls:sys_enter raw_syscalls:sys_exit rux:wwcensus" used
+    // to arm only the first event and silently drop the rest. Tokens
+    // already applied stay applied when a later token fails (no
+    // rollback), the same shape as the reference.
+    let mut first_err = 0i32;
+    let mut applied = 0usize;
+    for token in text.split_whitespace() {
+        if apply_event_token(token) == 0 {
+            // A token that matches no event is EINVAL (the reference's
+            // __ftrace_set_clr_event_nolock leaves the error set).
+            if first_err == 0 {
+                first_err = crate::errno::Errno::InvalidArgument.as_neg_i32();
+            }
+        } else {
+            applied += 1;
+        }
+    }
+    if applied == 0 && first_err != 0 {
+        return first_err;
     }
     0
 }
