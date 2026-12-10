@@ -34,17 +34,38 @@ println!("boot: phase {} complete", n);      // Level 6 (alias for pr_info!)
 
 ### Console Output
 
-During boot, all log levels are printed to the UART serial console. After the scheduler starts, the console log level is set to 0 (emergencies only):
+Every console line carries the reference's record prefix — the timestamp
+first, then the optional caller block:
 
-```rust
-// kernel/src/main.rs
-printk::set_console_loglevel(0);
+```text
+[    0.000000] arch: CR4.FSGSBASE enabled
+[   16.747619] [kmsg] hello-from-kmsg
+[   19.873279][    T1] [kmsg] hello-with-caller
 ```
 
-To re-enable console output from userspace:
+- `[SSSSS.UUUUUU]` — seconds since boot (5 wide, grows past five digits)
+  and microseconds (6 digits). On by default; `printk.time=0` on the
+  command line (or `echo N >
+  /sys/module/printk/parameters/time`) turns it off.
+- `[    T1]` — the caller block (`printk.caller=1`, or
+  `/sys/module/printk/parameters/caller`): the thread id of the task
+  that printed, or `[    C0]` (the CPU number) from an interrupt
+  context. Off by default, matching a reference build without
+  CONFIG_PRINTK_CALLER; turning it on matches one with it.
+- A record with several lines repeats the prefix on every line; a
+  record whose text does not end in a newline still ends the line with
+  one.
+
+The timestamp and the caller block are adjacent — the single space
+separating the prefix from the text comes after both.
+
+During boot, all log levels are printed to the UART serial console.
+The console log level follows the `loglevel=` / `quiet` command-line
+parameters (the reference's semantics); to re-enable console output
+from userspace:
 
 ```bash
-# Show all messages (equivalent to Linux's dmesg -n 8)
+# Show all messages (equivalent to the reference's dmesg -n 8)
 dmesg -n 7
 ```
 
@@ -52,33 +73,45 @@ dmesg -n 7
 
 All kernel messages are stored in a 1MB in-memory ring buffer, regardless of the console log level. This buffer is readable via:
 
-- **`/proc/kmsg`** — the standard procfs interface
+- **`/dev/kmsg`** — the record-per-line device (`level,seq,timestamp,-;text`)
+- **`/proc/kmsg`** — the blocking record-at-a-time stream (syslog(2)
+  READ semantics: one record per read, shared consumption cursor,
+  single reader; a second concurrent open answers EBUSY)
 - **`syslog(2)` syscall** — action type 2 (read sequential) or 3 (read all)
 - **`dmesg`** command — reads and displays the buffer
 
-Each record stores the log level, a CLINT timestamp, a sequence number, and up to 256 bytes of text. When the buffer fills, oldest records are overwritten.
+`syslog(2)` and `/proc/kmsg` hand out the syslog format
+`<level>[SSSSS.UUUUUU] text`; the console shows the same lines without
+the `<level>`. Each record stores the log level, the caller id, the
+raw timestamp, a sequence number and up to 256 bytes of text. When the
+buffer fills, oldest records are overwritten.
 
 ## Persistent Log (kmsg to Disk)
 
-**Currently disabled by default**: the initialization call is commented
-out in `kernel/src/main.rs` (`// printk::persistent_log_init();`). When
-enabled, every kernel message is also written to `/var/log/kmsg` on the
-ext4 filesystem, providing crash survivability: if the kernel panics, the
-log file retains the most recent messages across reboots.
+The klogd kernel thread archives the ring to `/var/log/kmsg` on the
+ext4 root — enabled by default from `kernel/src/lib.rs` right after
+the root mount. It is the console tail on disk: every line is stored
+exactly as the console shows it, prefix included.
 
 ### Configuration
 
 - **File path**: `/var/log/kmsg`
-- **Maximum size**: 1MB (ring buffer style, wraps around)
-- **Format**: `[seq] [timestamp_us] <level> message\n`
+- **Maximum size**: 256 KiB (the write offset wraps; the inode size
+  keeps the high-water mark, so after the first wrap the file is a
+  torn window — old tail then new head)
+- **Line format**: the console format (`[SSSSS.UUUUUU] text`, caller
+  block when enabled)
 
 ### How It Works
 
-1. `printk::persistent_log_init()` is called after ext4 mount during boot
-   (currently commented out in `kernel/src/main.rs`)
-2. Every call to `printk()` / `println!()` / `pr_debug!()` triggers a write
-3. Writes are synchronous (ext4 block I/O) — no data loss on panic
-4. When the file exceeds 1MB, writes wrap to the beginning
+1. `printk::persistent_log_init()` runs after the ext4 root is mounted
+   and flushes the whole boot log once immediately.
+2. The klogd thread wakes every 30 s and appends the ring delta (at
+   most 512 records per flush). No kernel-side write happens on the
+   print path itself.
+3. Records live in the ring first; the file is the archive. A failed
+   ext4 write leaves the delta in the ring for the next period (one
+   warn line per failing flush).
 
 ### Reading the Log After a Crash
 
@@ -87,17 +120,12 @@ log file retains the most recent messages across reboots.
 cat /var/log/kmsg
 
 # Show the last 50 lines
-cat /var/log/kmsg | tail -50
+tail -50 /var/log/kmsg
 ```
 
-### Enabling / Disabling
-
-To enable persistent logging, uncomment the initialization in
-`kernel/src/main.rs` (and rebuild):
-
-```rust
-printk::persistent_log_init();
-```
+The pstore record (`/sys/fs/pstore/console-ramoops-0`) complements
+this file for the panic moment itself; `/var/log/kmsg` covers
+steady state and power loss.
 
 ## Panic Handler
 
