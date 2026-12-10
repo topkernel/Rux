@@ -22,6 +22,10 @@ Documentation: **[English](https://topkernel.github.io/Rux/en/)** · **[中文](
 
 <sub>`make oh-run`: the build at 6× speed, then real time from the kernel banner on — the VM starts, OpenHarmony comes up to its lock screen, a swipe unlocks it, the clock opens.</sub>
 
+<img src="docs/images/ubuntu-desktop-2026-12-10.gif" width="720" alt="Terminal on the host: make ubuntu-run builds the kernel, the VM starts, Ubuntu 24.04 boots to the login screen, and after signing in the welcome wizard runs and shell commands are typed in a graphical terminal">
+
+<sub>`make ubuntu-run`: the same take for Ubuntu 24.04 — the build at 10× speed, the boot sped up, the login, the welcome wizard, the shell commands and the mouse work near real time.</sub>
+
 </div>
 
 ---
@@ -95,10 +99,6 @@ Compatibility is proved by booting, not by a syscall list.
 
 **349 system calls** on the asm-generic table · **LTP 1,139 / 1,869** · a **2,706-case** in-kernel suite, green at every merge
 
-<p align="center">
-  <img src="docs/images/ubuntu-desktop-2026-12-10.gif" width="62%">
-</p>
-<p align="center"><sub>Unmodified Ubuntu 24.04: the kernel build, the boot, the login, the welcome wizard, a graphical terminal and mouse work — GDM and GNOME Shell on one kernel that also boots OpenHarmony (the OpenHarmony boot clip is at the top).</sub></p>
 
 Not finished: file metadata paths, several hundred LTP cases, direct I/O at 0.83×, KASLR, an IOMMU, netfilter, working network, IPC and user namespaces.
 
