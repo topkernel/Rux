@@ -952,6 +952,9 @@ pub fn persist_ioc_flags(vfs_inode: &crate::fs::inode::Inode, merged: u32) {
             if let Ok(mut on_disk) = read_inode(fs, vfs_inode.ino as u32) {
                 on_disk.i_flags =
                     (on_disk.i_flags & !FS_FL_USER_MODIFIABLE) | (merged & FS_FL_USER_MODIFIABLE);
+                // read_inode handed the FULL slot in, so the overwrite
+                // of write_inode_disk writes the fields behind 128 back
+                // as they are; only the flags change.
                 if write_inode_disk(fs, vfs_inode.ino as u32, &on_disk).is_ok() {
                     // Keep the VFS-cached Ext4Inode copy in sync.
                     if let Some(sb) = vfs_inode.sb {
