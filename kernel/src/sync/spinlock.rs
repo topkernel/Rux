@@ -806,10 +806,11 @@ impl RawSpinlock {
         // rux:watchdog (retired dfx=watchdog) (dfx-migrate: rux:taskdump kind=WATCHDOG):
         // follow the warning with a full task-state snapshot
         // (silent-wedge diagnosis — CPUs idle + sleepers never woken).
-        if crate::trace::EVENT_TASKDUMP.armed() {
-            crate::trace::trace_taskdump(2, 0);
-            crate::debug::taskdump::dump_all_tasks("deadlock-watchdog");
-        }
+        // UNCONDITIONAL: the deadlock fires seconds into a boot, before
+        // any console can arm the event — the reference's hung_task
+        // detector runs show_state the same way, without a gate.
+        crate::trace::trace_taskdump(2, 0);
+        crate::debug::taskdump::dump_all_tasks("deadlock-watchdog");
 
         // debug-dlspin (D-31): the once-per-lock-address LAST-GASP
         // BUNDLE — inline-symbolized call sites (the stock warn prints
