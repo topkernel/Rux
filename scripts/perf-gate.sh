@@ -353,6 +353,12 @@ ANCHOR = {
     "p6_append": 0.902, "p6_getdents": 35.396, "p6_openclose": 0.601,
     "p6_read_cached": 0.852, "p6_stat": 0.260,
     "p6_write_fsync": 6653.873, "p7_sleep1ms": 4.450,
+    # p_ticks: system-wide ticks/s from the guest probe reading
+    # /proc/stat deltas over 2 s windows (5 windows, median) — the
+    # 12-10-mandate replacement for the Tier-1 tick-dump row. The
+    # aggregate counts ALL cpus (smp2 boards: ~100.5/CPU). Banked from
+    # the ticks1/2/3 boards: all three read 201.00.
+    "p_ticks": 201.0,
 }
 if basefile:
     for line in open(basefile, errors="replace"):

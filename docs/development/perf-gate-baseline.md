@@ -982,3 +982,17 @@ Still open on this shape (perf lane): the syscall-volume /
 clock_gettime / nanosleep rows need the syscost=1 summary the 12-09
 mandate replaced with standard interfaces, and the tick-rate row keeps
 its no-tick-dump instrument gap.
+
+## p_ticks row (12-10): the guest-side tick rate
+
+The Tier-1 tick-dump row's replacement landed in the pbench probe:
+`p_ticks` reads /proc/stat's aggregate cpu line over five 2 s windows
+and reports the median ticks/s — the standard-interface shape the
+12-09 mandate requires (no kernel counter builds). Banked from three
+boards (ticks1/2/3, KVM debug class, smp2): all three read **201.00
+ticks/s system-wide** (~100.5 per CPU), zero spread. The anchor is
+system-wide: smp8 boots will read ~4x the smp2 anchor — compare within
+one machine shape. The Tier-1 tick-dump row stays SKIP on the pa-boot
+shape (its serial never carries tick dumps); the journal-commit
+write-through windows visible in p6_unlink's p99 are the write-through
+commit model's own cost, not a tick-rate signal.
