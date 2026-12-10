@@ -1,10 +1,16 @@
 # JBD2 deferred checkpointing — design
 
 Status: design, not implemented. Root-cause doc for the pbench
-p6_unlink stall tail (40-55 ms windows every ~384 unlinks) and the
-follow-up to the 12-10 hand-over round (which moved the commit off the
-caller onto the commit thread; the residual stalls are this document's
-subject).
+p6_unlink stall tail (40-55 ms windows every ~384 unlinks). The 12-10
+hand-over round (57ee3406e, which moved the commit off the caller onto
+the commit thread) was REVERTED by b8d9811c0: letting revoke-carrying
+transactions onto the thread runs the journal-area slow path in kthread
+context for the first time and wedges the userdata disk (device stops
+completing; init D-sleeps under EXT4_BIG_LOCK; the boot stalls — see
+the revert message for the A/B numbers). The write-through stalls this
+document targets are therefore still present; the redesign below is
+the path that removes them without moving the slow path onto the
+thread.
 
 ## The measured problem
 

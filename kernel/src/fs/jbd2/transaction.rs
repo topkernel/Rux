@@ -280,18 +280,12 @@ pub fn jbd2_journal_stop(handle: &mut Handle) -> Result<(), i32> {
     // (unlink/rmdir/rename-replace) — 8-12 virtio round trips per delete
     // op, the whole journaled mkdrmdir residual. They now ride the
     // transaction that issued them and batch like everything else. The
-    // high-water bounds the per-transaction set (memory + revoke blocks
-    // in the log): ext4 callers start handles with plain
+    // high-water bounds the per-transaction set (memory + one revoke
+    // block's worth of log space): ext4 callers start handles with plain
     // ext4_journal_start(nblocks) — no revoke-credit reservation — so an
-    // unlink loop's revoke-only volume has no other bounder. 2048 = four
-    // revoke blocks at the smallest entry size, (4096 - 12) / 8 each;
-    // the commit sizes revoke blocks dynamically from the committing
-    // set (commit.rs Arm-2) and the journal-span check bounds the total,
-    // so a larger batch just commits once on the thread instead of
-    // forcing four inline stalls through an unlink battery (the 510 cap
-    // put a 15-55 ms write-through window every ~384 unlinks: pbench
-    // p6_unlink slow_i=225/609/993, evenly spaced).
-    const LAZY_COMMIT_MAX_REVOKES: usize = 2048;
+    // unlink loop's revoke-only volume has no other bounder. 510 = one
+    // revoke block at the smallest entry size, (4096 - 12) / 8.
+    const LAZY_COMMIT_MAX_REVOKES: usize = 510;
     if err == 0 && !handle.h_sync {
         let dirty_len = txn.t_dirty_buffers.lock().len();
         let revoke_len = txn.t_revoke_records.lock().len();
@@ -311,51 +305,36 @@ pub fn jbd2_journal_stop(handle: &mut Handle) -> Result<(), i32> {
         // itself, so it stays mutually exclusive with concurrent ext4
         // mutations exactly as the inline commit was.
         //
-        // Revoke-carrying transactions hand over too. The original
-        // restriction ("log-position bookkeeping was never safe to
-        // overlap") predates two facts: the thread's commit is
-        // EXT4_BIG_LOCK-serialized exactly like the inline one (the
-        // same single writer of the journal area), and the slow path
-        // now sizes its revoke blocks from the committing set and runs
-        // the full write-through loop (commit.rs Arm-2), so it is the
-        // identical implementation the inline commit ran — just on the
-        // thread. This is what keeps the unlink family off the
-        // synchronous commit: an unlink loop's revoke volume has no
-        // other bounder than LAZY_COMMIT_MAX_REVOKES (handles carry no
-        // revoke-credit reservation), and the batching cap stays the
-        // bounder — the commit merely moves to the thread. Without
-        // this, every ~510 revokes (≈384 unlinks, one revoke block)
-        // forced the inline commit and the next unlink ate a 15-55 ms
-        // write-through stall (pbench p6_unlink slow_i=225/609/993,
-        // evenly spaced).
-        //
-        // Hand-over-and-return is safe even while the caller holds
-        // EXT4_BIG_LOCK (unlike h_sync, whose caller MUST NOT return
-        // before durability and therefore deadlocks against the
-        // thread's lock acquisition — that path keeps its direct
-        // per-block syncs): the caller's stop returns, the lock
-        // releases with it, and the thread acquires the lock then.
-        if super::kjournald::hand_over(&journal, &txn) {
-            // jbd2_start_commit fires at the handover; the thread
-            // fires jbd2_end_commit when the commit lands (the pair
-            // brackets the async commit like the reference's
-            // thread-side tracepoints).
-            if crate::trace::EVENT_JBD2_START_COMMIT.armed() {
-                if let Some(d) = journal
-                    .j_bio_device
-                    .map(|d| (d.major << 20) | d.first_minor)
-                {
-                    crate::trace::trace_jbd2_start_commit(d, txn.t_tid, 0);
+        // Revoke-free transactions only: the thread then runs the
+        // commit's write-through fast path exclusively (disjoint block
+        // sets, BIG_LOCK-serialized windows). Revoke-carrying commits
+        // would additionally write the journal area (slow path), whose
+        // log-position bookkeeping was never safe to overlap — they keep
+        // the inline commit below, exactly the pre-async behavior.
+        if txn.t_revoke_records.lock().is_empty() {
+            if super::kjournald::hand_over(&journal, &txn) {
+                // jbd2_start_commit fires at the handover; the thread
+                // fires jbd2_end_commit when the commit lands (the pair
+                // brackets the async commit like the reference's
+                // thread-side tracepoints).
+                if crate::trace::EVENT_JBD2_START_COMMIT.armed() {
+                    if let Some(d) = journal
+                        .j_bio_device
+                        .map(|d| (d.major << 20) | d.first_minor)
+                    {
+                        crate::trace::trace_jbd2_start_commit(d, txn.t_tid, 0);
+                    }
                 }
+                handle.h_transaction = None;
+                return Ok(());
             }
+            // Claim lost: another stop of this transaction already
+            // handed it over to the thread. Nothing left to commit
+            // here — the thread owns the registered buffers.
             handle.h_transaction = None;
             return Ok(());
         }
-        // Claim lost: another stop of this transaction already
-        // handed it over to the thread. Nothing left to commit
-        // here — the thread owns the registered buffers.
-        handle.h_transaction = None;
-        return Ok(());
+        // Revoke-carrying transaction: fall through to the inline commit.
     }
 
     // h_sync (fsync/sync) commits inline, as before. Claim the
