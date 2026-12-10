@@ -3208,13 +3208,22 @@ fn generate_vmallocinfo() -> alloc::vec::Vec<u8> {
 
 fn partitions_generate() -> alloc::vec::Vec<u8> {
     let mut out = alloc::string::String::from("major minor  #blocks  name\n\n");
-    if let Some(disk) = crate::drivers::virtio::get_pci_gen_disk() {
-        // get_pci_gen_disk returns the registration-published GenDisk
-        // reference (its own safe accessor shape).
+    // Every registered virtio-blk disk (major 254, minor = slot * 16 —
+    // the same numbers /sys/block/vdX/dev carries). The old body printed
+    // only the FIRST disk hardcoded as vda 254:0, so a two-disk boot's
+    // /proc/partitions never listed vdb and any mknod-from-partitions
+    // userland saw nothing to create.
+    for slot in 0..crate::drivers::virtio::MAX_PCI_BLK_DISKS {
+        let Some(disk) = crate::drivers::virtio::get_pci_gen_disk_at(slot) else {
+            continue;
+        };
         let cap = disk.capacity.load(core::sync::atomic::Ordering::Acquire);
+        let name = alloc::format!("vd{}", (b'a' + slot as u8) as char);
         out.push_str(&alloc::format!(
-            " 254     0 {:>10} vda\n",
-            cap / 2 // sectors -> KiB blocks
+            " 254 {:>4} {:>10} {}\n",
+            slot as u32 * 16,
+            cap / 2, // sectors -> KiB blocks
+            name
         ));
     }
     out.push_str(&alloc::string::String::from_utf8_lossy(
