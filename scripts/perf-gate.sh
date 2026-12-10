@@ -1,31 +1,22 @@
 #!/bin/bash
 # perf-gate.sh — one-command merge-gate performance check (user policy
-# 2026-10-25, AGENTS.md "tiered perf gate"). Automates the tiers
-# against docs/development/perf-gate-baseline.md:
+# 2026-10-25, AGENTS.md "tiered perf gate").
 #
-#   Tier 1  quiet syscost boot (scripts/test/pa_boot.sh: q35, KVM, smp2, 780 s)
-#           -> census, tick rate, syscall volume, per-op avgs, panic/OOM
+#   Tier 1  one quiet OpenHarmony boot of the DEFAULT release kernel
+#           (scripts/test/tier1_boot.py: q35, KVM, smp2; 300 s settle,
+#           60 s passive window; about 7 minutes per boot). Standard interfaces only: procfs and
+#           tracefs, read by the guest probe test/t1probe.c, plus the
+#           scheduler census lines the kernel prints with
+#           trace_event=wwcensus. No instrumented kernel build.
+#           Checks: boot (panic/OOM), census counts, tick delivery,
+#           syscall rate, per-op in-kernel duration (sys_enter/sys_exit
+#           pairs), quiet-window rates and free memory. Bands:
+#           docs/development/perf-gate-tier1.json.
 #   Tier 2  pbench P1-P7 boot (scripts/test/pbench_boot.py) -> median compare
-#           vs the pb1 smoke anchor column (medians only; p99 is
+#           vs the KVM debug-class anchor column (medians only; p99 is
 #           host-noise-dominated — perf-report.md 8.5)
-#   Tier 3  IF=0 share (needs the pa16 EFLAGS probe hooks in the
-#           kernel; on a probe-less kernel the documented proxy is
-#           measured instead: syscost tick-mode kernel share 83-86%)
-#   Domains (guarded: alloc/reclaim, scheduling, filesystem):
-#           from the same Tier-1 log — GRQ hold avg, small_alloc REST
-#           share when rest-sites are dumped, tick-mode kernel share
-#           as the probe-less proxy; buffer-cache hit / fsw classes
-#           only when those instruments are enabled in the build.
-#
-# Usage: run/perf-gate.sh [--tiers 1,2] [--kernel PATH] [--tag NAME]
-#                        [--secs 780] [--skip-boot] [--log PATH]
-#                        [--pbench-baseline FILE]
-#   --skip-boot --log X   re-parse an existing serial log (no QEMU)
-#   --pbench-baseline     a pbench results file whose medians are the
-#                         anchor (default: the pb1 smoke column below)
-# Env: SMP ACCEL (passed to pa-boot.sh), VOLUME_BASE=107500000,
-#      TERM_BASE=8 TERM_BAND=2, REFUSED_BASE=228 REFUSED_BAND=100,
-#      TICK_MIN=99.5, CGAVG_US_BAND="3 4.8", NANOAVG_MS_MAX=244
+#   Tier 3  IF=0 share: needs the EFLAGS probe hooks compiled into the
+#           kernel; a release kernel reports SKIP (NO-DATA) for it.
 #
 # Boots are sequential and this script runs at most one QEMU at a
 # time; it refuses to start when 2+ foreign QEMUs are already up
@@ -33,31 +24,45 @@
 # (same as the LTP flake policy): rerun in isolation before calling a
 # regression.
 #
-# Baseline update rule: the constants below mirror
-# docs/development/perf-gate-baseline.md; when a merge refreshes that
-# table, refresh these constants in the same commit.
+# Baseline update rule: Tier 1 bands live in
+# docs/development/perf-gate-tier1.json and are regenerated with
+#   scripts/test/tier1_boot.py --propose <run dirs that passed>
+# from runs that passed their own gate; refresh that file in the same
+# commit that changes the kernel's performance. Tier 2 anchors are the
+# table in tier2_check and mirror docs/development/perf-gate-baseline.md.
+#
+# Usage: scripts/perf-gate.sh [--tiers 1,2] [--kernel PATH] [--tag NAME]
+#                        [--settle 300] [--secs 480] [--skip-boot]
+#                        [--log DIR] [--pbench-baseline FILE]
+#   --skip-boot --log DIR   re-judge an existing Tier-1 run directory
+#                            (work/tier1/<tag>: serial.log + report.txt)
+#   --settle N              Tier-1 probe start time in guest uptime
+#   --secs N                the old horizon; mapped to --settle N-180
+#   --pbench-baseline       a pbench results file whose medians are the
+#                            anchor (default: the KVM debug-class column)
+# Env: ACCEL, T1_BASELINE (Tier-1 band file), PB_KERNEL, PB_ACCEL
 
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-# int() — sanitize grep-chain vars before integer tests (the [: 0\n0
-# class: grep output can carry embedded newlines; tr strips to digits).
-int() { printf '%s' "$1" | tr -cd 0-9; }
 RUN_BASE="${RUN_BASE:-/tmp/perf-gate}"
 mkdir -p "$RUN_BASE"
 TIERS="1"
 KERNEL=""
 TAG="gate-$(date +%m%d-%H%M)"
-SECS=780
+SETTLE=""
+SECS=""
 SKIP_BOOT=0
 LOG=""
 PB_BASELINE=""
+T1_BASELINE="${T1_BASELINE:-$ROOT/docs/development/perf-gate-tier1.json}"
 
 while [ $# -gt 0 ]; do
     case "$1" in
         --tiers) TIERS="$2"; shift 2 ;;
         --kernel) KERNEL="$2"; shift 2 ;;
         --tag) TAG="$2"; shift 2 ;;
+        --settle) SETTLE="$2"; shift 2 ;;
         --secs) SECS="$2"; shift 2 ;;
         --skip-boot) SKIP_BOOT=1; shift ;;
         --log) LOG="$2"; SKIP_BOOT=1; shift 2 ;;
@@ -65,37 +70,12 @@ while [ $# -gt 0 ]; do
         *) echo "unknown arg: $1" >&2; exit 2 ;;
     esac
 done
-
-# ---- baseline constants (docs/development/perf-gate-baseline.md) ----
-VOLUME_BASE="${VOLUME_BASE:-126000000}"     # pa115debt1 re-bank (main@afc41b8b,
-                                            # load1 6-11): 6394e8ee deepens boots
-                                            # ~36%; enforce load-gated (+-10%)
-TERM_BASE="${TERM_BASE:-8}"; TERM_BAND="${TERM_BAND:-2}"
-# WAKE-REFUSED is boot-progress-coupled on the OH quiet boot: the rows
-# are benign double-wakes (target state=0x0 linked=true — a second wake
-# racing a queued-but-unpicked task; the reference's try_to_wake_up
-# refuses those identically), and the count scales with how far OH init
-# gets spawning services. 2026-12-02 A/B across the F4 park fixes
-# (epoll notify pin + ftruncate fallibility): pre-fix bzImage parked
-# init at its first ext4 create -> 3 events; post-fix bzImage ran the
-# full service storm -> 228. Band re-anchored at 228 +-100 (wide on
-# purpose; the counter conflates progress with wake health until
-# wakewatch splits redundant from lost).
-REFUSED_BASE="${REFUSED_BASE:-228}"; REFUSED_BAND="${REFUSED_BAND:-100}"
-TICK_MIN="${TICK_MIN:-99.5}"                # ticks/s/CPU sustained
-CGAVG_US_MIN="${CGAVG_US_MIN:-3}"           # clock_gettime avg band
-CGAVG_US_MAX="${CGAVG_US_MAX:-4.8}"         # 3-4us +-20%
-NANOAVG_MS_MAX="${NANOAVG_MS_MAX:-244}"     # 203ms (pa50main) +-20%; family
-                                            # 158-222ms through 2026-11-01
-GRQ_AVG_NS_MIN="${GRQ_AVG_NS_MIN:-1200}"    # floor re-banked 2026-11-01
-GRQ_AVG_NS_MAX="${GRQ_AVG_NS_MAX:-7320}"    # (pa115debt1 2786ns, debt3 1215ns)
-SMALL_ALLOC_SHARE_MAX="${SMALL_ALLOC_SHARE_MAX:-10}"  # % of machine
-KSHARE_MIN="${KSHARE_MIN:-83}"              # RETIRED proxy: tick-counter
-KSHARE_MAX="${KSHARE_MAX:-86}"              # semantics changed on this arc —
-                                            # the if0 probe (now on main) is
-                                            # the official Tier-3 measure
-IF0_BASE="${IF0_BASE:-20.4}"; IF0_BAND="${IF0_BAND:-3}"  # Tier 3 re-bank
-                                            # 2026-11-01 (was 25.7 +-2)
+# --secs was the whole boot horizon of the old syscost gate (780 s then,
+# 480 s now); the probe phases after the settle time take about 110 s
+# (window, counting, the per-op loops, the tick check, the census tail).
+# The settle time is counted from boot: the boot burst of the standard
+# image ends by 180 s (trend rows in scripts/test/tier1_boot.py runs).
+[ -z "$SETTLE" ] && [ -n "$SECS" ] && SETTLE=$((SECS - 180))
 
 PASS=0; FAIL=0; SKIP=0
 verdict() { # verdict PASS|FAIL|SKIP|INFO <metric> <value> <band> [note]
@@ -110,211 +90,26 @@ verdict() { # verdict PASS|FAIL|SKIP|INFO <metric> <value> <band> [note]
         "${note:+  [$note]}"
 }
 
-tier1_check() {
-    local log="$1"
-    echo "== Tier 1: quiet syscost boot ($log) =="
-
-    # panic / OOM classes
-    local panics ooms
-    panics=$(grep -c -E "KERNPANIC|kernel panic|Panic" "$log" || true)
-    ooms=$(grep -c -E "Out of memory|oom-kill|OOM kill" "$log" || true)
-    if [ "$panics" = "0" ]; then verdict PASS "kernel panics" "0" "= 0"
-    else verdict FAIL "kernel panics" "$panics" "= 0"; fi
-    if [ "$ooms" = "0" ]; then verdict PASS "OOM lines" "0" "= 0"
-    else verdict FAIL "OOM lines" "$ooms" "= 0"; fi
-
-    # census
-    local term refused
-    term=$(grep -c "TERM-DESCHED engaged" "$log" || true)
-    refused=$(grep -c "WAKE-REFUSED" "$log" || true)
-    if [ "$((term < TERM_BASE - TERM_BAND ? 1 : term > TERM_BASE + TERM_BAND ? 1 : 0))" = 0 ]; then
-        verdict PASS "census TERM-DESCHED" "$term" "$TERM_BASE +-$TERM_BAND"
-    else verdict FAIL "census TERM-DESCHED" "$term" "$TERM_BASE +-$TERM_BAND"; fi
-    if [ "$((refused < REFUSED_BASE - REFUSED_BAND ? 1 : refused > REFUSED_BASE + REFUSED_BAND ? 1 : 0))" = 0 ]; then
-        verdict PASS "census WAKE-REFUSED" "$refused" "$REFUSED_BASE +-$REFUSED_BAND"
-    else verdict FAIL "census WAKE-REFUSED" "$refused" "$REFUSED_BASE +-$REFUSED_BAND"; fi
-    local stranded
-    stranded=$(grep -c "WAKE-STRANDED" "$log" || true)
-    verdict INFO "census WAKE-STRANDED (organic)" "$stranded" "no 1001ms grid class"
-
-    # tick rate per CPU (delta of the last two tick dumps)
-    python3 - "$log" "$TICK_MIN" <<'EOF'
-import re, sys
-log, tick_min = sys.argv[1], float(sys.argv[2])
-dumps = []
-for line in open(log, errors="replace"):
-    m = re.search(r"SYSCOST t=(\d+)s ticks\(u/k/i\): (.*)$", line)
-    if m:
-        per = {}
-        for c, u, k, i in re.findall(r"c(\d+)=(\d+)/(\d+)/(\d+)", m.group(2)):
-            per[int(c)] = int(u) + int(k) + int(i)
-        dumps.append((int(m.group(1)), per))
-ok, msg = True, []
-if len(dumps) >= 2:
-    (t0, p0), (t1, p1) = dumps[-2], dumps[-1]
-    dt = t1 - t0
-    if dt > 0:
-        for c in sorted(p1):
-            if c in p0:
-                rate = (p1[c] - p0[c]) / dt
-                good = rate >= tick_min
-                ok = ok and good
-                msg.append("cpu%d=%.2f/s%s" % (c, rate, "" if good else " LOW"))
-else:
-    ok = False; msg.append("fewer than 2 tick dumps")
-print(("PASS" if ok else "FAIL"), "tick rate /CPU", ", ".join(msg) or "n/a", "min %.1f" % tick_min)
-EOF
-
-    # syscall volume ("syscalls: <kinds> kinds <calls> calls tot=...")
-    local calls
-    calls=$(grep -oE "syscalls: [0-9]+ kinds [0-9]+ calls" "$log" | tail -1 | awk '{print $4}')
-    if [ -n "$calls" ]; then
-        local lo=$((VOLUME_BASE * 90 / 100)) hi=$((VOLUME_BASE * 110 / 100))
-        if [ "$calls" -ge "$lo" ] && [ "$calls" -le "$hi" ]; then
-            verdict PASS "syscall volume" "$calls" "$VOLUME_BASE +-10%"
-        else
-            verdict FAIL "syscall volume" "$calls" "$VOLUME_BASE +-10%" "boot-depth-sensitive"
-        fi
-    else verdict SKIP "syscall volume" "no summary line" "needs syscost=1 boot"; fi
-
-    # per-op avgs from the last syscall dump (by name, arch-independent)
-    python3 - "$log" "$CGAVG_US_MIN" "$CGAVG_US_MAX" "$NANOAVG_MS_MAX" <<'EOF'
-import re, sys
-log = sys.argv[1]
-cg_min, cg_max = float(sys.argv[2]), float(sys.argv[3])
-nano_max_ms = float(sys.argv[4])
-rows = {}
-for line in open(log, errors="replace"):
-    m = re.search(r"SYSCOST t=(\d+)s nr=(\d+) n=(\d+) avg=(\d+)us", line)
-    if m:
-        t, nr, n, avg = int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4))
-        # keep the row from the latest dump that carried this nr
-        if nr not in rows or t >= rows[nr][0]:
-            rows[nr] = (t, n, avg)
-# nr by generic + x86_64 native numbering (the dump prints the native nr)
-CLOCK = (169, 228); NANO = (35, 230)
-def pick(nrs):
-    for nr in nrs:
-        if nr in rows: return rows[nr]
-    return None
-cg = pick(CLOCK); nano = pick(NANO)
-if cg:
-    t, n, avg = cg
-    ok = cg_min <= avg <= cg_max
-    print(("PASS" if ok else "FAIL"), "clock_gettime avg", "%dus n=%d t=%ds" % (avg, n, t),
-          "%.0f-%.0fus" % (cg_min, cg_max))
-else:
-    print("SKIP clock_gettime avg  no row  needs syscost=1 boot")
-if nano:
-    t, n, avg = nano
-    # Banked from pa50main (quiet window, load1=0/qemus=1, PURE main
-    # ddb3ed01): 203 ms avg, n=26,945. Band 203ms +-20% (163-244 ms);
-    # observed cross-run range 174-222 ms (pa41gate/pa46main/pa46f4r2/
-    # pa27), workload-mix dependent but the mix is stable across boots
-    # of this image class.
-    ok = avg / 1000.0 <= nano_max_ms
-    print(("PASS" if ok else "FAIL"), "nanosleep avg", "%dus n=%d t=%ds" % (avg, n, t),
-          "<=%.0fms (pa50main 203ms +-20%%)" % nano_max_ms)
-else:
-    print("SKIP nanosleep avg  no row  needs syscost=1 boot")
-EOF
-}
-
-domain_check() {
-    local log="$1" smp="${SMP:-2}"
-    echo "== Domains: guarded hot paths ($log) =="
-
-    if grep -q "rest-site" "$log"; then
-        python3 - "$log" "$SECS" "$smp" "$GRQ_AVG_NS_MIN" "$GRQ_AVG_NS_MAX" \
-                    "$SMALL_ALLOC_SHARE_MAX" <<'EOF'
-import re, sys
-log, secs, smp = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
-grq_min, grq_max = float(sys.argv[4]), float(sys.argv[5])
-share_max = float(sys.argv[6])
-sites = {}
-for line in open(log, errors="replace"):
-    m = re.search(r"SYSCOST t=\d+s rest-site\s+\d+: (\S+?):(\d+) n=(\d+) tot=(\d+)ms avg=(\d+)ns", line)
-    if m:
-        f, ln, n, tot, avg = m.group(1), int(m.group(2)), int(m.group(3)), int(m.group(4)), int(m.group(5))
-        key = "%s:%d" % (f, ln)
-        sites[key] = (n, tot, avg)
-machine_ms = secs * smp * 1000
-# scheduling: the GRQ hold site (sched.rs, top-n site there)
-grq = max((s for k, s in sites.items() if "sched.rs" in k),
-          key=lambda s: s[0], default=None)
-if grq:
-    ok = grq_min <= grq[2] <= grq_max
-    print(("PASS" if ok else "FAIL"), "GRQ avg hold", "%dns n=%d" % (grq[2], grq[0]),
-          "%.0f-%.0fns" % (grq_min, grq_max))
-else:
-    print("SKIP GRQ avg hold  no sched.rs rest-site")
-# alloc: small_alloc family share of machine time
-sa_ms = sum(t for k, (n, t, a) in sites.items() if "small_alloc" in k)
-share = 100.0 * sa_ms / machine_ms if machine_ms else 0
-print(("PASS" if share <= share_max else "FAIL"), "small_alloc REST share",
-      "%.1f%% (%dms)" % (share, sa_ms), "<=%.0f%%" % share_max)
-EOF
+tier1_run() { # tier1_run <kernel|-> <run dir|-> : the Tier-1 boot and its verdicts
+    local kernel="$1" log="$2" args=() rc
+    if [ -n "$log" ]; then
+        args=(--parse "$log")
+        echo "== Tier 1: judging run directory $log =="
     else
-        # Probe-less kernel: the documented proxy (baseline Tier-3 note)
-        python3 - "$log" "$KSHARE_MIN" "$KSHARE_MAX" <<'EOF'
-import re, sys
-log, lo, hi = sys.argv[1], float(sys.argv[2]), float(sys.argv[3])
-last = None
-for line in open(log, errors="replace"):
-    m = re.search(r"SYSCOST t=(\d+)s ticks\(u/k/i\): (.*)$", line)
-    if m:
-        last = m.group(2)
-if not last:
-    print("SKIP tick-mode kernel share  no tick dumps")
-    raise SystemExit
-tot_k = tot = 0
-for c, u, k, i in re.findall(r"c(\d+)=(\d+)/(\d+)/(\d+)", last):
-    tot_k += int(k); tot += int(u) + int(k) + int(i)
-share = 100.0 * tot_k / tot if tot else 0
-print(("PASS" if lo <= share <= hi else "INFO"),
-      "tick-mode kernel share (proxy; no rest-sites dumped)",
-      "%.1f%%" % share, "%.0f-%.0f%%" % (lo, hi),
-      "alloc/sched domain checks need the pa16 probe hooks")
-EOF
+        args=(--bzimage "$kernel" --tag "$TAG")
+        [ -n "$SETTLE" ] && args+=(--settle "$SETTLE")
+        echo "== Tier 1: quiet boot on the default kernel ($kernel), ~7 min =="
     fi
-    verdict SKIP "buffer-cache hit rate" "not in this build" "needs cache-stats instrument"
-    verdict SKIP "fsw sync-write classes" "not in this build" "needs fsw=1 boot"
-}
+    python3 "$ROOT/scripts/test/tier1_boot.py" "${args[@]}" --baseline "$T1_BASELINE"
+    rc=$?
+    case "$rc" in
+        0) verdict PASS "Tier 1 (all metrics)" "see table above" "" ;;
+        1) verdict FAIL "Tier 1 (a metric failed)" "see table above" "" ;;
+        2) verdict SKIP "Tier 1" "driver/build failure" "" "see log" ;;
 
-tier3_check() {
-    local log="$1"
-    echo "== Tier 3: IF=0 share (pa16 probe hooks) =="
-    if ! grep -q "if0 cpu=" "$log"; then
-        verdict SKIP "IF=0 share" "probe not enabled" "needs the EFLAGS probe armed"
-        return
-    fi
-    python3 - "$log" "$IF0_BASE" "$IF0_BAND" <<'EOF'
-import re, sys
-log, base, band = sys.argv[1], float(sys.argv[2]), float(sys.argv[3])
-# SYSCOST t=Ns if0 cpu=C: tot=<ms> rest=... hard=... soft=... uart=...
-#              nseg=... max=... heal=...n/<ms> miss=<n>n
-last = {}
-for line in open(log, errors="replace"):
-    m = re.search(r"SYSCOST t=(\d+)s if0 cpu=(\d+): tot=(\d+)ms.*?miss=(\d+)n", line)
-    if m:
-        last[int(m.group(2))] = (int(m.group(1)), int(m.group(3)), int(m.group(4)))
-if not last:
-    print("SKIP IF=0 share  no if0 dumps")
-    raise SystemExit
-shares, miss = [], 0
-for cpu, (t, tot_ms, m) in sorted(last.items()):
-    if t > 0:
-        shares.append(100.0 * tot_ms / (t * 1000))
-        miss = max(miss, m)
-if shares:
-    share = sum(shares) / len(shares)
-    ok = (base - band <= share <= base + band) and miss == 0
-    print(("PASS" if ok else "FAIL"), "IF=0 share of machine",
-          "%.1f%% (cpus: %s, heal miss=%d)" % (share, ",".join("%.1f" % s for s in shares), miss),
-          "%.1f +-%.1fpp, miss=0" % (base, band))
-else:
-    print("SKIP IF=0 share  no tot= field")
-EOF
+        *) verdict SKIP "Tier 1" "NO-DATA" "" "see log" ;;
+    esac
+    return $rc
 }
 
 tier2_check() {
@@ -411,34 +206,25 @@ fi
 
 # ---- kernel defaults -------------------------------------------------
 if [ -z "$KERNEL" ] && [ "$SKIP_BOOT" = "0" ]; then
-    KERNEL="$ROOT/target/x86_64-unknown-none/debug/bzImage"
-    [ -f "$KERNEL" ] || KERNEL="$ROOT/target/x86_64-unknown-none/release/bzImage"
+    KERNEL="$ROOT/target/x86_64-unknown-none/release/bzImage"
+    [ -f "$KERNEL" ] || KERNEL="$ROOT/target/x86_64-unknown-none/debug/bzImage"
 fi
 
-echo "perf-gate: tiers=[$TIERS] tag=$TAG kernel=${KERNEL:-none} secs=$SECS"
+echo "perf-gate: tiers=[$TIERS] tag=$TAG kernel=${KERNEL:-none} settle=${SETTLE:-default}"
 RC=0
 
 if [[ ",$TIERS," == *,1,* ]]; then
-    SERIAL="${RUN_BASE:-$ROOT/run}/pa-$TAG-serial.log"
-    if [ "$SKIP_BOOT" = "0" ]; then
-        echo "== booting (quiet syscost, pa-boot.sh; ~$((SECS/60)) min) =="
-        SMP="${SMP:-2}" ACCEL="${ACCEL:-kvm}" \
-            "$ROOT/scripts/test/pa_boot.sh" "$TAG" "$KERNEL" "$SECS" \
-            > "${RUN_BASE:-$ROOT/run}/perf-gate-$TAG-boot.log" 2>&1
-        RC=$?
-        echo "boot rc=$RC serial=$SERIAL"
-    else
-        SERIAL="${LOG:-${RUN_BASE:-$ROOT/run}/pa-$TAG-serial.log}"
+    if [ "$SKIP_BOOT" = "0" ] && [ ! -f "$KERNEL" ]; then
+        echo "no kernel at $KERNEL (build with: make build-x86-release)" >&2
+        exit 3
     fi
-    if [ ! -f "$SERIAL" ]; then
-        echo "no serial log at $SERIAL" >&2; exit 3
+    tier1_run "$KERNEL" "$LOG" > "${RUN_BASE:-$ROOT/run}/perf-gate-$TAG-tier1.log" 2>&1
+    RC=$?
+    cat "${RUN_BASE:-$ROOT/run}/perf-gate-$TAG-tier1.log"
+    if [[ ",$TIERS," == *,3,* ]]; then
+        echo "== Tier 3: IF=0 share (EFLAGS probe hooks) =="
+        verdict SKIP "IF=0 share" "not measured" "release kernel: no standard interface reports it"
     fi
-    tier1_check "$SERIAL"
-    domain_check "$SERIAL"
-    if [[ ",$TIERS," == *,3,* ]]; then tier3_check "$SERIAL"; fi
-    # human-readable dump alongside the machine checks
-    python3 "$ROOT/scripts/test/pa_parse.py" "$SERIAL" > "${RUN_BASE:-$ROOT/run}/perf-gate-$TAG-parse.txt" 2>/dev/null
-    echo "(full syscost dump: run/perf-gate-$TAG-parse.txt)"
 fi
 
 if [[ ",$TIERS," == *,2,* ]] && [ "$SKIP_BOOT" = "0" ]; then
@@ -448,5 +234,6 @@ fi
 echo
 echo "perf-gate done: see verdicts above (PASS/FAIL/SKIP/INFO per metric)."
 echo "FAIL does not auto-block: apply the rerun-once rule, then weigh against"
-echo "docs/development/perf-gate-baseline.md."
+echo "docs/development/perf-gate-baseline.md and perf-gate-tier1.json."
+if [ "$RC" -eq 3 ] || [ "$SKIP" -gt 0 ]; then exit 3; fi
 exit $([ "$FAIL" -gt 0 ] && echo 1 || echo 0)
