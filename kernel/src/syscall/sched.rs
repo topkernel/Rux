@@ -126,6 +126,23 @@ pub fn sys_getpriority(args: SyscallArgs) -> i64 {
     }
 }
 
+/// Permission to change another task's scheduling: the caller's euid
+/// matches the target's real or effective uid (reference check_same_owner
+/// in kernel/sched/core.c, set_one_prio_perm in kernel/sys.c), or the
+/// caller holds CAP_SYS_NICE. The caller's own tasks and threads always
+/// pass (they share the credentials), so the setters stop refusing
+/// setpriority/setaffinity on the caller's own thread group while other
+/// users' tasks stop being changeable without CAP_SYS_NICE.
+fn may_change_sched_of(target_uid: u32, target_euid: u32) -> bool {
+    if let Some(cur) = crate::sched::current() {
+        let c = cur.cred();
+        if c.euid == target_euid || c.euid == target_uid {
+            return true;
+        }
+    }
+    crate::security::capable(crate::security::CAP_SYS_NICE)
+}
+
 /// sys_setpriority - Set process priority
 ///
 /// # Arguments
@@ -186,7 +203,6 @@ pub fn sys_setpriority(args: SyscallArgs) -> i64 {
         _ => return -(errno::EINVAL as i64),
     }
 
-    let current_pid = crate::process::current_pid();
     let mut last_err: i64 = 0;
     let mut applied = 0usize;
 
@@ -200,19 +216,18 @@ pub fn sys_setpriority(args: SyscallArgs) -> i64 {
             continue;
         };
 
-        // Permission checks (Linux setpriority):
-        // - another process's priority requires CAP_SYS_NICE (EPERM);
-        // - RAISING priority (lowering nice) requires CAP_SYS_NICE even for
-        //   self (EACCES) — previously any self-renice passed (review批次1).
+        // Permission checks (reference kernel/sys.c set_one_prio):
+        // - a task owned by another user requires CAP_SYS_NICE (EPERM) —
+        //   the caller's own processes and threads do not;
+        // - RAISING priority (lowering nice) requires CAP_SYS_NICE for any
+        //   target (EACCES) — previously any self-renice passed (review批次1).
         let cur_nice = task.nice();
-        if target_pid != current_pid {
-            if !crate::security::capable(crate::security::CAP_SYS_NICE) {
-                last_err = -(errno::EPERM as i64);
-                continue;
-            }
-        } else if niceval < cur_nice
-            && !crate::security::capable(crate::security::CAP_SYS_NICE)
-        {
+        let tcred = task.cred();
+        if !may_change_sched_of(tcred.uid, tcred.euid) {
+            last_err = -(errno::EPERM as i64);
+            continue;
+        }
+        if niceval < cur_nice && !crate::security::capable(crate::security::CAP_SYS_NICE) {
             last_err = -(errno::EACCES as i64);
             continue;
         }
@@ -328,11 +343,21 @@ pub fn sys_sched_setscheduler(args: SyscallArgs) -> i64 {
 
     // Permission check: moving ANY task (including self) ONTO an RT/DL
     // policy requires CAP_SYS_NICE — self could otherwise lock up every
-    // CPU with SCHED_FIFO (review syscallb-H12/P06).
+    // CPU with SCHED_FIFO (review syscallb-H12/P06). Another user's task:
+    // CAP_SYS_NICE (reference user_check_sched_setscheduler ->
+    // check_same_owner, which runs after the parameter checks: bad
+    // parameters are EINVAL first). Without it any user could move init
+    // or another user's tasks to SCHED_IDLE.
     if matches!(policy, SCHED_FIFO | SCHED_RR | SCHED_DEADLINE)
         && !crate::security::capable(crate::security::CAP_SYS_NICE)
     {
         return -(errno::EPERM as i64);
+    }
+    {
+        let tcred = task.cred();
+        if !may_change_sched_of(tcred.uid, tcred.euid) {
+            return -(errno::EPERM as i64);
+        }
     }
 
     // Priority validation (review PROC-P06): RT priorities live in
@@ -462,7 +487,8 @@ pub fn sys_sched_setparam(args: SyscallArgs) -> i64 {
     // (dequeue + field update + re-enqueue under the GRQ lock) and mirror
     // the setscheduler validation.
     let policy = task.policy();
-    if matches!(policy, crate::process::task::SchedPolicy::Fifo | crate::process::task::SchedPolicy::Rr) {
+    let is_rt = matches!(policy, crate::process::task::SchedPolicy::Fifo | crate::process::task::SchedPolicy::Rr);
+    if is_rt {
         // RT parameter changes require CAP_SYS_NICE, mirroring the RT
         // policy-switch check in sys_sched_setscheduler.
         if !crate::security::capable(crate::security::CAP_SYS_NICE) {
@@ -472,12 +498,25 @@ pub fn sys_sched_setparam(args: SyscallArgs) -> i64 {
         if !(1..=99).contains(&param.sched_priority) {
             return -(errno::EINVAL as i64);
         }
-        // change_task_policy takes the GRQ lock internally and
-        // re-positions the task in the RT priority lists.
-        crate::sched::change_task_policy(task, policy, param.sched_priority as u32);
     } else if param.sched_priority != 0 {
         // Non-RT policies must carry priority 0 (review PROC-P06).
         return -(errno::EINVAL as i64);
+    }
+
+    // Another user's task: CAP_SYS_NICE (reference sched_setparam ->
+    // __sched_setscheduler -> user_check_sched_setscheduler ->
+    // check_same_owner, after the parameter checks).
+    {
+        let tcred = task.cred();
+        if !may_change_sched_of(tcred.uid, tcred.euid) {
+            return -(errno::EPERM as i64);
+        }
+    }
+
+    if is_rt {
+        // change_task_policy takes the GRQ lock internally and
+        // re-positions the task in the RT priority lists.
+        crate::sched::change_task_policy(task, policy, param.sched_priority as u32);
     }
 
     0
@@ -731,8 +770,25 @@ pub fn sys_sched_setattr(args: SyscallArgs) -> i64 {
 
     // Permission check: moving ANY task (including self) ONTO an RT/DL
     // policy requires CAP_SYS_NICE — mirrors sys_sched_setscheduler
-    // (review syscallb-H12/P06).
+    // (review syscallb-H12/P06). Another user's task: CAP_SYS_NICE
+    // (reference user_check_sched_setscheduler -> check_same_owner).
     if matches!(policy, SCHED_FIFO | SCHED_RR | SCHED_DEADLINE)
+        && !crate::security::capable(crate::security::CAP_SYS_NICE)
+    {
+        return -(errno::EPERM as i64);
+    }
+    {
+        let tcred = task.cred();
+        if !may_change_sched_of(tcred.uid, tcred.euid) {
+            return -(errno::EPERM as i64);
+        }
+    }
+
+    // Fair policies: lowering nice is a priority raise and needs
+    // CAP_SYS_NICE, the same rule setpriority applies (reference
+    // user_check_sched_setscheduler: is_nice_reduction or req_priv).
+    if matches!(policy, SCHED_NORMAL | SCHED_BATCH)
+        && (attr.sched_nice as i32).clamp(MIN_NICE, MAX_NICE) < task.nice()
         && !crate::security::capable(crate::security::CAP_SYS_NICE)
     {
         return -(errno::EPERM as i64);
@@ -907,9 +963,14 @@ pub fn sys_sched_setaffinity(args: SyscallArgs) -> i64 {
         let Some(target) = crate::process::find_task_by_pid(pid) else {
             return -(errno::ESRCH as i64);
         };
-        let same = core::ptr::eq(target, current as &crate::process::task::Task);
-        if !same && !crate::security::capable(crate::security::CAP_SYS_NICE) {
-            return -(errno::EPERM as i64);
+        // Another user's task needs CAP_SYS_NICE (reference
+        // sched_setaffinity: check_same_owner) — the caller's own threads
+        // do not (pthread_setaffinity_np on a worker thread).
+        {
+            let tcred = target.cred();
+            if !may_change_sched_of(tcred.uid, tcred.euid) {
+                return -(errno::EPERM as i64);
+            }
         }
         target
     };
