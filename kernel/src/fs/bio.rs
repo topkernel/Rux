@@ -614,19 +614,13 @@ impl BlockCache {
         }
         // bucket lock released; entry is unpinnable and unhashed
 
-        // rux:exthunt (retired dfx=exthunt): the victim left the hash — from here until the
-        // Phase-4 sync lands, every lookup of this key misses and may
-        // fabricate a fresh entry over stale disk (the unhashed-victim
-        // window; see the tracers in ext4/extent.rs).
+        // The victim has left the hash: until its Phase-4 sync lands,
+        // every lookup of this key misses. v_dirty feeds the ordered-
+        // publication flush + sync below.
         let ve = entry_ref(victim);
         let vkey = ve.key;
         let v_dirty = ve.bh().is_some_and(|bh| bh.is_dirty());
         drop(ve);
-        if crate::trace::EVENT_EXTHUNT.armed()
-            && crate::fs::ext4::extent::exthunt_phys_watched(vkey.2)
-        {
-            crate::fs::ext4::extent::exthunt_evict_unhash(vkey.2, v_dirty);
-        }
 
         {
             let mut lru = self.lru.lock_irqsave();
@@ -656,11 +650,6 @@ impl BlockCache {
                     Some(Err(e)) => e,
                     None => -5,
                 };
-                if crate::trace::EVENT_EXTHUNT.armed()
-                    && crate::fs::ext4::extent::exthunt_phys_watched(vkey.2)
-                {
-                    crate::fs::ext4::extent::exthunt_evict_done(vkey.2, sync_rc);
-                }
                 crate::debug::fsw::note_evict(true);
             } else {
                 crate::debug::fsw::note_evict(false);
@@ -780,8 +769,6 @@ impl BlockCache {
                         // Being evicted: treat as not found — pinning it
                         // would hand out a buffer that is about to be
                         // freed (R7-C1 resurrection race).
-                        // rux:exthunt (retired dfx=exthunt): same-key eviction = miss-causing
-                        // event (see bread_async Phase 1).
                         if entry.key == (device_major, device_minor, blocknr) {
                             skipped_evicting = true;
                         }
@@ -790,57 +777,11 @@ impl BlockCache {
                         continue;
                     }
                     if entry.key == (device_major, device_minor, blocknr) {
-                        // rux:exthunt (retired dfx=exthunt): a SECOND live entry for the same
-                        // block forks the buffer-cache view — writers and
-                        // readers can land on different copies (the
-                        // zzprobe4/ftest04 extent-revert family). Count
-                        // same-key entries in the chain and report via
-                        // the no-lock console (bucket spinlock held, same
-                        // discipline as the dead-bh tripwire below).
-                        if crate::trace::EVENT_EXTHUNT.armed() {
-                            let mut dup = 0usize;
-                            let mut c2 = bucket.head;
-                            while let Some(cp2) = c2 {
-                                let e2 = entry_ref(cp2);
-                                if e2.bh().is_some()
-                                    && e2.key == (device_major, device_minor, blocknr)
-                                {
-                                    dup += 1;
-                                }
-                                c2 = e2.hash_next;
-                            }
-                            if dup >= 2 {
-                                use core::sync::atomic::{
-                                    AtomicUsize, Ordering,
-                                };
-                                static DUPR: AtomicUsize = AtomicUsize::new(0);
-                                if DUPR.fetch_add(1, Ordering::Relaxed) < 20 {
-                                    let msg = b"EXT-HUNT-BHDUP blk=";
-                                    {
-                                        for &b in msg {
-                                            crate::console::putchar_no_lock(b);
-                                        }
-                                        let mut v = blocknr;
-                                        let mut digs = [0u8; 20];
-                                        let mut n = 0;
-                                        if v == 0 {
-                                            digs[0] = b'0';
-                                            n = 1;
-                                        }
-                                        while v > 0 {
-                                            digs[n] = b'0' + (v % 10) as u8;
-                                            n += 1;
-                                            v /= 10;
-                                        }
-                                        while n > 0 {
-                                            n -= 1;
-                                            crate::console::putchar_no_lock(digs[n]);
-                                        }
-                                        crate::console::putchar_no_lock(b'\n');
-                                    }
-                                }
-                            }
-                        }
+                        // A SECOND live entry for the same block forks the
+                        // buffer-cache view — writers and readers can land
+                        // on different copies (the zzprobe4/ftest04
+                        // extent-revert family). The R9 intact-buffer
+                        // tripwire below stays the last-line guard.
                         // R9 tripwire: hand out only intact buffers. A len-0
                         // b_data is freed-and-reused memory (BufferHead::new
                         // always allocates block_size bytes); serving it
@@ -915,8 +856,6 @@ impl BlockCache {
             }
 
             // Phase 2: Read from disk (no locks held)
-            // rux:exthunt (retired dfx=exthunt): fresh-entry fabrication, sync path.
-            crate::fs::ext4::extent::exthunt_fab(blocknr, skipped_evicting, true);
             let mut bh = Box::new(BufferHead::new(blocknr, self.block_size));
 
             if let Err(_) = blkdev::blkdev_read(
@@ -1587,11 +1526,10 @@ pub fn bread_async(
                 // R9-9: same guards as get() — skip entries being evicted
                 // and dead (freed/reused) BufferHeads.
                 if entry.evicting {
-                    // rux:exthunt (retired dfx=exthunt): an evicting entry with OUR key is the
-                    // miss-causing event — its Phase-4 sync may not have
-                    // landed, so a Phase-2 fabrication would read stale
-                    // disk over a block whose only dirty copy is the
-                    // victim. Recorded for the Phase-2 print.
+                    // An evicting entry with OUR key is the miss-causing
+                    // event — its Phase-4 sync may not have landed; the
+                    // fabrication below must sync the victim first
+                    // (skipped_evicting records it).
                     if entry.key == (device_major, device_minor, blocknr) {
                         skipped_evicting = true;
                     }
@@ -1659,18 +1597,6 @@ pub fn bread_async(
                     // wake-nested-in-a-driver-lock site; INV-LOCK-6).
                     drop(lru);
                     drop(bucket);
-                    // rux:exthunt (retired dfx=exthunt): block-cache hit truth (buffer pointer +
-                    // first bytes) — see exthunt_rxbit/exthunt_rxbhit.
-                    // SAFETY: hit_bh passed the b_data length guard above.
-                    {
-                        let d = bh_data(&hit_bh);
-                        crate::fs::ext4::extent::exthunt_rxbhit(
-                            blocknr,
-                            d.as_ptr(),
-                            d[0],
-                            d[1],
-                        );
-                    }
                     completion.complete(0);
                     return Some(hit_bh);
                 }
@@ -1692,9 +1618,6 @@ pub fn bread_async(
         // Phase 2: Cache miss — submit async I/O (no lock held).
         // Uninit buffer: the device DMA fills every byte; zero-filling 4 KiB
         // per block was measurable waste on the batch read-ahead path.
-        // rux:exthunt (retired dfx=exthunt): fresh-entry fabrication (adjudicates the unhashed
-        // evicting-victim race — see the tracers in ext4/extent.rs).
-        crate::fs::ext4::extent::exthunt_fab(blocknr, skipped_evicting, false);
         let block_size = cache.block_size;
         let mut bh = Box::new(BufferHead::new_uninit(blocknr, block_size));
         bh.set_device(device);
@@ -1879,19 +1802,12 @@ pub fn block_cached(device: &'static blkdev::GenDisk, blocknr: u64) -> bool {
         let cache = get_block_cache();
         let index = cache.hash_index(device_major, device_minor, blocknr);
         let bucket = cache.buckets[index].lock_irqsave();
-        // rux:exthunt (retired dfx=exthunt): detect the guard's blind spot under the lock (an
-        // evicting same-key entry makes this lookup return false while the
-        // victim's dirty data may not be on disk yet); print after release.
-        let mut evicting_match = false;
         let mut current = bucket.head;
         while let Some(entry_ptr) = current {
             let entry = entry_ref(entry_ptr);
             // Same validity guards as bread_async Phase 1: skip entries
             // being evicted and dead (freed/reused) BufferHeads.
             if entry.evicting {
-                if entry.key == (device_major, device_minor, blocknr) {
-                    evicting_match = true;
-                }
                 current = entry.hash_next;
                 continue;
             }
@@ -1903,10 +1819,6 @@ pub fn block_cached(device: &'static blkdev::GenDisk, blocknr: u64) -> bool {
                 return true; // SpinlockGuard drops on early return
             }
             current = entry.hash_next;
-        }
-        drop(bucket);
-        if evicting_match {
-            crate::fs::ext4::extent::exthunt_bc_blind(blocknr);
         }
         false
     }
