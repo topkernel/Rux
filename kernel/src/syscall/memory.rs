@@ -593,7 +593,12 @@ fn sys_mmap_inner(args: [u64; 6]) -> i64 {
                     // inside the handler would be a TOCTOU type confusion.
                     match crate::io_uring::io_uring_mmap_handler(&file, addr, actual_length, offset, prot_flags) {
                         Ok(mapped) => return mapped as i64,
-                        Err(e) => return -(e as i64),
+                        // The handler's errors are already negative errnos —
+                        // a plain -(...) turned EINVAL into +22, which the
+                        // caller read as a mapped address (measured: mmap on
+                        // an io_uring fd with a bad offset returned the
+                        // address 22, MAP_FAILED never seen).
+                        Err(e) => return e as i64,
                     }
                 }
             }
@@ -640,7 +645,9 @@ fn sys_mmap_inner(args: [u64; 6]) -> i64 {
                         prot_flags,
                     ) {
                         Ok(mapped) => mapped as i64,
-                        Err(e) => -(e as i64),
+                        // binder_mmap_handler returns negative errnos too —
+                        // the same double-negation face as the io_uring path.
+                        Err(e) => e as i64,
                     };
                 }
             }

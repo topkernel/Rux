@@ -398,6 +398,8 @@ pub mod link;
 #[cfg(feature = "unit-test")]
 pub mod pipe2;
 #[cfg(feature = "unit-test")]
+pub mod io_uring_abi;
+#[cfg(feature = "unit-test")]
 pub mod ext4_allocator;
 #[cfg(feature = "unit-test")]
 pub mod ext4_file_write;
@@ -872,6 +874,9 @@ pub fn run_all_tests() {
 
     test_group_start("pipe2");
     pipe2::test_pipe2();
+
+    test_group_start("io_uring abi");
+    io_uring_abi::test_io_uring_abi();
 
     test_group_start("ext4_allocator");
     ext4_allocator::test_ext4_allocator();

@@ -44,7 +44,11 @@ const IORING_FEAT_RW_CUR_POS:    u32 = 1 << 3;
 
 // mmap offsets
 const IORING_OFF_SQ_RING:   u64 = 0x0000_0000;
-const IORING_OFF_CQ_RING:   u64 = 0x8000_0000;
+// Reference include/uapi/linux/io_uring.h: 0x8000000 — the old 0x8000_0000
+// was 8x too big, so every real liburing CQ mmap (offset & mask = 0x800000)
+// matched no region and EINVAL'd; the kernel's own tests passed the same
+// wrong constant and never noticed.
+const IORING_OFF_CQ_RING:   u64 = 0x0800_0000;
 const IORING_OFF_SQES:      u64 = 0x1000_0000;
 const IORING_OFF_MMAP_MASK: u64 = 0xf800_0000;
 
@@ -243,7 +247,7 @@ impl Drop for RingRef {
 
 // ==================== Ring Layout Helpers ====================
 
-const PAGE_SIZE: usize = 4096;
+pub const PAGE_SIZE: usize = 4096;
 
 /// SQ ring size: header (6 * 4 = 24 bytes) + index array (4 * entries).
 fn sq_ring_size(entries: u32) -> usize {
@@ -480,6 +484,26 @@ pub static IO_URING_OPS: FileOps = FileOps::builder()
 
 // ==================== mmap Handler ====================
 
+/// Page-aligned mapping length for a ring mmap of `length` bytes over a
+/// region of `region_size` bytes. The reference
+/// (io_uring_validate_mmap_request + do_mmap) accepts any length up to the
+/// region size: do_mmap page-aligns the caller's length first, and
+/// liburing maps the rings with their exact byte sizes (sq_off.array +
+/// 4 * entries, cq_off.cqes + 16 * entries, 64 * entries for the SQEs) —
+/// none of them page multiples, so the old exact-size rule EINVAL'd every
+/// liburing mmap (and the syscall layer turned that into a bogus positive
+/// return). EINVAL for 0 or a length past the region.
+pub fn ring_map_len(length: usize, region_size: usize) -> Result<usize, i32> {
+    let map_len = match length.checked_add(PAGE_SIZE - 1) {
+        Some(v) => v & !(PAGE_SIZE - 1),
+        None => return Err(-22),
+    };
+    if map_len == 0 || map_len > region_size {
+        return Err(-22);
+    }
+    Ok(map_len)
+}
+
 /// Handle mmap on an io_uring fd — maps ring buffers to userspace.
 /// `file` must already be ops-verified as an io_uring file by the caller
 /// (passing the fd here again would re-fetch it — a TOCTOU type confusion).
@@ -510,9 +534,8 @@ pub fn io_uring_mmap_handler(
         _ => return Err(-22), // EINVAL
     };
 
-    if length != region.size {
-        return Err(-22);
-    }
+    let map_len = ring_map_len(length, region.size)?;
+    let map_pages = map_len / PAGE_SIZE;
 
     let current_task = crate::sched::current().ok_or(-12)?; // ENOMEM
     let addr_space = current_task.address_space().ok_or(-12)?;
@@ -522,7 +545,7 @@ pub fn io_uring_mmap_handler(
     // MMAP_START made every SECOND ring mmap collide with the first).
     // find_free_area honors existing VMAs, so repeated NULL mappings stack.
     let vaddr = if addr == 0 {
-        match addr_space.find_free_area(region.size) {
+        match addr_space.find_free_area(map_len) {
             Ok(v) => v.as_usize(),
             Err(_) => return Err(-12), // ENOMEM: no gap left
         }
@@ -536,7 +559,7 @@ pub fn io_uring_mmap_handler(
     // (review NEW-C1 — full privilege escalation).
     {
         let user_end = crate::arch::mm::user_addr::USER_END;
-        let end = vaddr.checked_add(region.size).ok_or(-22)?;
+        let end = vaddr.checked_add(map_len).ok_or(-22)?;
         if end > user_end {
             return Err(-22);
         }
@@ -555,7 +578,7 @@ pub fn io_uring_mmap_handler(
 
     let mut vma = Vma::new(
         PageVirtAddr::new(vaddr),
-        PageVirtAddr::new(vaddr + region.size),
+        PageVirtAddr::new(vaddr + map_len),
         vma_flags,
     );
     vma.set_origin(crate::mm::vma::VmaOrigin::from_bits(
@@ -567,7 +590,7 @@ pub fn io_uring_mmap_handler(
 
     // The page-install loop lives in the audited unsafe.rs
     // (INV-IOURING-MMAP-1).
-    edges::map_region_pages(user_ppn, vaddr, region.phys, region.npages, prot);
+    edges::map_region_pages(user_ppn, vaddr, region.phys, map_pages, prot);
 
     Ok(vaddr)
 }
@@ -586,9 +609,12 @@ fn submit_sqes(ring: &IoUring, to_submit: u32) -> u32 {
     let mut head = sq.read_u32(ring.sq_head_off);
     let tail = sq.read_u32(ring.sq_tail_off);
 
-    // Cap to actual available SQEs
+    // Cap to actual available SQEs — and to the ring size: head and tail
+    // both come from the user-writable SQ ring, so `tail - head` can be
+    // anything up to 2^32-1 (reference io_sqring_entries clamps to
+    // ctx->sq_entries).
     let available = tail.wrapping_sub(head);
-    let batch = core::cmp::min(to_submit, available);
+    let batch = to_submit.min(available).min(ring.sq_entries);
 
     for _ in 0..batch {
         // Read SQE index from the array (window-checked read; the index
@@ -853,7 +879,7 @@ impl IoUring {
 
 /// Post a completion queue entry.
 fn io_uring_post_cqe(ring: &IoUring, user_data: u64, res: i32, flags: u32) {
-    let _lock = ring.cq_lock.lock();
+    let cq_guard = ring.cq_lock.lock();
 
     let cq = ring.cq_hdr();
     let head = cq.read_u32(ring.cq_head_off);
@@ -861,9 +887,12 @@ fn io_uring_post_cqe(ring: &IoUring, user_data: u64, res: i32, flags: u32) {
 
     // Check if CQ is full (head == tail means empty, so capacity = cq_entries - 1)
     if tail.wrapping_sub(head) >= ring.cq_entries {
-        // CQ overflow: increment overflow counter visible to userspace
+        // CQ overflow: increment overflow counter visible to userspace.
+        // User-writable word: wrap like the reference's u32 counter
+        // instead of tripping the overflow check (a probe writes
+        // 0xFFFFFFFF there, the next completion panicked).
         let count = cq.read_u32(ring.cq_overflow_off);
-        cq.write_u32(ring.cq_overflow_off, count + 1);
+        cq.write_u32(ring.cq_overflow_off, count.wrapping_add(1));
         core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
         return;
     }
@@ -876,22 +905,17 @@ fn io_uring_post_cqe(ring: &IoUring, user_data: u64, res: i32, flags: u32) {
     cq.write_u32(ring.cq_tail_off, new_tail);
     core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
 
-    // Signal eventfd if registered (use the pinned file reference, not the
-    // raw fd number — the fd may have been closed and reused in between)
-    if let Some(efile) = ring.eventfd_file.lock().clone() {
-        signal_eventfd_file(&efile);
-    }
-}
+    drop(cq_guard);
 
-/// Signal the registered eventfd by writing 1.
-fn signal_eventfd_file(file: &alloc::sync::Arc<File>) {
-    let one: [u8; 8] = 1u64.to_le_bytes();
-    let ops = match file.get_ops() {
-        Some(o) => o,
-        None => return,
-    };
-    if let Some(write_fn) = ops.write {
-        let _ = write_fn(file, &one);
+    // Signal eventfd if registered (use the pinned file reference, not the
+    // raw fd number — the fd may have been closed and reused in between).
+    // Outside cq_lock, and through the non-blocking kernel signal: the
+    // eventfd write op blocks when the counter is near overflow
+    // (reference io_eventfd_signal -> eventfd_signal_mask saturates
+    // instead) — a blocked CQE poster with cq_lock held would wedge every
+    // submitter.
+    if let Some(efile) = ring.eventfd_file.lock().clone() {
+        let _ = crate::syscall::misc::eventfd_signal(&efile);
     }
 }
 
@@ -1094,7 +1118,23 @@ pub fn sys_io_uring_register(args: [u64; 6]) -> u64 {
     match opcode {
         IORING_REGISTER_EVENTFD => {
             if nr_args != 1 { return -(22i64) as u64; }
-            let eventfd_fd = arg as i32;
+            // arg points AT the eventfd number (reference
+            // io_eventfd_register: copy_from_user(&fd, arg, sizeof(int)));
+            // liburing's io_uring_register_eventfd passes &fd. Reading the
+            // raw value as the fd made every register answer EBADF with a
+            // valid fd address (measured: register(&efd) -> EBADF).
+            if arg == 0 || !crate::arch::uaccess::access_ok(arg as usize, 4) {
+                return -(14i64) as u64; // EFAULT
+            }
+            let mut fd_bytes = [0u8; 4];
+            // SAFETY: access_ok-validated; exception-table copy.
+            if unsafe {
+                crate::arch::uaccess::copy_from_user(fd_bytes.as_mut_ptr(), arg as *const u8, 4)
+            } != 0
+            {
+                return -(14i64) as u64; // EFAULT
+            }
+            let eventfd_fd = i32::from_ne_bytes(fd_bytes);
             if eventfd_fd < 0 { return -(9i64) as u64; }
             // Hold the actual file reference (immune to fd reuse) and verify
             // it really is an eventfd — anything else would make completion

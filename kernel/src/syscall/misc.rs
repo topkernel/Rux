@@ -4235,6 +4235,41 @@ fn eventfd_write(file: &crate::fs::File, buf: &[u8]) -> isize {
     }
 }
 
+/// Kernel-side eventfd signal for completion paths that must never sleep
+/// (io_uring CQE posting). Reference fs/eventfd.c eventfd_signal_mask: add
+/// 1 to the counter, saturating at u64::MAX instead of blocking like
+/// write(2), and wake readers. Returns false when `file` is not an eventfd.
+pub fn eventfd_signal(file: &crate::fs::File) -> bool {
+    let ops = match file.get_ops() {
+        Some(o) => o,
+        None => return false,
+    };
+    if !core::ptr::eq(ops as *const _, &EVENTFD_OPS as *const _) {
+        return false;
+    }
+    // Ops identity checked above; private_data holds the Box::into_raw
+    // EventFd from the create path (INV-PROC-NSFILE-1).
+    let efd = match crate::process::edges::file_private_data_ref::<EventFd>(file) {
+        Some(v) => v,
+        None => return false,
+    };
+    let mut cur = efd.counter.load(core::sync::atomic::Ordering::Relaxed);
+    while cur < u64::MAX {
+        match efd.counter.compare_exchange_weak(
+            cur,
+            cur + 1,
+            core::sync::atomic::Ordering::AcqRel,
+            core::sync::atomic::Ordering::Relaxed,
+        ) {
+            Ok(_) => break,
+            Err(actual) => cur = actual,
+        }
+    }
+    efd.wait_queue.wake_up_all();
+    crate::syscall::misc::epoll_notify_file(file.file_id);
+    true
+}
+
 fn eventfd_poll(file: &crate::fs::File, events: u16) -> u16 {
     use crate::syscall::misc::poll_events::*;
     let mut ready = 0u16;
