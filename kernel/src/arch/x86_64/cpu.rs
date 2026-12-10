@@ -387,20 +387,19 @@ pub fn smap_report() {
     }
     let cr4 = read_cr4();
     let armed = cr4 & (1u64 << 21) != 0;
+    let cr4 = read_cr4();
+    let armed = cr4 & (1u64 << 21) != 0;
     match (present, armed) {
-        (true, true) => crate::println!(
-            "arch: CR4.SMAP armed (CPUID.7.0:EBX[20]=1, live CR4={:#x}, bit 21 = 1)",
+        (true, true) => {}
+        (true, false) => crate::pr_warn!(
+            "arch: CR4.SMAP NOT armed though CPUID.7.0:EBX[20]=1 (live CR4={:#x}); user-mode access prevention is OFF",
             cr4
         ),
-        (true, false) => crate::println!(
-            "arch: WARNING — CR4.SMAP NOT armed though CPUID.7.0:EBX[20]=1 (live CR4={:#x}); user-mode access prevention is ABSENT on this boot (arming path latent-broken, see sec-r1 notes)",
-            cr4
-        ),
-        (false, true) => crate::println!(
+        (false, true) => crate::pr_warn!(
             "arch: CR4.SMAP set by firmware though CPUID.7.0:EBX[20]=0 (live CR4={:#x})",
             cr4
         ),
-        (false, false) => crate::println!(
+        (false, false) => crate::pr_warn!(
             "arch: CR4.SMAP not armed (CPUID.7.0:EBX[20]=0, live CR4={:#x}); user-mode access prevention is ABSENT on this boot",
             cr4
         ),

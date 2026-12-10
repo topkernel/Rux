@@ -218,13 +218,9 @@ pub fn late_init() {
             name,
             cpu,
         );
-        // HOTPATH-PRINT: boot-time spawn report — one line per sender.
-        crate::pr_info!(
-            "nmi-watchdog: {} sender on cpu={} ({})",
-            name,
-            cpu,
-            if spawned.is_some() { "up" } else { "SPAWN FAILED" }
-        );
+        if spawned.is_none() {
+            crate::pr_err!("nmi-watchdog: {} sender spawn FAILED on cpu={}", name, cpu);
+        }
     }
 
     if SOFTDRILL_ARMED.load(Ordering::Acquire) {

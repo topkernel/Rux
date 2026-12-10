@@ -1345,16 +1345,6 @@ pub fn init() {
     // One-time calibration (TSC + LAPIC timer vs PIT ch2).
     calibrate();
 
-    // SP-5 r6: publish the freeze-face ring for host-side forensics
-    // (one line; the QEMU monitor `xp` dump needs the address BEFORE
-    // any freeze can silence the console).
-    crate::println!(
-        "TICKARM-RING va={:#x} phys={:#x} slots={} stride={}",
-        &TICK_ARM_RING as *const _ as usize,
-        tick_arm_ring_phys(),
-        TICK_ARM_RING_SLOTS,
-        core::mem::size_of::<TickArmEvent>()
-    );
 }
 
 /// Per-CPU bring-up on an AP: enable the local APIC in the same mode the
