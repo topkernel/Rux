@@ -363,13 +363,33 @@ res, basefile = sys.argv[1], (sys.argv[2] if len(sys.argv) > 2 else "")
 # docs/development/perf-gate-baseline.md (P2_CTXSW ANCHOR
 # PROVENANCE). Cross-class comparison (TCG run vs these cells)
 # is meaningless. Pass --pbench-baseline <results file> to override.
+# 12-10 re-bank (defect-fix round): KVM debug-class anchor — median of
+# THREE full boards (rebank1/2/3) on the merged main 88e22185a tree,
+# quiet windows (foreign_qemus=0 at every boot start), every board DONE
+# rc=0. Worst spreads across boards: p6_unlink +21% (p99 carries
+# 16-second stalls — the row is stall-sensitive), p2_ctxsw 26% (the
+# 0.005 ms grid is coarse; two of three boards read 0.210), everything
+# else within 10%. Supersedes the SP-7 11-03 column (five weeks of
+# mainline performance work moved the whole table 3-8x down; the old
+# cells failed every fresh run in the FAST direction, which made the
+# gate blind to real regressions). Fills the 20 "baseline cell PENDING"
+# rows the SP-7 bank never carried. Full provenance in
+# docs/development/perf-gate-baseline.md. Pass
+# --pbench-baseline <results file> to override.
 ANCHOR = {
-    "p1_null": 0.300, "p1_clock": 0.371, "p2_ctxsw": 1.242,
-    "p3b_cow": 8.075, "p6_write_fsync": 8442.573,
-    # key spelling must equal pbench's report_ticks() name (p6_mkdrmdir);
+    "p1_null": 0.050, "p1_clock": 0.070, "p2_ctxsw": 0.210,
+    "p3a_fault_anon": 0.010, "p3b_fault_cow": 0.631, "p3c_fault_file": 0.010,
+    "p4_fork_exec": 77.855, "p4_fork_exit": 45.575,
+    "p5a_pipe": 0.210, "p5b_dgram_send": 0.230, "p5b_dgram_recv_peek": 0.541,
+    "p5c_stream_write": 0.240, "p5c2_stream_send": 0.250, "p5c3_stream_wrecv": 0.240,
+    "p5d_rt_read": 0.411, "p5d_rt_recv": 0.501,
+    "p5e_child_spin": 0.311, "p5e_stream_send": 0.311, "p5f_stream_dwait": 0.321,
+    # key spelling must equal pbench's report name (p6_mkdrmdir);
     # the b6 gate run silently skipped this row on the mismatch
-    "p6_mkdrmdir": 216.733, "p6_unlink": 54.638,
-    "p6_append": 5.189,
+    "p6_mkdrmdir": 60.522, "p6_unlink": 14.637,
+    "p6_append": 0.902, "p6_getdents": 35.396, "p6_openclose": 0.601,
+    "p6_read_cached": 0.852, "p6_stat": 0.260,
+    "p6_write_fsync": 6653.873, "p7_sleep1ms": 4.450,
 }
 if basefile:
     for line in open(basefile, errors="replace"):
@@ -396,8 +416,8 @@ for name, med in sorted(rows.items()):
               "med=%.3f" % med, "anchor %.3f +-20%%" % ANCHOR[name])
     else:
         print("INFO pbench %s med=%.3f  no anchor (baseline cell PENDING)" % (name, med))
-print("INFO pbench note: anchor is the SP-7 KVM debug-class re-bank"
-      " (median of 3 boards, round-7 kernel) — treat FAIL as a lead,"
+print("INFO pbench note: anchor is the 12-10 KVM debug-class re-bank"
+      " (median of 3 boards, merged main 88e22185a tree) — treat FAIL as a lead,"
       " rerun before calling a regression")
 EOF
 }

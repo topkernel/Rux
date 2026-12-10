@@ -2648,6 +2648,10 @@ fn sysfs_file_lseek(file: &crate::fs::File, offset: isize, whence: i32) -> isize
         None => return errno::Errno::BadFileNumber.as_neg_i32() as isize,
     };
     let file_size = content.len() as isize;
+        // The reference seq_lseek (fs/seq_file.c) rejects only a negative
+        // result: any non-negative position is valid, and a position past
+        // the content is just EOF on read (the reads saturate). The old
+        // `> file_size` bound EINVAL'd SEEK_SET(1) on a 0-size file.
     let new_offset = match whence {
         0 => offset,
         // checked_add: overflow answers EINVAL, not a panic.
@@ -2661,7 +2665,7 @@ fn sysfs_file_lseek(file: &crate::fs::File, offset: isize, whence: i32) -> isize
         },
         _ => return errno::Errno::InvalidArgument.as_neg_i32() as isize,
     };
-    if new_offset < 0 || new_offset > file_size {
+    if new_offset < 0 {
         return errno::Errno::InvalidArgument.as_neg_i32() as isize;
     }
     file.set_pos(new_offset as u64);

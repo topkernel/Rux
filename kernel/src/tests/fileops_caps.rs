@@ -211,17 +211,25 @@ pub fn test_fileops_caps() {
     check(
         "nulldev caps",
         &crate::fs::devfs::NULLDEV_OPS,
-        Expect { read: true, write: true, lseek: false, close: false, poll: true, read_at: false },
+        // lseek: true since the mem-device seek round (2026-12-10) — the
+        // reference null_fops carries null_lseek (rewind to 0, answer 0);
+        // without the op the generic path answered ESPIPE.
+        Expect { read: true, write: true, lseek: true, close: false, poll: true, read_at: false },
     );
     check(
         "zerodev caps",
         &crate::fs::devfs::ZERODEV_OPS,
-        Expect { read: true, write: true, lseek: false, close: false, poll: true, read_at: false },
+        // lseek: true since the mem-device seek round — the reference
+        // zero_fops carries zero_lseek (memory_lseek: SEEK_SET/CUR to any
+        // position, SEEK_END EINVAL).
+        Expect { read: true, write: true, lseek: true, close: false, poll: true, read_at: false },
     );
     check(
         "fulldev caps",
         &crate::fs::devfs::FULLDEV_OPS,
-        Expect { read: true, write: true, lseek: false, close: false, poll: true, read_at: false },
+        // lseek: same memory_lseek surface as /dev/zero (the reference
+        // full_fops shares read_zero + the seek op).
+        Expect { read: true, write: true, lseek: true, close: false, poll: true, read_at: false },
     );
     check(
         "randdev caps",
