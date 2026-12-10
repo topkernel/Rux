@@ -1179,7 +1179,25 @@ Rules:
     lists of POSIX` and `fs: the access control lists of POSIX in the
     VFS`.
 
-Review for:
+28. The initial stack of an exec is a published ABI that loaders walk
+    arithmetically, not a bag of bytes: the strings are packed with no
+    padding (argv lowest, the environment above, the executable's file
+    name highest, ending 8 bytes below the top of the mapping), the
+    vector sits exactly at the entry sp plus the words of the count, the
+    two pointer lists and their terminators, the random bytes above the
+    vector and the platform string above those, and AT_PHDR names the
+    program header table inside the mapped image for static executables
+    too. Every item is checked against the reference's
+    `create_elf_tables` (fs/binfmt_elf.c) and against a loader's own
+    reader (glibc's dl-sysdep.c steps argv, envp to its terminator and
+    reads the words after it). History (2026-12-10, process/exec.rs):
+    padded and counted-down placements made every dynamically linked
+    program of the Ubuntu desktop answer "missing program name" (the
+    loader kept its default AT_ENTRY of itself), made avahi-daemon clear
+    memory through the top of the stack, and a zero AT_PHDR made the
+    static /bin/sh of the riscv64 minimal system fault in musl's
+    __init_tls. Suite test `the initial stack of an executable`, plus a
+    boot of a dynamically linked program and a static one.
 - [ ] Reference implementation consulted (diff cites the function)?
 - [ ] A name of an attribute that the reference acts on (a list of
       POSIX, a security label, a capability of a file): is it acted on
@@ -1274,7 +1292,13 @@ Review for:
       (suite test `proc: the uid and gid maps of a user namespace`)?
 - [ ] A file the reference lets a task write in its own /proc directory:
       is its owner the task (proc_pid_make_inode), or root?
-- [ ] Every errno the change answers: does a test compare it with the
+- [ ] Every errno the change answers: does a test compare it with the- [ ] An exec change: does the initial stack match the reference's
+      create_elf_tables item by item (string packing, vector right above
+      the lists, random bytes and platform string, AT_PHDR inside the
+      mapped image), and does a dynamically linked program and a static
+      one each start from the new stack (suite test `the initial stack
+      of an executable`)?
+
 - [ ] Any node more than one program may open (an event device, a
 - [ ] Any request answered 0: does its path drive the device where the
       reference's does (a mode set reaches the scanout, a damage report

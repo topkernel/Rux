@@ -1006,10 +1006,14 @@ pub fn generate_stat(pid: u64) -> Vec<u8> {
 
     let (name_str, ppid, state_ch, vsize_pages, rss_pages, sig_mask, exit_code,
          utime, stime, cutime, cstime, priority, nice, threads, processor, policy,
-         min_flt, maj_flt, start_jiffies, wchan_sym) = match task {
+         min_flt, maj_flt, start_jiffies, wchan_sym, start_stack) = match task {
         Some(t) => {
             let ch = task_state_char(&t) as char;
             let vsize = t.address_space_arc().map(|mm| mm.total_vm()).unwrap_or(0);
+            // Field 28 startstack: the start of the stack as the reference
+            // keeps it (mm->start_stack), the string of argv[0] of the
+            // executable.
+            let stack_start = t.address_space_arc().map(|mm| mm.start_stack()).unwrap_or(0);
             // Linux reports rss in PAGES (field 24); vsize stays in bytes.
             let rss = t.address_space_arc().map(|mm| mm.rss()).unwrap_or(0);
             let sigmask = t.sigmask;
@@ -1047,10 +1051,10 @@ pub fn generate_stat(pid: u64) -> Vec<u8> {
             let wc = wchan_symbol(&t);
             (task_comm(&t).into_owned(), t.ppid(), ch, vsize, rss, sigmask, ec,
              ticks.0, ticks.1, ticks.2, ticks.3, prio, nice, threads, processor, policy,
-             faults.0, faults.1, faults.2, wc)
+             faults.0, faults.1, faults.2, wc, stack_start)
         }
         None => (alloc::string::String::from("unknown"), 0, 'X', 0, 0, 0, 0,
-                 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, alloc::string::String::from("0")),
+                 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, alloc::string::String::from("0"), 0),
     };
 
     // Linux's /proc/[pid]/stat has exactly 52 fields (verified against a
@@ -1095,7 +1099,7 @@ pub fn generate_stat(pid: u64) -> Vec<u8> {
     fields.push("0".into()); // 25 rsslim
     fields.push("0".into()); // 26 startcode
     fields.push("0".into()); // 27 endcode
-    fields.push("0".into()); // 28 startstack
+    fields.push(start_stack.to_string()); // 28 startstack
     fields.push("0".into()); // 29 kstkesp
     fields.push("0".into()); // 30 kstkeip
     fields.push(sig_mask.to_string()); // 31 signal
