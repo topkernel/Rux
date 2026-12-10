@@ -508,7 +508,9 @@ pub fn jbd2_journal_commit_transaction(
     // transaction is fully checkpointed the moment it commits. The log
     // region [tail, head) is therefore immediately reusable: advance the
     // tail to the head and recompute free space from the geometry instead
-    // of the never-restored reservation counter.
+    // of the never-restored reservation counter. (The deferred-
+    // checkpointing design that removes this write-through cost:
+    // docs/architecture/jbd2-checkpoint-deferral.md.)
     journal.j_tail.store(current_journal_block, core::sync::atomic::Ordering::SeqCst);
     if journal.j_last > journal.j_first {
         journal.j_free.store(
