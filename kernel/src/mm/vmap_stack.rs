@@ -523,17 +523,37 @@ mod imp {
 
     /// Queue one stack bottom for release (SOFTIRQ context): stamp it
     /// and wake the reaper; the reaper frees entries older than HZ/2.
+    ///
+    /// Overflow = LEAK, exactly as the cap comment documents. The
+    /// evicted box must be forgotten, NOT dropped: dropping heap-frees
+    /// it under this FIFO lock with IF=0 in the timer softirq, and that
+    /// heap free takes the buddy/heap lock — which the interrupted
+    /// kstack-reap (free_stack mid-release, the buddy lock held) waits
+    /// on: the 12-04 silent self-deadlock class, reproduced on the
+    /// 12-10 full-storm boots (CPU1 wedge, IF=0 on the IRQ stack,
+    /// slow_i-style I/O timeouts at j=7083). Leaking the 16-byte box
+    /// (and the stack pages it stood for) is the documented wedge-free
+    /// failure mode.
     pub fn defer_release(bottom: *mut u8) {
         let rc = alloc::boxed::Box::new(KstackRcu {
             bottom: bottom as usize,
             stamp: crate::drivers::timer::get_jiffies(),
         });
+        let evicted;
         {
             let mut fifo = ARENA_EVICT_FIFO.lock_irqsave();
             if fifo.len() >= ARENA_EVICT_CAP {
-                let _ = fifo.pop_front();
+                evicted = fifo.pop_front();
+            } else {
+                evicted = None;
             }
             fifo.push_back(RcuPtr(alloc::boxed::Box::into_raw(rc)));
+        }
+        if let Some(ptr) = evicted {
+            // Leak the box on purpose (see above). NOT a drop: a heap
+            // free here, under the FIFO lock with IF=0, self-deadlocks
+            // against the interrupted reaper's own page/buddy locks.
+            core::mem::forget(ptr);
         }
         wake_reaper();
     }
