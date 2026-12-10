@@ -393,6 +393,7 @@ pub mod pty_packet;
 pub mod pty_devpts;
 #[cfg(feature = "unit-test")]
 pub mod wait_chldexit;
+pub mod exec_stack;
 #[cfg(feature = "unit-test")]
 pub mod link;
 #[cfg(feature = "unit-test")]
@@ -866,6 +867,7 @@ pub fn run_all_tests() {
     test_group_start("pty_devpts");
     pty_devpts::test_pty_devpts();
     wait_chldexit::test_wait_chldexit();
+    exec_stack::test_exec_stack();
 
     test_group_start("link");
     link::test_link();
