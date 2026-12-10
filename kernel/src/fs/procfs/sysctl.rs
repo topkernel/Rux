@@ -932,8 +932,8 @@ pub fn write_core_pattern(input: &[u8]) -> i32 {
     }
     if s[0] == b'|' {
         // Pipe-to-helper patterns (systemd-coredump) need a usermode
-        // helper; rejecting keeps the write loud instead of losing cores.
-        crate::pr_warn!("core_pattern: pipe handler not supported\n");
+        // helper; the write answers EINVAL like the reference's silent
+        // unsupported-value handling.
         return einval;
     }
     let mut pat = CORE_PATTERN.lock();

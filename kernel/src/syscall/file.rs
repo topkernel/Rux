@@ -367,32 +367,6 @@ fn sys_openat_impl(args: SyscallArgs) -> i64 {
     crate::debug::fsw::pc_add(&crate::debug::fsw::OPEN_TAIL_NS, pc_tail);
 
 
-    // OH DRM bring-up (rs-egl): the composer HDI's DrmDevice::Create
-    // (drm_device.cpp:90, passthrough-loaded into render_service) logs
-    // "can't open drm card device" — but its message carries no errno,
-    // and ENOENT-only tracing missed the real reason. Print every
-    // FAILED open under /dev/dri with the errno so the composer's
-    // failure is named directly (successes are already counted by the
-    // drm driver's own open trace).
-    if full_path.starts_with("/dev/dri") {
-        if let Err(e) = &result {
-            static DRIOpen_FAIL_N: core::sync::atomic::AtomicUsize =
-                core::sync::atomic::AtomicUsize::new(0);
-            let n = DRIOpen_FAIL_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            if n < 32 {
-                // HOTPATH-PRINT: dri open-fail forensics; budget DRIOpen_FAIL_N<32, /dev/dri error path only
-                crate::pr_warn!(
-                    "dri-open-fail[{}] '{}' flags {:#x} -> errno {} (pid {})",
-                    n,
-                    full_path,
-                    flags,
-                    -e,
-                    crate::process::current_pid()
-                );
-            }
-        }
-    }
-
     // OH param-workspace hunt (b70): /dev/__parameters__/{param_sec_dac,
     // param_selinux} end up missing — init's GetSharedMem create-open
     // (O_CREAT|O_RDWR|O_TRUNC + ftruncate + mmap MAP_SHARED) fails
@@ -1970,59 +1944,6 @@ pub fn sys_mount(args: SyscallArgs) -> i64 {
     let t0 = crate::arch::cpu::read_counter();
     let mut ph = MntPhases::new();
     let r = sys_mount_inner(args, &mut ph);
-    if r < 0 {
-        // RETIRED-probe discipline (same shape as mount_setattr-fail):
-        // the failure budget was unbounded here once; a genuine error
-        // path keeps ONE budgeted line. The fstype/target fields name
-        // the failing arm directly (the dev-mqueue family: the mount(2)
-        // itself fails with no visible cause while the dispatch arm
-        // looks complete — the phase tells whether the request even
-        // reached the per-fstype match).
-        static M_FN: core::sync::atomic::AtomicUsize =
-            core::sync::atomic::AtomicUsize::new(0);
-        if M_FN.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
-            let mut sbuf = path_buf();
-            let src = if args[0] == 0 {
-                "none".into()
-            } else {
-                read_user_path(args[0] as *const u8, &mut sbuf)
-                    .map(|s| {
-                        let end = s.len().min(32);
-                        alloc::string::String::from(&s[..end])
-                    })
-                    .unwrap_or_else(|_| alloc::string::String::from("<bad-ptr>"))
-            };
-            let mut tbuf = path_buf();
-            let tgt = read_user_path(args[1] as *const u8, &mut tbuf)
-                .map(|s| {
-                    let end = s.len().min(48);
-                    alloc::string::String::from(&s[..end])
-                })
-                .unwrap_or_else(|_| alloc::string::String::from("<bad-ptr>"));
-            let mut fbuf = path_buf();
-            let fst = if args[2] == 0 {
-                "<null>".into()
-            } else {
-                read_user_str(args[2] as *const u8, &mut fbuf)
-                    .map(|s| {
-                        let end = s.len().min(16);
-                        alloc::string::String::from(&s[..end])
-                    })
-                    .unwrap_or_else(|_| alloc::string::String::from("<bad-ptr>"))
-            };
-            // HOTPATH-PRINT: mount error path only; budget M_FN<8
-            crate::pr_info!(
-                "mount-fail[{}] src='{}' tgt='{}' fstype='{}' flags={:#x} -> {} (pid {})",
-                M_FN.load(core::sync::atomic::Ordering::Relaxed),
-                src,
-                tgt,
-                fst,
-                args[3],
-                r,
-                crate::process::current_pid()
-            );
-        }
-    }
     r
 }
 
@@ -2461,26 +2382,6 @@ fn sys_mount_inner(args: SyscallArgs, ph: &mut MntPhases) -> i64 {
             // RETIRED (probe-retire): the tap printed every mount (400
             // budget) plus every failure — 49 lines per ub2404 boot, and
             // hundreds on a desktop that mounts a lot. Split:
-            //   - FAILURES stay visible (a genuine error path) but keep
-            //     ONE budgeted line (first 16);
-            //   - SUCCESSES move behind the existing OH hunt-print
-            //     master gate (rux:ohhunt (retired dfx=ohhunt)), budget 128.
-            if ret != 0 {
-                static MNT_FAIL_N: core::sync::atomic::AtomicUsize =
-                    core::sync::atomic::AtomicUsize::new(0);
-                if MNT_FAIL_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 16 {
-                    // HOTPATH-PRINT: mount error path only; budget MNT_FAIL_N<16
-                    crate::pr_info!(
-                        "mount[{}] '{}' -> '{}' type '{}' flags {:#x}: {}",
-                        n,
-                        source,
-                        target,
-                        fs_type_str,
-                        args[3],
-                        ret
-                    );
-                }
-            }
             return ret as i64;
         }
     }
@@ -7192,84 +7093,16 @@ pub fn sys_epoll_pwait2(args: SyscallArgs) -> i64 {
     ret
 }
 
-/// Dispatch wrappers (ub2404 namespace bring-up): the new-mount-API
-/// failure surfaces must be visible on serial — the systemd executor
-/// dies 226/NAMESPACE without logging which syscall rejected it (its
-/// stderr rides the dead journal socket).
+/// Dispatch wrappers (the new-mount-API entry points on the syscall
+/// table; the failure-tap prints were removed — failures answer their
+/// errno to the caller like every syscall).
 pub fn sys_move_mount_tap(args: SyscallArgs) -> i64 {
-    let r = sys_move_mount(args);
-    if r != 0 {
-        // RETIRED (probe-retire): the failure budget was 160 lines/boot;
-        // a genuine error path keeps ONE budgeted line (first 8).
-        static MM_N: core::sync::atomic::AtomicUsize =
-            core::sync::atomic::AtomicUsize::new(0);
-        if MM_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
-            // HOTPATH-PRINT: movemount error path only; budget MM_N<8
-            crate::pr_info!(
-                "movemount-fail[{}] from_fd={} to_fd={} -> {} (pid {})",
-                MM_N.load(core::sync::atomic::Ordering::Relaxed),
-                args[0] as i32,
-                args[2] as i32,
-                r,
-                crate::process::current_pid()
-            );
-        }
-    }
-    r
+    sys_move_mount(args)
 }
 
 pub fn sys_mount_setattr_tap(args: SyscallArgs) -> i64 {
-    let r = sys_mount_setattr(args);
-    if r != 0 {
-        // RETIRED (probe-retire): the failure budget was 160 lines/boot
-        // (9 on ub2404); a genuine error path keeps ONE budgeted line
-        // (first 8).
-        static MS_N: core::sync::atomic::AtomicUsize =
-            core::sync::atomic::AtomicUsize::new(0);
-        if MS_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
-            let mut pbuf = path_buf();
-            let path = if args[1] != 0 {
-                read_user_path(args[1] as *const u8, &mut pbuf)
-                    .map(|s| {
-                        // Truncate for the log line.
-                        let end = s.len().min(64);
-                        alloc::string::String::from(&s[..end])
-                    })
-                    .unwrap_or_else(|_| alloc::string::String::from("<bad-ptr>"))
-            } else {
-                alloc::string::String::from("<null>")
-            };
-            // HOTPATH-PRINT: mount_setattr error path only; budget MS_N<8.
-            // flags/size name the pre-copy_in checks (size/null/unknown
-            // flag); the set/clr/prop snapshot (stored after copy_in,
-            // before the content checks) names the rejecting content
-            // check directly (the dev-mqueue -22 family).
-            crate::pr_info!(
-                "mount_setattr-fail[{}] dfd={} path='{}' flags={:#x} set={:#x} clr={:#x} prop={:#x} size={} -> {} (pid {})",
-                MS_N.load(core::sync::atomic::Ordering::Relaxed),
-                args[0] as i32,
-                path,
-                args[2],
-                MSA_LAST_SET.load(core::sync::atomic::Ordering::Relaxed),
-                MSA_LAST_CLR.load(core::sync::atomic::Ordering::Relaxed),
-                MSA_LAST_PROP.load(core::sync::atomic::Ordering::Relaxed),
-                args[4],
-                r,
-                crate::process::current_pid()
-            );
-        }
-    }
-    r
+    sys_mount_setattr(args)
 }
-
-/// Last parsed mount_setattr attr snapshot (set/clr/propagation), stored
-/// after every successful copy_in — the failure tap reads it to name the
-/// rejecting check (dev-mqueue -22 family). Overwritten per call; the
-/// seq guard distinguishes a fresh snapshot from a stale one.
-static MSA_LAST_SET: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-static MSA_LAST_CLR: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-static MSA_LAST_PROP: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-static MSA_LAST_SEQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// sys_mount_setattr - Change mount attributes (NR 442). Applies
 /// MOUNT_ATTR_* set/clear bitmaps to the covering mount of a path, or
@@ -7313,13 +7146,6 @@ pub fn sys_mount_setattr(args: SyscallArgs) -> i64 {
     let attr_clr = u64::from_le_bytes(buf[8..16].try_into().unwrap());
     let propagation = u64::from_le_bytes(buf[16..24].try_into().unwrap());
     let userns_fd = u64::from_le_bytes(buf[24..32].try_into().unwrap());
-    // Snapshot for the failure tap (error-path only; see the statics
-    // above). Store BEFORE any of the content checks so the tap names
-    // the check that rejected this exact attr payload.
-    MSA_LAST_SET.store(attr_set, core::sync::atomic::Ordering::Relaxed);
-    MSA_LAST_CLR.store(attr_clr, core::sync::atomic::Ordering::Relaxed);
-    MSA_LAST_PROP.store(propagation, core::sync::atomic::Ordering::Relaxed);
-    MSA_LAST_SEQ.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
     // Idmapped mounts need a real userns mapping model; reject rather
     // than lie (EINVAL — the reference's pre-idmap answer).
     if userns_fd != 0 {
@@ -7381,20 +7207,6 @@ pub fn sys_mount_setattr(args: SyscallArgs) -> i64 {
                         // "/" itself has no mount object (the root
                         // overlay) — EINVAL there is the reference's
                         // answer for unmountable roots; name it.
-                        if abs != "/" {
-                            static MSA_MISS_N: core::sync::atomic::AtomicUsize =
-                                core::sync::atomic::AtomicUsize::new(0);
-                            if MSA_MISS_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
-                                < 40
-                            {
-                                // HOTPATH-PRINT: mount_setattr no-cover report; budget MSA_MISS_N<40, abs!="/" filter
-                                crate::pr_info!(
-                                    "mount_setattr no-cover '{}' (pid {})",
-                                    abs,
-                                    crate::process::current_pid()
-                                );
-                            }
-                        }
                         return -(errno::EINVAL as i64);
                     }
                 }
