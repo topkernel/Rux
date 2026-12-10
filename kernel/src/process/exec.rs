@@ -1007,17 +1007,22 @@ pub(crate) fn do_execve_elf(
 
     // READBACK probe: the installed words through the USER PTE path must
     // equal the buffer we just copied (argc, AT_RANDOM, AT_EXECFN).
-    let probe = |vaddr: u64, label: &str| {
+    // `len` carries the number of buffer bytes at that address: 8 for the
+    // aligned words, less for AT_EXECFN, whose string does not end on an
+    // 8-byte boundary — reading 8 there walked past the buffer's end and
+    // panicked the exec of every 5-character image path (OH's init,
+    // 2026-12-10, a9d69b62b's image boots).
+    let probe = |vaddr: u64, len: usize, label: &str| {
         let byte_off = (vaddr - stack.sp) as usize;
-        let mut wb = [0u8; 8];
-        wb.copy_from_slice(&args_buf[byte_off..byte_off + 8]);
-        let want = u64::from_le_bytes(wb);
+        let wb = args_buf[byte_off..byte_off + len].to_vec();
         match crate::process::edges::exec_probe_read_u64(user_ppn, vaddr) {
             Some((v, ppn)) => {
-                if v != want {
+                let got = v.to_le_bytes();
+                let want_ok = wb[..] == got[..wb.len()];
+                if !want_ok {
                     crate::pr_err!(
-                        "DIVERGE pid={} {}: want={:#x} pte={:#x} mapped_ppn={:#x}",
-                        crate::process::current_pid(), label, want, v, ppn
+                        "DIVERGE pid={} {}: want={:?} pte={:#x} mapped_ppn={:#x}",
+                        crate::process::current_pid(), label, wb, v, ppn
                     );
                 }
             }
@@ -1027,9 +1032,13 @@ pub(crate) fn do_execve_elf(
             }
         }
     };
-    probe(stack.sp, "argc");
-    probe(stack.random, "at_random");
-    probe(stack.execfn, "at_execfn");
+    probe(stack.sp, 8, "argc");
+    probe(stack.random, 8, "at_random");
+    // The bytes of the AT_EXECFN string the buffer carries: from its
+    // first byte to the end of the string area (at most 8).
+    let execfn_bytes =
+        ((stack.strings_end - stack.execfn) as usize).min(8);
+    probe(stack.execfn, execfn_bytes, "at_execfn");
 
     // Create new address space structure
     // SAFETY: user_ppn is a freshly allocated page table root with no prior users.
