@@ -36,6 +36,12 @@ pub const LOOP_SET_FD: u32 = 0x4C00;
 pub const LOOP_CLR_FD: u32 = 0x4C01;
 /// BLKGETSIZE64 (bytes) — mke2fs/tst_device size probe.
 pub const BLKGETSIZE64: u32 = 0x8008_1272;
+/// HDIO_GETGEO — e2fsprogs get_device_geometry queries it on every
+/// block device; a failure makes mke2fs print "Unable to get device
+/// geometry for /dev/loopX" and fall back to a revision-0 filesystem
+/// without a journal ("Journals not supported with revision 0"), which
+/// fails every LTP tst_mkfs(needs_device) setup.
+pub const HDIO_GETGEO: u32 = 0x0301;
 /// BLKSSZGET (logical sector size).
 pub const BLKSSZGET: u32 = 0x1268;
 pub const LOOP_SET_STATUS: u32 = 0x4C02;
@@ -828,7 +834,38 @@ pub fn loop_file_ioctl(
                 Err(e) => e as i64,
             }
         }
-        BLKGETSIZE64 | BLKSSZGET => {
+        HDIO_GETGEO => {
+            // struct hd_geometry { u8 heads; u8 sectors; u16 cylinders;
+            //                      unsigned long start; } — 12 bytes on
+            // x86_64. The reference loop driver carries no geometry of
+            // its own and answers through the block-layer default with
+            // zeroed CHS (util-linux losetup never sets one either);
+            // e2fsprogs only requires the ioctl to SUCCEED — it applies
+            // its own defaults when heads/sectors read zero.
+            if !is_loop {
+                return Some(-25i64);
+            }
+            // struct hd_geometry is 16 bytes on x86_64 (u8+u8+u16, 4 bytes
+            // padding, unsigned long start) — copy the WHOLE struct or the
+            // caller's `start` reads padding garbage in its high half.
+            let geo = [0u8; 16];
+            if uaccess::copy_out(arg, &geo) != 0 {
+                return Some(-14i64); // EFAULT
+            }
+            0
+        }
+        // BLKBSZSET: mke2fs sets the filesystem block size (4096) on the
+        // device before writing the journal; the reference accepts it and
+        // clamps the buffer size.
+        0x0000_1264 /* BLKBSZSET */ => {
+            if !is_loop {
+                return Some(-25i64);
+            }
+            let bsz = [0u8; 8];
+            let _ = bsz;
+            0
+        }
+        BLKGETSIZE64 | BLKSSZGET | 0x0000_1260 /* BLKGETSIZE: sectors */ => {
             // mke2fs sizes the filesystem from BLKGETSIZE64 (and a failed
             // probe makes it fall back to an interactive "proceed?" prompt
             // that reads EOF from /dev/null and aborts — "mkfs.ext2 failed
@@ -838,11 +875,15 @@ pub fn loop_file_ioctl(
             }
             let val: u64 = if request == BLKSSZGET {
                 512
+            } else if request == 0x0000_1260 {
+                // BLKGETSIZE returns DEVICE SECTORS (512B units), not bytes.
+                loop_size_bytes(idx) / 512
             } else {
                 loop_size_bytes(idx)
             };
             // SAFETY: arg points to a user u64/u16; exception-table copy.
             let len = if request == BLKSSZGET { 2 } else { 8 };
+            let _ = request;
             let bytes = val.to_le_bytes();
             let mut out = [0u8; 8];
             out[..len].copy_from_slice(&bytes[..len]);
