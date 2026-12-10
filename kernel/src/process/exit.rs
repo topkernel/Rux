@@ -55,24 +55,6 @@ fn exit_robust_list(t: &Task) {
     if head == 0 || t.robust_list_len() != ROBUST_LIST_HEAD_SIZE {
         return; // not registered / legacy len — nothing to do
     }
-    // childhang lane: every nonzero exit walk — paired with the
-    // SET-ROBUST print to catch heads nobody registered (budget 8).
-    static ERL_N: core::sync::atomic::AtomicUsize =
-        core::sync::atomic::AtomicUsize::new(0);
-    if ERL_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
-        use crate::console::putchar_no_lock as erput;
-        let mut s = alloc::string::String::new();
-        use core::fmt::Write;
-        let _ = write!(
-            s,
-            "EXIT-ROBUST pid={} head={:#x}\n",
-            t.pid(),
-            head
-        );
-        for &c in s.as_bytes() {
-            erput(c);
-        }
-    }
     let my_tid = t.pid();
     let mm_id = crate::sync::futex::task_futex_mm_id(t);
 
@@ -1188,38 +1170,6 @@ pub fn do_exit(exit_code: i32) -> ! {
     let dying_pid = cur.pid();
     crate::mm::page_alloc::reclaim_gate_exit_release(dying_pid);
 
-    // ub-gfx (greeter-chain forensics): name the death of every gdm
-    // ladder / accounts-daemon / Xorg process with its exit code, so the
-    // serial alone answers "what killed the greeter". Budgeted 120.
-    {
-        static XIT_N: core::sync::atomic::AtomicUsize =
-            core::sync::atomic::AtomicUsize::new(0);
-        let n = XIT_N.load(core::sync::atomic::Ordering::Relaxed);
-        if n < 120 {
-            // SAFETY: current is valid (we are it); comm() reads the
-            // task's own fixed comm buffer.
-            let comm = cur.comm();
-            let name: &[u8] = &comm[..comm.iter().position(|&b| b == 0).unwrap_or(comm.len())];
-            let interesting = name.starts_with(b"gdm")
-                || name.starts_with(b"Xorg")
-                || name.starts_with(b"gnome")
-                || name.starts_with(b"accounts")
-                || name.starts_with(b"(s-")  // systemd's pre-exec helpers
-                || name.starts_with(b"avahi-d");
-            if interesting {
-                if XIT_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 120 {
-                    crate::pr_info!(
-                        "GFXEXIT #{} pid={} comm={:?} code={} ({:#x})",
-                        XIT_N.load(core::sync::atomic::Ordering::Relaxed),
-                        dying_pid,
-                        core::str::from_utf8(name).unwrap_or("?"),
-                        exit_code,
-                        exit_code
-                    );
-                }
-            }
-        }
-    }
 
     // R127 wake-drop hunt: the exit-leak detector. A nonzero wq_regs at
     // exit means this task is going away with wait-queue entries still
