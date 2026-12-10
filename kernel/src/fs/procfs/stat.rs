@@ -341,14 +341,26 @@ pub fn generate() -> Vec<u8> {
     // value per vector in the kernel's vector order. Dynamic arity
     // (NR_SOFTIRQS sums), so it stays explicit — see the generate()
     // doc note.
-    out.push_str("softirq");
+    // The reference prints "softirq <total> <v0> <v1> ..." — field 1 is
+    // the grand total (mpstat reads it as such); ours had only the
+    // per-vector values, so field 1 read the HI vector, usually 0.
+    let mut line = alloc::string::String::from("softirq");
+    let mut softirq_total = 0u64;
     for vec in 0..crate::interrupt::softirq::NR_SOFTIRQS {
         let mut total = 0u64;
         for cpu in 0..num_cpus {
             total = total.saturating_add(crate::interrupt::softirq::raised_count(cpu, vec));
         }
-        out.push_str(&format!(" {}", total));
+        softirq_total = softirq_total.saturating_add(total);
+        line.push_str(&format!(" {}", total));
     }
+    // Splice the grand total in as field 1.
+    if let Some(rest) = line.strip_prefix("softirq") {
+        let mut full = alloc::format!("softirq {}", softirq_total);
+        full.push_str(rest);
+        line = full;
+    }
+    out.push_str(&line);
     out.push('\n');
 
     out.into_bytes()

@@ -74,6 +74,29 @@ pub fn test_kernel_misc() {
     let _ = crate::trace::event_pids();
     let ev = crate::trace::find_event("no-such-group", "no-such-event");
     crate::test_assert!(ev.is_none(), "trace: find_event miss");
+
+    // ---- set_event accepts MULTIPLE tokens in ONE write -------------------
+    // The reference applies every line of the buffer (ftrace_set_clr_
+    // event_nolock); the first-token-only read armed one event and
+    // silently dropped the rest of
+    // "raw_syscalls:sys_enter raw_syscalls:sys_exit rux:wwcensus".
+    {
+        let e1 = crate::trace::EVENTS.iter().find(|e| e.name == "sched_switch").copied();
+        let e2 = crate::trace::EVENTS.iter().find(|e| e.name == "sched_wakeup").copied();
+        if let (Some(a), Some(b)) = (e1, e2) {
+            crate::trace::set_event_enabled_by_id(a.id as u32, false);
+            crate::trace::set_event_enabled_by_id(b.id as u32, false);
+            let rc = crate::trace::files::set_event_write(b"sched:sched_switch sched:sched_wakeup\n");
+            crate::test_assert!(rc == 0, "trace: a multi-token set_event write applies");
+            crate::test_assert!(a.armed() && b.armed(), "trace: both tokens of one write armed");
+            crate::trace::set_event_enabled_by_id(a.id as u32, false);
+            crate::trace::set_event_enabled_by_id(b.id as u32, false);
+        }
+        // A write whose tokens match nothing stays EINVAL; tokens that
+        // DID match stay applied (the reference has no rollback).
+        let rc = crate::trace::files::set_event_write(b"no-such:token\n");
+        crate::test_assert!(rc < 0, "trace: an unmatched set_event token is EINVAL");
+    }
     let opt = crate::trace::find_option("no-such-option");
     crate::test_assert!(opt.is_none(), "trace: find_option miss");
     crate::trace::clear_cpu(0);

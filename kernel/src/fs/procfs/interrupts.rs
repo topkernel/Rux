@@ -119,19 +119,40 @@ pub fn generate() -> Vec<u8> {
     }
     output.push_str("\n");
 
-    // RISC-V Timer interrupt (local, not via PLIC)
-    output.push_str("TMR:      ");
-    for cpu in 0..num_cpus {
-        output.push_str(&format!(" {:>10}", timer_count(cpu)));
+    // Local timer interrupt. The reference's x86 file names this row
+    // "LOC ... Local timer interrupts" (the tick rides the local APIC
+    // timer); the RISC-V file names it "TMR ... RISC-V Timer".
+    #[cfg(feature = "x86_64")]
+    {
+        output.push_str("LOC:      ");
+        for cpu in 0..num_cpus {
+            output.push_str(&format!(" {:>10}", timer_count(cpu)));
+        }
+        output.push_str("  Local timer interrupts\n");
     }
-    output.push_str("  RISC-V Timer\n");
+    #[cfg(not(feature = "x86_64"))]
+    {
+        output.push_str("TMR:      ");
+        for cpu in 0..num_cpus {
+            output.push_str(&format!(" {:>10}", timer_count(cpu)));
+        }
+        output.push_str("  RISC-V Timer\n");
+    }
 
-    // RISC-V Software interrupt (for IPI, local)
-    output.push_str("SWI:      ");
-    for cpu in 0..num_cpus {
-        output.push_str(&format!(" {:>10}", soft_count(cpu)));
+    // Software interrupt (IPI) counters, the RISC-V-only row: the x86
+    // IPI paths (RESCHEDULE / CALL_FUNCTION / TLB_FLUSH) do not run
+    // through soft_inc — an always-zero SWI row on x86 would be a
+    // fabricated number, so x86 skips it (its special rows are LOC /
+    // TLB / CAL / RES on the reference, populated by their own
+    // counters).
+    #[cfg(not(feature = "x86_64"))]
+    {
+        output.push_str("SWI:      ");
+        for cpu in 0..num_cpus {
+            output.push_str(&format!(" {:>10}", soft_count(cpu)));
+        }
+        output.push_str("  RISC-V Software IPI\n");
     }
-    output.push_str("  RISC-V Software IPI\n");
 
     // x86_64 TLB-shootdown IPIs SENT (any path; the mm_cpumask filter's
     // target metric, OH boot lane 2026-11-12). Single machine-wide total
@@ -139,11 +160,17 @@ pub fn generate() -> Vec<u8> {
     #[cfg(feature = "x86_64")]
     {
         let tlb = crate::arch::x86_64::ipi::TLB_IPI_SENT.load(Ordering::Relaxed);
-        output.push_str(&format!("TLB:      {:>10}  TLB-shootdown IPIs sent (x86)\n", tlb));
+        output.push_str(&format!("TLB:      {:>10}  TLB shootdowns\n", tlb));
     }
 
-    // PLIC external interrupts - read from irq_desc
+    // External interrupt vectors - read from irq_desc. The controller
+    // tag follows the arch: the reference's x86 file tags MSI device
+    // rows "PCI-MSI", the RISC-V file tags its external rows "PLIC".
     let show_irqs: Vec<usize> = (1..=15).chain(32..=47).collect();
+    #[cfg(feature = "x86_64")]
+    let controller_tag = "PCI-MSI";
+    #[cfg(not(feature = "x86_64"))]
+    let controller_tag = "PLIC";
 
     for irq in show_irqs {
         // IRQ number
@@ -156,9 +183,9 @@ pub fn generate() -> Vec<u8> {
         }
 
         // Interrupt controller type
-        output.push_str("  PLIC ");
+        output.push_str(&format!("  {} ", controller_tag));
 
-        // IRQ type (edge/level) - PLIC supports level-triggered
+        // IRQ type - level-triggered
         output.push_str("level ");
 
         // Device/driver name from irq_desc
