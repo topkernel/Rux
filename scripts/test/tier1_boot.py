@@ -408,7 +408,10 @@ def parse_stat(text):
 
 def parse_tmr(text):
     for line in text.splitlines():
-        if line.startswith("TMR:"):
+        # The local-timer row is "TMR:" on riscv64, "LOC:" on x86_64
+        # (the reference's naming, which the kernel follows since the
+        # arch-correct /proc/interrupts labels).
+        if line.startswith("TMR:") or line.startswith("LOC:"):
             out = []
             for tok in line[4:].split():
                 if not tok.isdigit():
