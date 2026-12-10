@@ -1730,7 +1730,11 @@ fn kmsg_file_write(_file: &crate::fs::file::File, buf: &[u8]) -> isize {
         _ => (loglevel::KERN_INFO, text),
     };
     let echo = kmsg_console_allows_echo();
-    printk_ring_always_ex(level, format_args!("[kmsg] {}", text), echo);
+    // The record text enters the ring and the console VERBATIM (after the
+    // <N> prefix is stripped): the reference's devkmsg_write stores the
+    // user line as-is and its console render adds only the standard printk
+    // timestamp — no source tag.
+    printk_ring_always_ex(level, format_args!("{}", text), echo);
     buf.len() as isize
 }
 
