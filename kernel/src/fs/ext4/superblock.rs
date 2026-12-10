@@ -319,6 +319,30 @@ impl Default for Ext4GroupDesc {
     }
 }
 
+/// The struct's on-disk size with INCOMPAT_64BIT.
+pub const GROUP_DESC_SIZE_64: usize = core::mem::size_of::<Ext4GroupDesc>();
+
+/// Decode one group descriptor from its on-disk image.
+///
+/// A filesystem without INCOMPAT_64BIT stores 32-byte descriptors (the
+/// low halves only); a 64-bit one stores `size_of::<Ext4GroupDesc>()`
+/// bytes from `s_desc_size`. The low fields live at the same offsets in
+/// both layouts, so a short image decodes with the high halves zero —
+/// exactly what the reference's `ext4_get_group_desc` sees through its
+/// `s_desc_size`-sized reads. `None` when the slice is shorter than the
+/// 32-byte base layout.
+pub fn parse_group_desc(image: &[u8]) -> Option<Ext4GroupDesc> {
+    if image.len() < 32 {
+        return None;
+    }
+    if image.len() >= GROUP_DESC_SIZE_64 {
+        return crate::safety::bytes::from_bytes::<Ext4GroupDesc>(image);
+    }
+    let mut full = [0u8; GROUP_DESC_SIZE_64];
+    full[..image.len()].copy_from_slice(image);
+    crate::safety::bytes::from_bytes::<Ext4GroupDesc>(&full)
+}
+
 /// The pointer of a group descriptor that [`DescriptorLayout::check_group`]
 /// refuses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
