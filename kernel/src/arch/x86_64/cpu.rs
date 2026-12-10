@@ -307,7 +307,6 @@ fn enable_fsgsbase() {
                          write_cr4(cr4 | (1 << 16));
 
                      FSGSBASE_ENABLED.store(true, core::sync::atomic::Ordering::Relaxed);
-                     crate::println!("arch: CR4.FSGSBASE enabled");
 
 }
 /// CR4.SMEP (bit 20): Supervisor-Mode Execution Prevention. When set, a
@@ -331,7 +330,6 @@ fn enable_smep() {
                      let cr4 = read_cr4();
                      write_cr4(cr4 | (1 << 20));
 
-                 crate::println!("arch: CR4.SMEP enabled (kernel EXEC of user pages faults at the fetch)");
 
 }
 /// WRFSBASE — set FS.base without an MSR write.
