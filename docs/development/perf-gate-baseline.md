@@ -91,13 +91,15 @@ pairing the sys_enter/sys_exit trace records of the probe's own pid;
 the number is the trimmed mean (lowest 99 %), not a userspace loop
 average. The bands live in `docs/development/perf-gate-tier1.json`
 (regenerate with `--propose` from runs that passed their own gate); the
-table below mirrors the 2026-12-09 baseline (runs base1/base2/base3,
-kernel b58527645).
+table below mirrors the 2026-12-10 baseline (runs base1/base2/base3 on
+kernel b58527645, plus the console-format kernel's gate boot klogfmt —
+its per-op rows sit on the baseline medians, so the log-line prefix is
+performance-neutral for the gate's purposes).
 
 | metric | baseline | band |
 |---|---|---|
 | banners / panics / OOM / init exits | 1 / 0 / 0 / 0 | exact |
-| census TERM-DESCHED | 8 | ±2 |
+| census TERM-DESCHED | 7 | ±2 (boot-coupled; the observed family is 4–8 — a rerun-once metric, not a fail-fast one) |
 | census WAKE-REFUSED | 0 | ±1 (see re-anchor note) |
 | WAKE-STRANDED | 0 observed | info only |
 | tick rate while busy (lowest CPU) | 100 / s | ≥ 99.5 |

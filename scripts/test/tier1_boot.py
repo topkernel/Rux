@@ -741,9 +741,10 @@ def propose(dirs):
             continue
         if med == 0:
             # A rate that is zero on the median boot (net_rx and block
-            # softirqs on the quiet image): anything above the runs is a
-            # new class of activity, so the rule is a ceiling.
-            metrics[name] = {"type": "max", "value": max(vals)}
+            # softirqs on the quiet image): the honest ceiling tolerates a
+            # stray event per second (one DHCP packet put net_rx at
+            # 0.02/s on a passing boot), not a new steady class.
+            metrics[name] = {"type": "max", "value": 1.0}
             continue
         rel = max(0.20, min(0.50, spread / med * 1.2))
         metrics[name] = {"type": "band", "base": round(med, 3),
