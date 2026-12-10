@@ -28,6 +28,8 @@ pub fn test_syscall_file() {
     // Test 4: lseek syscall
     test_sys_lseek();
     test_lseek_offset_overflow();
+    test_seq_lseek_past_eof();
+    test_memdev_lseek();
 
     // Test 5: mkdir/rmdir syscalls
     test_sys_mkdir_rmdir();
@@ -621,5 +623,93 @@ fn test_syscall_numbers() {
         test_pass("file syscall numbers");
     } else {
         test_fail("file syscall numbers", "mismatch");
+    }
+}
+
+/// The seq-shaped seek ops (procfs/sysfs/cgroup/debugfs/tracefs) follow the
+/// reference seq_lseek: only a negative result is EINVAL, any non-negative
+/// position is valid, and a position past the content is EOF on read. The
+/// old `> file_size` bound EINVAL'd SEEK_SET(1) on a 0-size file.
+fn test_seq_lseek_past_eof() {
+    match file_open("/proc/stat", FileFlags::O_RDONLY, 0) {
+        Ok(fd) => unsafe {
+            match get_file_fd(fd) {
+                Some(file) => {
+                    let r = file.lseek(1, 0); // SEEK_SET(1) on whatever size
+                    if r == 1 {
+                        test_pass("seq lseek SEEK_SET(1)");
+                    } else {
+                        test_fail("seq lseek SEEK_SET(1)", &alloc::format!("got {}", r));
+                    }
+                    let far = file.lseek(1 << 20, 0); // past the content
+                    let mut buf = [0u8; 8];
+                    let n = file.read(buf.as_mut_ptr(), 8);
+                    if far == (1 << 20) && n == 0 {
+                        test_pass("seq lseek past EOF is EOF");
+                    } else {
+                        test_fail(
+                            "seq lseek past EOF",
+                            &alloc::format!("seek={} read={}", far, n),
+                        );
+                    }
+                }
+                None => test_fail("seq lseek", "file not found"),
+            }
+            let _ = file_close(fd);
+        },
+        Err(_) => test_skip("seq lseek past EOF", "no /proc/stat"),
+    }
+}
+
+/// /dev/null and /dev/zero follow the reference mem.c seek ops: null_lseek
+/// rewinds to 0 and answers 0 whatever the offset/whence; the zero/full
+/// memory_lseek allows SEEK_SET/SEEK_CUR to any non-errno-range position
+/// and answers EINVAL for SEEK_END. Without the ops the generic path
+/// answered ESPIPE.
+fn test_memdev_lseek() {
+    match file_open("/dev/null", FileFlags::O_RDWR, 0) {
+        Ok(fd) => unsafe {
+            match get_file_fd(fd) {
+                Some(file) => {
+                    let s1 = file.lseek(12345, 0);
+                    let s2 = file.lseek(7, 1);
+                    let s3 = file.lseek(0, 2);
+                    if s1 == 0 && s2 == 0 && s3 == 0 {
+                        test_pass("null lseek rewinds to 0 (null_lseek)");
+                    } else {
+                        test_fail(
+                            "null lseek",
+                            &alloc::format!("set={} cur={} end={}", s1, s2, s3),
+                        );
+                    }
+                }
+                None => test_fail("null lseek", "file not found"),
+            }
+            let _ = file_close(fd);
+        },
+        Err(_) => test_skip("null lseek", "no /dev/null"),
+    }
+    match file_open("/dev/zero", FileFlags::O_RDWR, 0) {
+        Ok(fd) => unsafe {
+            match get_file_fd(fd) {
+                Some(file) => {
+                    let s1 = file.lseek(4096, 0);
+                    let s3 = file.lseek(0, 2);
+                    let mut z = 9u8;
+                    let n = file.read(&mut z as *mut u8, 1);
+                    if s1 == 4096 && s3 == -22 && n == 1 && z == 0 {
+                        test_pass("zero lseek sets position, SEEK_END EINVAL (memory_lseek)");
+                    } else {
+                        test_fail(
+                            "zero lseek",
+                            &alloc::format!("set={} end={} read={} byte={}", s1, s3, n, z),
+                        );
+                    }
+                }
+                None => test_fail("zero lseek", "file not found"),
+            }
+            let _ = file_close(fd);
+        },
+        Err(_) => test_skip("zero lseek", "no /dev/zero"),
     }
 }
