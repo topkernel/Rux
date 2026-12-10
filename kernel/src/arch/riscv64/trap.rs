@@ -275,12 +275,17 @@ fn handle_timer_interrupt(regs: &mut PtRegs, cpu: usize) {
                                                          // account_process_tick): the idle task means the CPU had nothing to
                                                          // run, otherwise the tick is user time (the timer hit the task in
                                                          // user mode) or system time (it hit it in kernel mode).
-                                                         crate::fs::procfs::stat::charge_tick(regs.user_mode());
+                                                         let tick_jiffies =
+                                                             crate::fs::procfs::stat::charge_tick(regs.user_mode());
 
                                                          // 0b. CPU-time accounting (Linux account_process_tick): charge this
                                                          // tick to the interrupted task as user or system time depending on
                                                          // the privilege mode the timer hit. Only user tasks are charged
-                                                         // (kthreads are born without an address space).
+                                                         // (kthreads are born without an address space). The amount is the
+                                                         // SAME wall-clock scaled jiffy count /proc/stat charged, not one
+                                                         // per dispatch (the dispatch rate is hrtimer-boosted past
+                                                         // KERNEL_HZ; one-per-dispatch made every time figure run 2.3x
+                                                         // fast — see stat::accrue_jiffies).
                                                          if let Some(task) = crate::sched::current() {
                                                              // SAFETY: current() returned a live task pointer; we only touch
                                                              // per-task atomic counters, no teardown race on these fields.
@@ -288,13 +293,13 @@ fn handle_timer_interrupt(regs: &mut PtRegs, cpu: usize) {
                                                                  if (*task).address_space().is_some() {
                                                                      use core::sync::atomic::Ordering::Relaxed;
                                                                      if regs.user_mode() {
-                                                                         (*task).utime_ticks.fetch_add(1, Relaxed);
+                                                                         (*task).utime_ticks.fetch_add(tick_jiffies, Relaxed);
                                                                          crate::debug::syscost::tick_user();
                                                                          // perf events (PERF_TYPE_SOFTWARE sampling): stash the
                                                                          // interrupted PC for the softirq charger. Lock-free.
                                                                          crate::perf::note_tick(regs.epc, crate::perf::MODE_USER, (*task).pid());
                                                                      } else {
-                                                                         (*task).stime_ticks.fetch_add(1, Relaxed);
+                                                                         (*task).stime_ticks.fetch_add(tick_jiffies, Relaxed);
                                                                          crate::debug::syscost::tick_kern(regs.epc);
                                                                          crate::perf::note_tick(regs.epc, crate::perf::MODE_KERNEL, (*task).pid());
                                                                      }
