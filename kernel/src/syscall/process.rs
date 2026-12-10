@@ -711,12 +711,6 @@ fn do_execve(pathname: &str, argv: &[alloc::string::String], envp: &[alloc::stri
     let mut program_data = read_file_via(&exec_file.file, exec_file.size);
     let mut main_attempt = 1;
     while program_data.is_none() && main_attempt < 3 {
-        crate::pr_err!(
-            "exec: transient read of {} failed (pid {}, attempt {}), retrying",
-            full_path.as_ref(),
-            crate::process::current_pid(),
-            main_attempt
-        );
         program_data = read_file_via(&exec_file.file, exec_file.size);
         main_attempt += 1;
     }
@@ -1149,33 +1143,7 @@ pub fn sys_execve(args: SyscallArgs) -> i64 {
     } else {
         0
     };
-    // prodhunt2 (residual hang family): exec milestones. The silent
-    // case-hang variant (final-campaign write-boot1/2: fork returns, the
-    // child never produces output, NO sched-level signature — no affirm
-    // stall, no slot corpse, no gate print) needs the exec boundary
-    // named: ENTER without EXIT convicts a hang inside do_execve (ELF
-    // load / fs path); EXIT with rc<0 or a following user-side silence
-    // moves the hunt into the bench itself. Budget 16/boot, pr_warn on
-    // the cold path only.
-    {
-        static EXEC_MS_N: core::sync::atomic::AtomicU32 =
-            core::sync::atomic::AtomicU32::new(0);
-        if EXEC_MS_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 16 {
-            crate::pr_warn!(
-                "EXEC-ENTER pid={} path={}",
-                crate::process::current_pid(),
-                pathname_str
-            );
-        }
-    }
     let rc = do_execve(pathname_str, &argv, &envp, 0) as i64;
-    {
-        static EXEC_MX_N: core::sync::atomic::AtomicU32 =
-            core::sync::atomic::AtomicU32::new(0);
-        if EXEC_MX_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 16 {
-            crate::pr_warn!("EXEC-EXIT pid={} rc={}", crate::process::current_pid(), rc);
-        }
-    }
     if fp_t_exec != 0 {
         crate::debug::forkprof::add(crate::debug::forkprof::P_EXEC_TOTAL, fp_t_exec);
     }

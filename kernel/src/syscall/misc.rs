@@ -3994,22 +3994,6 @@ fn sys_epoll_wait_inner(args: SyscallArgs) -> i64 {
 /// # Returns
 /// Returns number of ready events on success, 0 on timeout, negative error code on failure
 pub fn sys_epoll_pwait(args: SyscallArgs) -> i64 {
-    // 120th (loglevel hunt): pid 1's pwait park signature — the timeout
-    // argument separates an infinite wait (-1) from a long-poll retry
-    // (huge ms). Budgeted, first 12 then 1-in-2000.
-    {
-        use core::sync::atomic::{AtomicU64, Ordering as Rel};
-        static N: AtomicU64 = AtomicU64::new(0);
-        let n = N.fetch_add(1, Rel::Relaxed);
-        if crate::process::current_pid() == 1 && (n < 12 || n % 2000 == 0) {
-            crate::pr_warn!(
-                "P1PWAIT epfd={} timeout={} events_ptr={:#x}",
-                args[0],
-                args[3] as i64,
-                args[1]
-            );
-        }
-    }
     // P3 LTP round 3: epoll_pwait's sigmask argument REPLACES the blocked
     // mask for the duration of the wait (Linux semantics). Validate the
     // pointer (EFAULT) and size (EINVAL), apply, wait, restore. Without
