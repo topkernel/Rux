@@ -1829,6 +1829,52 @@ pub fn sys_set_robust_list(args: SyscallArgs) -> i64 {
     0
 }
 
+/// The reference's `struct new_utsname` (include/uapi/linux/utsname.h):
+/// six 65-byte NUL-padded fields.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Utsname {
+    sysname: [u8; 65],
+    nodename: [u8; 65],
+    release: [u8; 65],
+    version: [u8; 65],
+    machine: [u8; 65],
+    domainname: [u8; 65],
+}
+
+/// One new_utsname slot: `s` copied in and NUL-padded to 65 bytes,
+/// truncated at 64 so the terminator always fits.
+const fn utsfield(s: &[u8]) -> [u8; 65] {
+    let mut a = [0u8; 65];
+    let mut i = 0;
+    while i < s.len() && i < 64 {
+        a[i] = s[i];
+        i += 1;
+    }
+    a
+}
+
+// The uname surface carries the build's identity (Kernel.toml
+// [general]): the plain kernel reports Rux/<version>; the Ubuntu-compat
+// fragment (kernel/configs/ubuntu.toml, selected by the ubuntu builds)
+// reports Linux/6.8.0-rux. glibc's loader (dl-osinfo) reads uname(2)
+// before main and aborts every dynamically-linked binary with "FATAL:
+// kernel too old" unless sysname is Linux and the release parses at or
+// above the .note.ABI-tag floor of the binaries it loads (the ub2404
+// libc.so.6, glibc 2.39, reads 3.2.0) — musl guests do not run that
+// gate. This is the one consumer the identity overlay exists for.
+
+/// machine: the per-arch UTS_MACHINE.
+const fn uts_machine() -> &'static [u8] {
+    if cfg!(feature = "riscv64") {
+        b"riscv64"
+    } else if cfg!(feature = "x86_64") {
+        b"x86_64"
+    } else {
+        b"aarch64"
+    }
+}
+
 /// sys_uname - Get system information
 pub fn sys_uname(args: SyscallArgs) -> i64 {
     // rux:uname static kprobe site (bpf Phase 2 Part B): the C-ABI
@@ -1836,82 +1882,23 @@ pub fn sys_uname(args: SyscallArgs) -> i64 {
     // (KP_ANY) when no kprobe program is attached anywhere.
     crate::bpf::kprobe::fire_static("rux:uname", &[args[0] as u64]);
 
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct Utsname {
-        sysname: [u8; 65],
-        nodename: [u8; 65],
-        release: [u8; 65],
-        version: [u8; 65],
-        machine: [u8; 65],
-        domainname: [u8; 65],
-    }
-
     let buf = args[0] as *mut Utsname;
-
-    if buf.is_null() {
+    if buf.is_null()
+        || !crate::arch::uaccess::access_ok(buf as usize, core::mem::size_of::<Utsname>())
+    {
         return -(errno::EFAULT as i64);
     }
 
-    // Validate user pointer
-    if !crate::arch::uaccess::access_ok(buf as usize, core::mem::size_of::<Utsname>()) {
-        return -(errno::EFAULT as i64);
-    }
-
-    // Build Utsname on stack, then copy to user with copy_to_user
+    // nodename/domainname live in the caller's UTS namespace (U1c); the
+    // static fields are the reference's fixed surface above.
+    let uts_ns = crate::process::ns::current_uts_ns();
     let uname = Utsname {
-        sysname: {
-            let mut a = [0u8; 65];
-            // Report "Linux": glibc's minimum-kernel check (dl-osinfo)
-            // and dpkg/apt build-id logic key off the sysname and a
-            // parseable release "x.y.z"; a novel name/version fails the
-            // glibc gate with "FATAL: kernel too old" before main runs.
-            let s = b"Linux\0";
-            a[..s.len()].copy_from_slice(s);
-            a
-        },
-        nodename: {
-            // U1c: nodename comes from the caller's UTS namespace.
-            let mut a = [0u8; 65];
-            let hn = crate::process::ns::current_uts_ns().get_hostname();
-            let n = hn.len().min(64);
-            a[..n].copy_from_slice(&hn[..n]);
-            a
-        },
-        release: {
-            let mut a = [0u8; 65];
-            // x.y.z prefix must satisfy glibc's __LINUX_KERNEL_VERSION
-            // floor (>= 3.2.0 for glibc 2.35+); the -rux suffix keeps
-            // the Rux identity visible.
-            let s = b"6.8.0-rux\0";
-            a[..s.len()].copy_from_slice(s);
-            a
-        },
-        version: {
-            let mut a = [0u8; 65];
-            let s = b"#1 SMP Rux 6.8.0\0";
-            a[..s.len()].copy_from_slice(s);
-            a
-        },
-        machine: {
-            let mut a = [0u8; 65];
-            #[cfg(feature = "riscv64")]
-            let s = b"riscv64\0";
-            #[cfg(feature = "x86_64")]
-            let s = b"x86_64\0";
-            #[cfg(feature = "aarch64")]
-            let s = b"aarch64\0";
-            a[..s.len()].copy_from_slice(s);
-            a
-        },
-        domainname: {
-            // U1c: domainname comes from the caller's UTS namespace.
-            let mut a = [0u8; 65];
-            let dn = crate::process::ns::current_uts_ns().get_domainname();
-            let n = dn.len().min(64);
-            a[..n].copy_from_slice(&dn[..n]);
-            a
-        },
+        sysname: utsfield(crate::config::KERNEL_NAME.as_bytes()),
+        nodename: utsfield(&uts_ns.get_hostname()),
+        release: utsfield(crate::config::KERNEL_VERSION.as_bytes()),
+        version: utsfield(alloc::format!("#1 SMP {}", crate::config::KERNEL_VERSION).as_bytes()),
+        machine: utsfield(uts_machine()),
+        domainname: utsfield(&uts_ns.get_domainname()),
     };
 
     // buf validated with access_ok above; copy_out handles SUM bit.

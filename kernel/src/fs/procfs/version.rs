@@ -13,9 +13,11 @@ use alloc::format;
 
 /// Generate /proc/version content
 ///
-/// U2: `Linux version <release> (buildd@host) (compiler) #<build>` —
+/// `{KERNEL_NAME} version <release> (buildd@host) (compiler) #<build>` —
 /// the exact prefix systemd/dpkg-style parsers tokenize on. The release
-/// matches uname -r (KERNEL_VERSION-rux) so the two sources agree.
+/// IS uname -r (both come from Kernel.toml [general].version) so the two
+/// sources cannot disagree (they used to: uname hardcoded one string,
+/// this file composed another).
 ///
 /// The build identity (commit, profile, build time) is appended in the
 /// Linux `#<build>` slot's spirit: a running kernel can always be matched
@@ -23,8 +25,9 @@ use alloc::format;
 /// (ttydev lane, 2026-11-16).
 pub fn generate() -> Vec<u8> {
     format!(
-        "Linux version {} (buildd@rux) (rustc {}) #{} {} {} SMP\n",
-        get_release_string(),
+        "{} version {} (buildd@rux) (rustc {}) #{} {} {} SMP\n",
+        crate::config::KERNEL_NAME,
+        crate::config::KERNEL_VERSION,
         option_env!("RUSTC_VERSION").unwrap_or("unknown"),
         option_env!("RUX_GIT_COMMIT").unwrap_or("unknown"),
         option_env!("RUX_BUILD_PROFILE").unwrap_or("unknown"),
@@ -36,10 +39,4 @@ pub fn generate() -> Vec<u8> {
 /// Get short version string (for uname)
 pub fn get_version_string() -> &'static str {
     crate::config::KERNEL_VERSION
-}
-
-/// Get OS release string
-pub fn get_release_string() -> alloc::string::String {
-    use crate::config::KERNEL_VERSION;
-    format!("{}-rux", KERNEL_VERSION)
 }

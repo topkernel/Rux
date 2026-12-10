@@ -1,0 +1,19 @@
+# The Ubuntu-compat identity overlay, selected by `make ubuntu` /
+# `make ubuntu-run` (RUX_CONFIG_FRAGMENTS=kernel/configs/ubuntu.toml).
+#
+# glibc's dynamic loader (dl-osinfo, sysdeps/unix/sysv/linux) reads
+# uname(2) at startup and aborts EVERY dynamically-linked binary with
+# "FATAL: kernel too old" before main unless sysname is Linux and the
+# release parses at or above the .note.ABI-tag floor of the binaries it
+# loads — the ub2404 libc.so.6 (glibc 2.39) reads OS Linux, ABI 3.2.0.
+# The plain kernel build keeps the project's own identity from
+# Kernel.toml [general] (musl guests do not run this gate); booting a
+# plain-identity kernel on a glibc rootfs fails at the loader for every
+# binary on it.
+#
+# "6.8.0-rux": parseable x.y.z for the glibc floor, the -rux suffix
+# keeps the Rux identity visible under the Linux name (how a
+# distribution's -generic slot works).
+[general]
+name = "Linux"
+version = "6.8.0-rux"

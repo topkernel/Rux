@@ -18,7 +18,7 @@ pub fn test_config() {
     // pin is per-arch — the suite runs on every supported arch, not
     // just riscv64.
     test_assert_eq!(KERNEL_NAME, "Rux", "KERNEL_NAME == Rux");
-    test_assert_eq!(KERNEL_VERSION, "0.1.0", "KERNEL_VERSION == 0.1.0");
+    test_assert_eq!(KERNEL_VERSION, "0.9.0", "KERNEL_VERSION == 0.9.0");
     #[cfg(feature = "riscv64")]
     test_assert_eq!(TARGET_PLATFORM, "riscv64", "TARGET_PLATFORM == riscv64");
     #[cfg(feature = "aarch64")]
