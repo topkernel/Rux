@@ -16,6 +16,146 @@ const INTERP_BASE: usize = 0x3FBF000000;
 // at exec completion for crash/watchpoint correlation.
 pub static LAST_GOT_PPN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
+/// The platform string of the target, the reference's ELF_PLATFORM: the
+/// string AT_PLATFORM points at. riscv64 has none.
+#[cfg(feature = "x86_64")]
+pub(crate) const ELF_PLATFORM: Option<&str> = Some("x86_64");
+#[cfg(feature = "aarch64")]
+pub(crate) const ELF_PLATFORM: Option<&str> = Some("aarch64");
+#[cfg(not(any(feature = "x86_64", feature = "aarch64")))]
+pub(crate) const ELF_PLATFORM: Option<&str> = None;
+
+/// More pairs than the auxiliary vector of any target takes, its AT_NULL
+/// included; the size of the stack mapping is bounded with it before the
+/// vector is built.
+pub(crate) const AUXV_ENTRIES_MAX: usize = 24;
+
+/// An upper bound of the bytes the initial stack takes from its entry sp to
+/// its end: the strings with the 8 bytes above them, the rounding before
+/// the strings, any platform string, the 16 random bytes, the auxiliary
+/// vector, the count, the pointers and their two terminators, and the
+/// rounding below all that.
+pub(crate) fn initial_stack_bytes_upper_bound(
+    argc: usize,
+    envc: usize,
+    argv_len: usize,
+    env_len: usize,
+    execfn_len: usize,
+) -> usize {
+    const PLATFORM_MAX: usize = 16;
+    let items = (argc + 1) + (envc + 1) + 1;
+    let auxv = AUXV_ENTRIES_MAX * 2;
+    8 + execfn_len + env_len + argv_len + 15 + PLATFORM_MAX + 16 + (auxv + items) * 8 + 16
+}
+
+/// Where the parts of the initial stack of an executable are, by the
+/// reference's create_elf_tables (fs/binfmt_elf.c) over the strings its
+/// copy_strings and copy_string_kernel put at the top of the stack
+/// (fs/exec.c). From the top down:
+///
+/// * the strings, each with its NUL and nothing else: the file name of the
+///   executable, the environment, the arguments, the one of argv[0] lowest;
+///   they end 8 bytes below the top of the stack mapping, where the
+///   reference starts its string cursor;
+/// * a rounding of the start of the strings down to 16 bytes
+///   (arch_align_stack, with no randomization);
+/// * the platform string of the target, when it has one;
+/// * the 16 random bytes AT_RANDOM names;
+/// * the auxiliary vector, its pair of AT_NULL included;
+/// * the terminators of envp and argv, their pointers, and argc, the word
+///   of argc at the entry sp, 16 bytes aligned.
+///
+/// The strings are packed in this order because programs do arithmetic on
+/// them: a daemon that sets its title in place (avahi-daemon) takes the
+/// room it may write as the end of the last environment string less the
+/// start of argv[0]. The strings used to be padded to 8 bytes each with
+/// the environment below the arguments, that difference came out negative,
+/// and the daemon cleared memory up from its arguments through the top of
+/// the stack (the SIGSEGV of avahi-daemon on the Ubuntu desktop,
+/// 2026-12-10).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct InitialStack {
+    /// The entry sp: the word that holds argc, the lowest address of all.
+    pub(crate) sp: u64,
+    /// The auxiliary vector, its pair of AT_NULL included.
+    pub(crate) auxv: u64,
+    /// The 16 random bytes AT_RANDOM names.
+    pub(crate) random: u64,
+    /// The platform string, when the target has one.
+    pub(crate) platform: Option<u64>,
+    /// The string of argv[0]: the first argument string.
+    pub(crate) arg_start: u64,
+    /// The first environment string, right above the last argument string.
+    pub(crate) env_start: u64,
+    /// Right above the last environment string.
+    pub(crate) env_end: u64,
+    /// The file name of the executable (AT_EXECFN).
+    pub(crate) execfn: u64,
+    /// Right above the file name: 8 bytes below the top of the stack.
+    pub(crate) strings_end: u64,
+}
+
+impl InitialStack {
+    /// The places for a stack whose mapping ends at `stack_top`. The three
+    /// lengths count bytes with every NUL; `auxv_words` counts the words of
+    /// the auxiliary vector with the pair of AT_NULL; `platform_len` is 0
+    /// when the target has no platform string.
+    ///
+    /// The loader finds the vector by stepping from the entry sp over the
+    /// lists (dl-sysdep.c walks argv, then envp to its terminator, and
+    /// reads the words after it), so the vector lies right at
+    /// sp + items*8, with no gap; the random bytes and the platform string
+    /// follow it, and the slack of the 16-byte entry alignment goes to the
+    /// space below the strings, as the reference's STACK_ROUND slack does.
+    pub(crate) fn new(
+        stack_top: u64,
+        argc: usize,
+        envc: usize,
+        argv_len: usize,
+        env_len: usize,
+        execfn_len: usize,
+        auxv_words: usize,
+        platform_len: usize,
+    ) -> Self {
+        let strings_end = stack_top - 8;
+        let execfn = strings_end - execfn_len as u64;
+        let env_end = execfn;
+        let env_start = env_end - env_len as u64;
+        let arg_start = env_start - argv_len as u64;
+        let items = ((argc + 1) + (envc + 1) + 1) as u64;
+        let raw_sp = arg_start
+            - platform_len as u64
+            - 16
+            - (auxv_words as u64) * 8
+            - items * 8;
+        let sp = raw_sp & !0xF;
+        let auxv = sp + items * 8;
+        let random = auxv + (auxv_words as u64) * 8;
+        let platform = if platform_len == 0 {
+            None
+        } else {
+            Some(random + 16)
+        };
+        Self {
+            sp,
+            auxv,
+            random,
+            platform,
+            arg_start,
+            env_start,
+            env_end,
+            execfn,
+            strings_end,
+        }
+    }
+
+    /// The bytes from the entry sp to the end of the strings: what the
+    /// stack is filled with.
+    pub(crate) fn bytes(&self) -> usize {
+        (self.strings_end - self.sp) as usize
+    }
+}
+
 
 /// Execute ELF loading (execve internal function)
 ///
@@ -189,27 +329,24 @@ pub(crate) fn do_execve_elf(
     // Calculate initial stack size needed
     let argc = argv.len() as u64;
     let argv_count = argv.len();
+    let envp_count = envp.len();
     let phent = ehdr.e_phentsize as u64;
     let phnum = ehdr.e_phnum as u64;
-    let phsize = (phnum * phent) as usize;
+    // The bytes the strings of the initial stack take, each with its NUL.
+    let argv_len: usize = argv.iter().map(|arg| arg.len() + 1).sum();
+    let env_len: usize = envp.iter().map(|env| env.len() + 1).sum();
+    let execfn_len = pathname.len() + 1;
 
-    // Calculate stack layout size (same as below)
-    let auxv_slots: usize = 34;  // 17 auxv entries * 2 (incl. AT_SYSINFO_EHDR + AT_PLATFORM)
-    let envp_count = envp.len();
-    let mut string_space: usize = 0;
-    for arg in argv.iter() {
-        string_space += ((arg.len() + 1 + 7) / 8) * 8;
-    }
-    let mut env_string_space: usize = 0;
-    for env in envp.iter() {
-        env_string_space += ((env.len() + 1 + 7) / 8) * 8;
-    }
-    let phdr_space: usize = ((phsize + 7) / 8) * 8;
-    let execfn_space: usize = ((pathname.len() + 1 + 7) / 8) * 8;
-    // +4 covers the AT_NULL pair AND the 2-slot AT_RANDOM buffer (this
-    // sizing must mirror the writer's layout exactly).
-    let total_slots: usize = 1 + argv_count + 1 + envp_count + 1 + auxv_slots + 4 + (phdr_space + 7) / 8 + (string_space + 7) / 8 + (env_string_space + 7) / 8 + (execfn_space + 7) / 8;
-    let args_size = (total_slots * 8) as u64;
+    // An upper bound of the initial stack's contents, for the size of the
+    // stack mapping; the places themselves are computed below
+    // (InitialStack::new) once the auxiliary vector is known.
+    let args_size = initial_stack_bytes_upper_bound(
+        argv_count,
+        envp_count,
+        argv_len,
+        env_len,
+        execfn_len,
+    ) as u64;
 
     // Initial stack size: args + 128KB
     const STACK_EXPAND: u64 = 128 * 1024;
@@ -281,10 +418,12 @@ pub(crate) fn do_execve_elf(
     // guard subtraction; binfmt_elf's randomize_stack_top subtracts
     // only randomization). The old `- PAGE_SIZE` sat the whole stack
     // one page low, and userspace touching the reference's top page
-    // (glibc argv/auxv tail reads, avahi's deep init frames) faulted
-    // at cr2 = USER_END - PAGE_SIZE — SIGSEGV where the reference maps
-    // memory (avahi-daemon crashes, ub2404 graphical boot, ub-gfx
-    // 2026-11-17). Mapped RW here; the VMA below marks it GROWSDOWN. The
+    // (glibc argv/auxv tail reads) faulted at cr2 = USER_END - PAGE_SIZE
+    // — SIGSEGV where the reference maps memory (ub2404 graphical boot,
+    // ub-gfx 2026-11-17). Raising the top did not cure avahi-daemon,
+    // which used to be listed among these: it cleared memory through the
+    // top because the strings were laid out differently (InitialStack).
+    // Mapped RW here; the VMA below marks it GROWSDOWN. The
     // mapped range may span multiple floor-pow2 blocks — the args block
     // is installed through the page-table walk below, never through the
     // returned phys base.
@@ -635,199 +774,57 @@ pub(crate) fn do_execve_elf(
         (exec_load_bias + entry, 0)
     };
 
-    // Set up stack (Linux reserves 256 bytes of slop below the raw top).
-    if ec2_on { ec2_it = crate::arch::cpu::read_time(); }
-    let stack_top = stack_top - 256;
+    // The initial stack, as the reference's create_elf_tables lays it out
+    // (fs/binfmt_elf.c); `stack_top` is the top of its mapping.
+    if ec2_on { ec2_stack = crate::arch::cpu::read_time(); }
 
-    // auxv constants
+    // auxv constants (include/uapi/linux/auxvec.h)
     const AT_NULL: u64 = 0;
     const AT_PHDR: u64 = 3;
     const AT_PHENT: u64 = 4;
     const AT_PHNUM: u64 = 5;
     const AT_PAGESZ: u64 = 6;
     const AT_BASE: u64 = 7;
+    const AT_FLAGS: u64 = 8;
     const AT_ENTRY: u64 = 9;
     const AT_UID: u64 = 11;
     const AT_EUID: u64 = 12;
     const AT_GID: u64 = 13;
     const AT_EGID: u64 = 14;
-    const AT_HWCAP: u64 = 16;
     const AT_PLATFORM: u64 = 15;
+    const AT_HWCAP: u64 = 16;
     const AT_CLKTCK: u64 = 17;
     const AT_SECURE: u64 = 23;
     const AT_RANDOM: u64 = 25;
+    const AT_HWCAP2: u64 = 26;
+    const AT_RSEQ_FEATURE_SIZE: u64 = 27;
+    const AT_RSEQ_ALIGN: u64 = 28;
     const AT_EXECFN: u64 = 31;
     /// P2 vDSO: address of the mapped vDSO ELF header page.
-#[cfg(feature = "x86_64")]
+    #[cfg(feature = "x86_64")]
     const AT_SYSINFO_EHDR: u64 = 33;
 
-    let phent = ehdr.e_phentsize as u64;
-    let phnum = ehdr.e_phnum as u64;
-    let phsize = (phnum * phent) as usize;
-
-    // Calculate stack layout
-    let auxv_slots: usize = 34;  // 17 auxv entries * 2 (incl. AT_SYSINFO_EHDR + AT_PLATFORM)
-    let envp_count = envp.len();
-    let mut string_space: usize = 0;
-    for arg in argv.iter() {
-        string_space += ((arg.len() + 1 + 7) / 8) * 8;
-    }
-    let mut env_string_space: usize = 0;
-    for env in envp.iter() {
-        env_string_space += ((env.len() + 1 + 7) / 8) * 8;
-    }
-    let phdr_space: usize = ((phsize + 7) / 8) * 8;
-    // Pathname string for AT_EXECFN (aligned to 8 bytes).
-    let execfn_space: usize = ((pathname.len() + 1 + 7) / 8) * 8;
-
-    // +2 skips the AT_NULL pair: AT_RANDOM gets its own 16 bytes here.
-    // It used to share the AT_NULL slots (canary always read as zero)
-    // while the two random words were written 16 bytes further on, over
-    // the phdr table copy (review PROC-P05).
-    let random_offset: usize = 1 + argv_count + 1 + envp_count + 1 + auxv_slots + 2;
-    let phdr_offset: usize = random_offset + 2;
-    let env_string_offset: usize = phdr_offset + (phdr_space + 7) / 8;
-    let string_offset: usize = env_string_offset + (env_string_space + 7) / 8;
-    let execfn_string_offset: usize = string_offset + (string_space + 7) / 8;
-    // AT_PLATFORM string — see the auxv entry comment for the rationale.
-    let platform_str: &[u8] = if cfg!(feature = "x86_64") {
-        b"x86_64\0"
-    } else if cfg!(feature = "riscv64") {
-        b"riscv64\0"
-    } else {
-        b"aarch64\0"
-    };
-    let platform_space: usize = ((platform_str.len() + 7) / 8) * 8;
-    let platform_string_offset: usize = execfn_string_offset + (execfn_space + 7) / 8;
-    let total_slots: usize = platform_string_offset + (platform_space + 7) / 8;
-    let adjusted_stack_top = stack_top.saturating_sub((total_slots * 8) as u64);
-    // SysV x86-64 ABI (and Linux for every ABI it supports): the process
-    // entry rsp — the word holding argc — is 16-byte aligned. All slot
-    // math above is 8-byte granular, so without this the entry rsp can
-    // land ≡8 (mod 16) and ld.so's first aligned access (movaps on the
-    // entry frame chain) takes a #GP. riscv64 hardware tolerates
-    // misaligned accesses, which is why the twin never tripped. aarch64
-    // (AAPCS64) has the same 16-byte requirement at process entry — and
-    // alignment faults by default at EL0 for sp-relative SIMD accesses —
-    // so this is load-bearing on all three targets.
-    let adjusted_stack_top = adjusted_stack_top & !0xFu64;
-
-    // Build the args block in a KERNEL buffer, then install it with ONE
-    // page-table-walking copy (abi-review session 2): the allocator now
-    // serves floor-pow2 chunks — a 33-page initial stack maps as 32+1,
-    // two blocks, NOT physically contiguous — so the old
-    // phys_base + offset linear writer is gone by necessity. Writing
-    // through the walker also removes the phys-view-vs-PTE-view DIVERGE
-    // window by construction (write and readback use the same
-    // translation); the readback probe below now compares the installed
-    // words against this buffer.
-    let mut args_buf: alloc::vec::Vec<u8> = alloc::vec![0u8; total_slots * 8];
-    let put_u64 = |buf: &mut [u8], byte_off: usize, v: u64| {
-        buf[byte_off..byte_off + 8].copy_from_slice(&v.to_le_bytes());
-    };
-
-    // Saved auxv for core dumps (NT_AUXV): the (type, value) words exactly
-    // as written to the user stack below, including the AT_NULL pair.
-    // Handed to the new mm after it is created — Linux mm->saved_auxv.
-    let mut auxv_words: alloc::vec::Vec<u64> = alloc::vec::Vec::with_capacity(auxv_slots + 2);
-
-    // Linux semantics: AT_PHDR must point at the phdr table INSIDE the
-    // mapped image (load bias + PT_PHDR.p_vaddr). musl's ld.so computes
-    // the main program's load bias as AT_PHDR - PT_PHDR.p_vaddr; pointing
-    // AT_PHDR at the stack copy made that bias a stack address, so every
-    // PIE relocation landed in garbage and the loader died silently
-    // (found via musl dynlink.c; review PROC-P05). Segments are mapped
-    // at their p_vaddr (bias 0), so the mapped address IS p_vaddr.
-    let mapped_phdr: Option<u64> = {
-        let mut found = None;
-        for i in 0..ehdr.e_phnum as usize {
-            // SAFETY: get_program_header bounds-checks e_phoff/idx against
-            // program_data (Wave 1 central check).
-            if let Some(ph) = crate::process::edges::exec_phdr_at(ehdr, program_data, i) {
-                if ph.p_type == crate::fs::elf::ElfPtType::PT_PHDR as u32 {
-                    found = Some(exec_load_bias + ph.p_vaddr);
-                    break;
-                }
+    // AT_PHDR names the program header table inside the mapped image: as
+    // the reference's load_elf_binary finds it, in the segment whose file
+    // data holds the table — for every executable, the static ones
+    // included (musl's __init_tls walks the table through AT_PHDR; a zero
+    // there is a null dereference in its first loop, the static
+    // /bin/sh of the riscv64 minimal system, 2026-12-10). A program's load
+    // bias must not come out a stack address (musl's ld.so computes the
+    // main program's bias as AT_PHDR - PT_PHDR.p_vaddr; review PROC-P05).
+    let e_phoff = ehdr.e_phoff as u64;
+    let mut phdr_addr = 0u64;
+    for i in 0..phdr_count {
+        // SAFETY: get_program_header bounds-checks e_phoff/idx against
+        // program_data (Wave 1 central check).
+        if let Some(ph) = crate::process::edges::exec_phdr_at(ehdr, program_data, i) {
+            if ph.is_load() && ph.p_offset <= e_phoff && e_phoff < ph.p_offset + ph.p_filesz {
+                phdr_addr = e_phoff - ph.p_offset + ph.p_vaddr;
             }
         }
-        found
-    };
-    let phdr_addr = mapped_phdr
-        .unwrap_or(adjusted_stack_top + (phdr_offset * 8) as u64);
-    let random_vaddr = adjusted_stack_top + (random_offset * 8) as u64;
-    let execfn_vaddr = adjusted_stack_top + (execfn_string_offset * 8) as u64;
-    let platform_vaddr = adjusted_stack_top + (platform_string_offset * 8) as u64;
-
-    // Copy program header table (bounds validated by get_program_headers:
-    // e_phoff + phsize <= program_data.len()).
-    let phdr_src = ehdr.e_phoff as usize;
-    args_buf[phdr_offset * 8..phdr_offset * 8 + phsize]
-        .copy_from_slice(&program_data[phdr_src..phdr_src + phsize]);
-
-    // Write argv strings
-    let mut argv_addrs: alloc::vec::Vec<u64> = alloc::vec::Vec::with_capacity(argv_count);
-    let mut current_string_offset = string_offset;
-
-    for arg in argv.iter() {
-        let string_pos = current_string_offset * 8;
-        let arg_bytes = arg.as_bytes();
-        args_buf[string_pos..string_pos + arg_bytes.len()].copy_from_slice(arg_bytes);
-        // The NUL terminator (and the 8-byte padding) is already zero.
-        argv_addrs.push(adjusted_stack_top + string_pos as u64);
-        current_string_offset += ((arg.len() + 1 + 7) / 8);
     }
+    let phdr_addr = phdr_addr + exec_load_bias;
 
-    // Write envp strings
-    let mut envp_addrs: alloc::vec::Vec<u64> = alloc::vec::Vec::with_capacity(envp_count);
-    let mut current_env_string_offset = env_string_offset;
-
-    for env in envp.iter() {
-        let string_pos = current_env_string_offset * 8;
-        let env_bytes = env.as_bytes();
-        args_buf[string_pos..string_pos + env_bytes.len()].copy_from_slice(env_bytes);
-        envp_addrs.push(adjusted_stack_top + string_pos as u64);
-        current_env_string_offset += ((env.len() + 1 + 7) / 8);
-    }
-
-    // Write pathname string for AT_EXECFN
-    {
-        let execfn_pos = execfn_string_offset * 8;
-        let path_bytes = pathname.as_bytes();
-        args_buf[execfn_pos..execfn_pos + path_bytes.len()].copy_from_slice(path_bytes);
-    }
-
-    // Write platform string for AT_PLATFORM (see the auxv entry comment)
-    {
-        let plat_pos = platform_string_offset * 8;
-        args_buf[plat_pos..plat_pos + platform_str.len()].copy_from_slice(platform_str);
-    }
-
-    // argc
-    let mut offset: usize = 0;
-    put_u64(&mut args_buf, offset * 8, argc);
-    offset += 1;
-
-    // argv
-    for &addr in &argv_addrs {
-        put_u64(&mut args_buf, offset * 8, addr);
-        offset += 1;
-    }
-
-    // argv terminator
-    put_u64(&mut args_buf, offset * 8, 0);
-    offset += 1;
-
-    // envp pointers
-    for &addr in &envp_addrs {
-        put_u64(&mut args_buf, offset * 8, addr);
-        offset += 1;
-    }
-
-    // envp terminator
-    put_u64(&mut args_buf, offset * 8, 0);
-    offset += 1;
-
-    // auxv
     // AT_UID/AT_EUID/AT_GID/AT_EGID come from the (possibly just
     // setuid-updated) credentials; AT_SECURE=1 makes musl/glibc scrub
     // unsafe environment variables on privileged execs.
@@ -835,8 +832,15 @@ pub(crate) fn do_execve_elf(
         let cred = task.cred();
         (cred.uid as u64, cred.euid as u64, cred.gid as u64, cred.egid as u64)
     };
-    // AT_HWCAP: feature bits libc may key off. riscv64/x86_64 have
-    // historically been 0 here and stay 0. aarch64 must advertise
+    // AT_HWCAP: the feature bits of CPUID.01H:EDX, the reference's
+    // ELF_HWCAP on this target. AT_HWCAP2: the reference sets the bit of
+    // FSGSBASE when it arms the instructions, as does enable_fsgsbase.
+    #[cfg(feature = "x86_64")]
+    let (at_hwcap, at_hwcap2) = (
+        crate::arch::cpu::cpuid(1, 0).3 as u64,
+        (crate::arch::x86_64::cpu::fsgsbase_enabled() as u64) << 1,
+    );
+    // riscv64 has reported 0 here and stays at it. aarch64 must advertise
     // FP|ASIMD: glibc's static startup and IFUNC resolvers test these
     // bits before emitting FP instructions, and the kernel enables
     // CPACR_EL1.FPEN for EL0 (arch/aarch64/boot/boot.S) — reporting no FP
@@ -845,52 +849,98 @@ pub(crate) fn do_execve_elf(
     // (crc32, aes, ...) are claimed until the kernel actually probes
     // MIDR/ID_AA* registers for them.
     #[cfg(feature = "aarch64")]
-    const AT_HWCAP_VALUE: u64 = (1 << 1) | (1 << 2); // HWCAP_FP | HWCAP_ASIMD
-    #[cfg(not(feature = "aarch64"))]
-    const AT_HWCAP_VALUE: u64 = 0;
+    let at_hwcap: u64 = (1 << 1) | (1 << 2); // HWCAP_FP | HWCAP_ASIMD
+    #[cfg(not(any(feature = "x86_64", feature = "aarch64")))]
+    let at_hwcap: u64 = 0;
 
-    let auxv = &[
-        (AT_PHDR, phdr_addr),
-        (AT_PHENT, phent),
-        (AT_PHNUM, phnum),
-        (AT_PAGESZ, PAGE_SIZE as u64),
-        (AT_BASE, at_base),
-        // Linux AT_ENTRY is the main executable's entry (load bias +
-        // e_entry), even when control is first transferred to the
-        // interpreter.
-        (AT_ENTRY, exec_load_bias + entry),
-        (AT_UID, at_uid),
-        (AT_EUID, at_euid),
-        (AT_GID, at_gid),
-        (AT_EGID, at_egid),
-        (AT_HWCAP, AT_HWCAP_VALUE),
-        (AT_PLATFORM, platform_vaddr),
-        (AT_CLKTCK, 100),
-        (AT_SECURE, secure_exec as u64),
-        (AT_RANDOM, random_vaddr),
-        (AT_EXECFN, execfn_vaddr),
-        // P2 vDSO: libc resolves __vdso_clock_gettime & co. through
-        // this ELF mapping and skips the syscall for gettime paths.
-        // x86_64 (106th): the mapping is live — 21.3M clock_gettime
-        // syscalls per OH boot move to userspace (~3 µs -> ~20 ns each).
-        // riscv64 stays disabled (statics outside the linear map).
-        #[cfg(feature = "x86_64")]
-        (AT_SYSINFO_EHDR, crate::mm::vdso::vdso_ehdr()),
-    ];
+    // The auxiliary vector in the order the reference writes it: the
+    // entries of the target first (ARCH_DLINFO), then the list of
+    // create_elf_tables. The entries that name places of the stack get
+    // their values once the places are known.
+    let mut auxv: alloc::vec::Vec<(u64, u64)> = alloc::vec::Vec::with_capacity(AUXV_ENTRIES_MAX);
+    // P2 vDSO: libc resolves __vdso_clock_gettime & co. through this ELF
+    // mapping and skips the syscall for gettime paths. x86_64 (106th): the
+    // mapping is live — 21.3M clock_gettime syscalls per OH boot move to
+    // userspace (~3 µs -> ~20 ns each). riscv64 stays disabled (statics
+    // outside the linear map).
+    #[cfg(feature = "x86_64")]
+    auxv.push((AT_SYSINFO_EHDR, crate::mm::vdso::vdso_ehdr()));
+    auxv.push((AT_HWCAP, at_hwcap));
+    auxv.push((AT_PAGESZ, PAGE_SIZE as u64));
+    auxv.push((AT_CLKTCK, 100));
+    auxv.push((AT_PHDR, phdr_addr));
+    auxv.push((AT_PHENT, phent));
+    auxv.push((AT_PHNUM, phnum));
+    auxv.push((AT_BASE, at_base));
+    auxv.push((AT_FLAGS, 0));
+    // Linux AT_ENTRY is the main executable's entry (load bias + e_entry),
+    // even when control is first transferred to the interpreter.
+    auxv.push((AT_ENTRY, exec_load_bias + entry));
+    auxv.push((AT_UID, at_uid));
+    auxv.push((AT_EUID, at_euid));
+    auxv.push((AT_GID, at_gid));
+    auxv.push((AT_EGID, at_egid));
+    auxv.push((AT_SECURE, secure_exec as u64));
+    auxv.push((AT_RANDOM, 0));
+    #[cfg(feature = "x86_64")]
+    auxv.push((AT_HWCAP2, at_hwcap2));
+    auxv.push((AT_EXECFN, 0));
+    if ELF_PLATFORM.is_some() {
+        auxv.push((AT_PLATFORM, 0));
+    }
+    // The size and the alignment of the reference's struct rseq. The rseq
+    // system call of that ABI is not answered here (ENOSYS), which is what
+    // a program takes as "not available", as on a reference without it.
+    auxv.push((AT_RSEQ_FEATURE_SIZE, 20));
+    auxv.push((AT_RSEQ_ALIGN, 32));
+    auxv.push((AT_NULL, 0));
 
-    for (typ, val) in auxv {
-        put_u64(&mut args_buf, offset * 8, *typ);
-        put_u64(&mut args_buf, (offset + 1) * 8, *val);
-        auxv_words.push(*typ);
-        auxv_words.push(*val);
-        offset += 2;
+    let stack = InitialStack::new(
+        stack_top,
+        argv_count,
+        envp_count,
+        argv_len,
+        env_len,
+        execfn_len,
+        auxv.len() * 2,
+        ELF_PLATFORM.map_or(0, |platform| platform.len() + 1),
+    );
+    for entry in auxv.iter_mut() {
+        match entry.0 {
+            AT_RANDOM => entry.1 = stack.random,
+            AT_PLATFORM => entry.1 = stack.platform.unwrap_or(0),
+            AT_EXECFN => entry.1 = stack.execfn,
+            _ => {}
+        }
     }
 
-    // AT_NULL
-    put_u64(&mut args_buf, offset * 8, AT_NULL);
-    put_u64(&mut args_buf, (offset + 1) * 8, 0);
-    auxv_words.push(AT_NULL);
-    auxv_words.push(0);
+    // Build the stack's contents in a KERNEL buffer, then install it with
+    // ONE page-table-walking copy (abi-review session 2): the allocator now
+    // serves floor-pow2 chunks — a 33-page initial stack maps as 32+1,
+    // two blocks, NOT physically contiguous — so the old
+    // phys_base + offset linear writer is gone by necessity. Writing
+    // through the walker also removes the phys-view-vs-PTE-view DIVERGE
+    // window by construction (write and readback use the same
+    // translation); the readback probe below now compares the installed
+    // words against this buffer.
+    let mut args_buf: alloc::vec::Vec<u8> = alloc::vec![0u8; stack.bytes()];
+    let put_u64 = |buf: &mut [u8], vaddr: u64, v: u64| {
+        let byte_off = (vaddr - stack.sp) as usize;
+        buf[byte_off..byte_off + 8].copy_from_slice(&v.to_le_bytes());
+    };
+
+    // The strings, from the lowest one up. Their NULs are already zero.
+    let mut string_off = (stack.arg_start - stack.sp) as usize;
+    for bytes in argv.iter().map(|arg| arg.as_bytes()).chain(envp.iter().map(|env| env.as_bytes())) {
+        args_buf[string_off..string_off + bytes.len()].copy_from_slice(bytes);
+        string_off += bytes.len() + 1;
+    }
+    let execfn_off = (stack.execfn - stack.sp) as usize;
+    args_buf[execfn_off..execfn_off + pathname.len()].copy_from_slice(pathname.as_bytes());
+    if let Some(platform) = ELF_PLATFORM {
+        let platform_off = (stack.platform.unwrap() - stack.sp) as usize;
+        args_buf[platform_off..platform_off + platform.len()].copy_from_slice(platform.as_bytes());
+    }
 
     // 16 random bytes AT AT_RANDOM's address (time-seeded LCG; a real
     // entropy source is a separate work item).
@@ -900,26 +950,68 @@ pub(crate) fn do_execve_elf(
     let rand0 = state;
     state = state.wrapping_mul(1103515245).wrapping_add(12345);
     let rand1 = state;
-    put_u64(&mut args_buf, random_offset * 8, rand0);
-    put_u64(&mut args_buf, (random_offset + 1) * 8, rand1);
+    put_u64(&mut args_buf, stack.random, rand0);
+    put_u64(&mut args_buf, stack.random + 8, rand1);
+
+    // argc, the pointers of argv, their terminator, the pointers of envp,
+    // their terminator, the vector. Each list ends with one terminator,
+    // written unconditionally as the reference writes it
+    // (create_elf_tables): the boundary checks used to double-write it
+    // when the environment was empty (the last argument string then ends
+    // at env_start and env_end, the same address).
+    put_u64(&mut args_buf, stack.sp, argc);
+    let mut word = stack.sp + 8;
+    let mut string = stack.arg_start;
+    for arg in argv.iter() {
+        put_u64(&mut args_buf, word, string);
+        word += 8;
+        string += (arg.len() + 1) as u64;
+    }
+    put_u64(&mut args_buf, word, 0);
+    word += 8;
+    for env in envp.iter() {
+        put_u64(&mut args_buf, word, string);
+        word += 8;
+        string += (env.len() + 1) as u64;
+    }
+    put_u64(&mut args_buf, word, 0);
+    word += 8;
+    // The count, the lists and their terminators take items words; the
+    // rounding of the entry sp to 16 bytes leaves a gap of 0..15 bytes
+    // between them and the vector, exactly as the reference leaves one
+    // (STACK_ROUND rounds the entry sp, the vector keeps its place).
+    debug_assert!(word <= stack.auxv && stack.auxv - word < 16);
+    let mut word = stack.auxv;
+
+    // Saved auxv for core dumps (NT_AUXV): the (type, value) words exactly
+    // as written to the user stack, including the AT_NULL pair.
+    // Handed to the new mm after it is created — Linux mm->saved_auxv.
+    let mut auxv_words: alloc::vec::Vec<u64> = alloc::vec::Vec::with_capacity(auxv.len() * 2);
+    for &(typ, val) in auxv.iter() {
+        put_u64(&mut args_buf, word, typ);
+        put_u64(&mut args_buf, word + 8, val);
+        auxv_words.push(typ);
+        auxv_words.push(val);
+        word += 16;
+    }
 
     // Install the block through the page-table walk (one copy; the range
     // may span multiple physical blocks — copy_user_image resolves each
     // page).
     // SAFETY: user_ppn is this fresh address space's root and
-    // [adjusted_stack_top, adjusted_stack_top + args_buf.len()) lies
-    // inside the freshly mapped stack region.
-    if !crate::process::edges::exec_copy_user_image(user_ppn, adjusted_stack_top, &args_buf) {
+    // [stack.sp, stack.strings_end) lies inside the freshly mapped stack
+    // region.
+    if !crate::process::edges::exec_copy_user_image(user_ppn, stack.sp, &args_buf) {
         return Err(crate::errno::Errno::OutOfMemory.as_neg_i32());
     }
 
     // READBACK probe: the installed words through the USER PTE path must
     // equal the buffer we just copied (argc, AT_RANDOM, AT_EXECFN).
-    let probe = |byte_off: usize, label: &str| {
+    let probe = |vaddr: u64, label: &str| {
+        let byte_off = (vaddr - stack.sp) as usize;
         let mut wb = [0u8; 8];
         wb.copy_from_slice(&args_buf[byte_off..byte_off + 8]);
         let want = u64::from_le_bytes(wb);
-        let vaddr = adjusted_stack_top + byte_off as u64;
         match crate::process::edges::exec_probe_read_u64(user_ppn, vaddr) {
             Some((v, ppn)) => {
                 if v != want {
@@ -935,9 +1027,9 @@ pub(crate) fn do_execve_elf(
             }
         }
     };
-    probe(0, "argc");
-    probe(random_offset * 8, "at_random");
-    probe(execfn_string_offset * 8, "at_execfn");
+    probe(stack.sp, "argc");
+    probe(stack.random, "at_random");
+    probe(stack.execfn, "at_execfn");
 
     // Create new address space structure
     // SAFETY: user_ppn is a freshly allocated page table root with no prior users.
@@ -971,37 +1063,12 @@ pub(crate) fn do_execve_elf(
     new_addr_space.set_brk_val(image_end as usize);
     task.set_brk(image_end);
 
-    // Record envp range for /proc/pid/environ
-    if !envp.is_empty() {
-        let env_start_addr = adjusted_stack_top + (env_string_offset * 8) as u64;
-        let mut env_end_offset = env_string_offset;
-        for env in envp.iter() {
-            env_end_offset += (env.len() + 1 + 7) / 8;
-        }
-        let env_end_addr = adjusted_stack_top + (env_end_offset * 8) as u64;
-        new_addr_space.setup_envp(env_start_addr as usize, env_end_addr as usize);
-    }
-
-    // Record argv range for /proc/pid/cmdline (the exact mirror of the
-    // envp block above). setup_argv existed but had NO caller, so every
-    // process reported an EMPTY /proc/<pid>/cmdline — musl fgets on it
-    // returns NULL immediately. Observed on the OH image: the EGL
-    // wrapper (EglSystemLayersManager::GetProcessName) reads
-    // /proc/<pid>/cmdline to key its layer injection and fails through
-    // "Failed to get process name" on every graphics process; anything
-    // else keying off the process name (watchdogs, ANR dumps) gets the
-    // same empty answer. argv strings sit at string_offset, packed
-    // back-to-back NUL-terminated (8-byte padded slots).
-    if !argv.is_empty() {
-        let arg_start_addr = adjusted_stack_top + (string_offset * 8) as u64;
-        let mut arg_end_offset = string_offset;
-        for arg in argv.iter() {
-            arg_end_offset += (arg.len() + 1 + 7) / 8;
-        }
-        let arg_end_addr = adjusted_stack_top + (arg_end_offset * 8) as u64;
-        new_addr_space.setup_argv(arg_start_addr as usize, arg_end_addr as usize);
-    }
-
+    // The strings, for /proc/pid/cmdline and /proc/pid/environ, and the
+    // start of the stack as the reference reports it (start_stack is the
+    // string of argv[0]).
+    new_addr_space.set_start_stack(stack.arg_start as usize);
+    new_addr_space.setup_argv(stack.arg_start as usize, stack.env_start as usize);
+    new_addr_space.setup_envp(stack.env_start as usize, stack.env_end as usize);
     // Save the auxv into the mm so a fatal-signal core dump can emit
     // NT_AUXV without depending on the (clobberable) user stack.
     new_addr_space.set_saved_auxv(&auxv_words);
@@ -1020,22 +1087,21 @@ pub(crate) fn do_execve_elf(
         rlim_cur.min(STACK_MAX_SIZE)
     };
     let stack_limit = stack_top.saturating_sub(stack_size_limit) + PAGE_SIZE;
-    new_addr_space.set_start_stack(stack_top as usize);
     new_addr_space.set_stack_limit(stack_limit as usize);
 
     // Add stack VMA with GROWSDOWN flag
     {
         use crate::mm::vma::{Vma, VmaFlags, VmaOrigin, VmaType};
-        // `stack_top` here is the argv-slop-adjusted value (raw top - 256,
-        // NOT page aligned). VirtAddr::new SILENTLY FLOORS to page
-        // granularity, so the VMA used to end one page below the mapped
-        // stack top: the top page (mapped at exec, holding argv/env/auxv
-        // and the entry frame) was left mapped-but-VMA-less. Userspace
-        // never noticed (present pages do not fault), but every VMA-based
-        // query on that page was wrong — process_vm_writev into a stack
-        // VLA crossing the boundary stopped one page short (LTP
-        // process_vm_writev02: 97632 of 100000 bytes). Round the VMA end
-        // UP to cover the whole mapped stack.
+        // The end of the stack VMA covers the whole mapped stack, the top
+        // page with it. VirtAddr::new SILENTLY FLOORS to page granularity:
+        // when `stack_top` was a raw top less a slop of 256 bytes (not page
+        // aligned), the VMA ended one page below the mapped stack top, and
+        // the top page (mapped at exec, holding argv/env/auxv and the entry
+        // frame) was left mapped-but-VMA-less. Userspace never noticed
+        // (present pages do not fault), but every VMA-based query on that
+        // page was wrong — process_vm_writev into a stack VLA crossing the
+        // boundary stopped one page short (LTP process_vm_writev02: 97632
+        // of 100000 bytes). The end is rounded UP.
         let stack_top_page =
             (stack_top + PAGE_SIZE as u64 - 1) & !(PAGE_SIZE as u64 - 1);
         // W^X (sec-r1): EXEC on the stack VMA only when PT_GNU_STACK
@@ -1352,7 +1418,7 @@ pub(crate) fn do_execve_elf(
         task.set_exe_path(pathname.as_bytes());
 
         // Set user stack pointer
-        task.set_user_sp(adjusted_stack_top);
+        task.set_user_sp(stack.sp);
 
         // ===== Return to user mode immediately after successful execve =====
         // After execve returns, sret will jump to new program entry
@@ -1400,7 +1466,7 @@ pub(crate) fn do_execve_elf(
         #[cfg(feature = "riscv64")]
         {
             regs.epc = actual_entry;         // Entry point (interpreter or program)
-            regs.sp = adjusted_stack_top;    // New user stack
+            regs.sp = stack.sp;    // New user stack
             regs.status = SR_SPIE;           // Clear SPP, set SPIE
             regs.tp = 0;                     // Clear TLS pointer - musl libc will reinitialize
             regs.a0 = argc;                  // argc for C runtime
@@ -1420,7 +1486,7 @@ pub(crate) fn do_execve_elf(
             // rflags.IF, and argc in the System V first-argument slot.
             *regs = crate::arch::pt_regs::PtRegs::new();
             regs.rip = actual_entry;
-            regs.rsp = adjusted_stack_top;
+            regs.rsp = stack.sp;
             regs.mark_user_frame();
             regs.rflags = 1 << 9; // IF
             regs.rdi = argc;
@@ -1440,7 +1506,7 @@ pub(crate) fn do_execve_elf(
             // shapes).
             *regs = crate::arch::pt_regs::PtRegs::new();
             regs.pc = actual_entry;
-            regs.sp = adjusted_stack_top;
+            regs.sp = stack.sp;
             regs.mark_user_frame();
             regs.syscallno = u64::MAX; // not in a syscall (arm64 convention)
         }

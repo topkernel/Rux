@@ -50,8 +50,11 @@ fn test_x86_number_translation() {
 
     // The hole list, against the reference's sys_ni/not-implemented rows
     // and the same-numbered-generic-different-call rows.
-    let holes: [u64; 19] = [134, 136, 154, 156, 174, 177, 178, 181, 182, 183, 184, 185,
-        205, 211, 214, 215, 236, 172, 173];
+    // 172 iopl and 173 ioperm are implemented (arch/x86_64/process.rs
+    // and the dispatch pre-translate arms, since the ioperm01/iopl01
+    // rows demanded the contract) — they are not holes any more.
+    let holes: [u64; 17] = [134, 136, 154, 156, 174, 177, 178, 181, 182, 183, 184, 185,
+        205, 211, 214, 215, 236];
     let bad_holes: alloc::vec::Vec<u64> = holes
         .iter()
         .copied()

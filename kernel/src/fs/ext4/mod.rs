@@ -2306,9 +2306,12 @@ pub fn ext4_fallocate_on(
         let sec = crate::drivers::rtc::wall_secs() as u32;
         ext4_inode.mtime = sec;
         ext4_inode.ctime = sec;
-        // write_inode_disk expects the on-disk layout; convert.
-        let on_disk = ext4_inode.to_on_disk();
-        inode::write_inode_disk(fs, ino, &on_disk)?;
+        // The read-modify-write of write_inode keeps the fields the
+        // in-memory inode does not carry (i_extra_isize and the extended
+        // attributes behind it); the full-slot overwrite of
+        // write_inode_disk turned every fallocate of a file that has
+        // them into a loss of them (2026-12-09, the access list round).
+        inode::write_inode(fs, ino, &ext4_inode)?;
         // R108: the punched map is now DURABLE (write_inode_disk
         // syncs) — drain the deferred punch frees (data runs and the
         // replaced tree's metadata blocks). A failure above (the `?`
@@ -2355,8 +2358,7 @@ pub fn ext4_fallocate_on(
             let sec = crate::drivers::rtc::wall_secs() as u32;
             ext4_inode.mtime = sec;
             ext4_inode.ctime = sec;
-            let on_disk = ext4_inode.to_on_disk();
-            let _ = inode::write_inode_disk(fs, ino, &on_disk);
+            let _ = inode::write_inode(fs, ino, &ext4_inode);
             return Err(e);
         }
     }
@@ -2372,8 +2374,7 @@ pub fn ext4_fallocate_on(
         let sec = crate::drivers::rtc::wall_secs() as u32;
         ext4_inode.mtime = sec;
         ext4_inode.ctime = sec;
-        let on_disk = ext4_inode.to_on_disk();
-        inode::write_inode_disk(fs, ino, &on_disk)?;
+        inode::write_inode(fs, ino, &ext4_inode)?;
     }
     Ok(())
 }

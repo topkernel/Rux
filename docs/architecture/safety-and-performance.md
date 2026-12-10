@@ -5700,3 +5700,62 @@ Unit tests, x86_64 suite 3092/3092 (2961 before the round):
    have no init that mounts anything; the reference leaves it to init.
 5. Open: the display manager fails six session registrations in a row
    at boot; a login screen left alone for a long time took no typing.
+
+## Initial stack round (2026-12-10): the exec initial stack diverged
+## from the reference's layout, and no dynamically linked program of the
+## Ubuntu desktop could start (port-fixes lane)
+
+Three defects of the exec initial stack, all fixes in 2f5ddf1cb, f9f118848
+and d31b55d26, pushed to main the same morning.
+
+1. The strings were padded to 8 bytes each and placed with the
+   environment below the arguments; the vector, the random bytes and the
+   platform string were counted down from the strings. The reference's
+   create_elf_tables packs the strings (argv lowest, the environment
+   above, the file name highest) and puts the vector right above the
+   lists of pointers. Consequences: avahi-daemon computed its in-place
+   title room as a negative length and cleared the memory through the
+   top of the stack (SIGSEGV every boot); the loader walked the lists,
+   landed a byte early on the vector, kept its default AT_ENTRY of its
+   own entry point, decided it had been run as a command, and answered
+   "missing program name" to every dynamically linked program (systemd,
+   dash, the whole GNOME session).
+2. AT_PHDR was 0 for every static executable (the table search was
+   confined to the interpreter branch). musl's __init_tls walks the
+   table through AT_PHDR at startup; the static /bin/sh of the riscv64
+   minimal system took a null dereference in its first loop, found by
+   the riscv64 boot regression of the gate.
+3. /proc/[pid]/stat field 28 (startstack) reported 0.
+
+Evidence of the shape: the full auxiliary vector of an exec was dumped
+over the serial console and compared against the reference's
+create_elf_tables line by line; the loader's own source
+(dl-sysdep.c, dl-parse_auxv.h) names the default of AT_ENTRY and the
+linear walk that finds the vector.
+
+Before/after on the Ubuntu 24.04 desktop: avahi-daemon SIGSEGV 2 per
+boot -> 0; dynamically linked programs starting: none -> systemd to
+graphical.target, the greeter drawn, a session logged in to the welcome
+wizard (screenshots in the lane's run/). The riscv64 minimal system
+boots to its shell, zero panics. The unit suite is 3098/3098 (3092
+before the round), including tests/exec_stack.rs, 5 asserts over the
+packing, the title room, the vector-above-lists invariant, the entry sp
+alignment and the size bound over argument shapes up to 300.
+
+Method note recorded for the future: an emulator serial socket with
+`wait=off` drops every byte written before a reader connects. The whole
+boot output of these virtual machines (including panic reports) is
+inside that window; several hours were spent chasing a phantom "no
+output at all" before the boot script was switched to `wait=on`, which
+holds the guest until the reader is connected. Every boot used for
+forensics must start its serial reader first.
+
+**Leftovers.**
+1. `/proc/sys/kernel/core_pattern` rejects pipe handlers (apport's
+   `--start` write fails, its service fails, and the crash dialog of the
+   desktop comes from the old report files in /var/crash). Supporting
+   them needs a usermodehelper, which the kernel does not have yet.
+2. gst-plugin-scan still SIGSEGVs at a fixed address of its own text
+   (present before this round, independent of the layout).
+3. ldconfig, a static-PIE binary, faults in its TLS bootstrap
+   (independent of the layout).
