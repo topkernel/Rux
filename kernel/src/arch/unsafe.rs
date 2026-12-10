@@ -10014,17 +10014,28 @@ pub mod x86_64 {
             // the user-visible GS was already pinned to the per-CPU base).
             let fs_prev = prev.thread().fs_base;
             let fs_next = next.thread().fs_base;
+            // 122nd (segfault-at-0x28 storm, stab-r2 monkey 2026-12-11): the
+            // FS install is UNCONDITIONAL — the reference's __switch_to
+            // writes next's fsbase on every switch (x86_fsgsbase_load /
+            // wrmsrl), no cached-mirror skip. The skip silently assumed
+            // the mirror always equals the live MSR, but a mirror-only
+            // writer (fork's CLONE_SETTLS arm via set_user_tls writes the
+            // mirror of a NOT-YET-RUNNING child; the MSR write was
+            // deferred to the first switch-in "when it differs") leaves a
+            // window where mirror==fs_prev while the MSR holds the
+            // outgoing TLS: the skip then starts the child on the WRONG
+            // TLS and its loader faults at NULL+0x28 (stab-r2: sh and dd
+            // children crashing at fixed ips 0x2aaaaab00764 /
+            // 0x555555560976, intermittent under the monkey loop).
+            // Unconditional install kills the class by construction; the
+            // write is one wrfsbase/wrmsr per switch.
             if crate::arch::x86_64::cpu::fsgsbase_enabled() {
-                if fs_next != fs_prev {
-                    // SAFETY: CR4.FSGSBASE armed (gates this branch); fs_next is
-                    // the incoming task's cached canonical base.
-                     crate::arch::x86_64::cpu::wrfsbase(fs_next) ;
-                }
+                // SAFETY: CR4.FSGSBASE armed (gates this branch); fs_next is
+                // the incoming task's cached canonical base.
+                 crate::arch::x86_64::cpu::wrfsbase(fs_next) ;
             } else {
-                if fs_next != fs_prev {
-                    // SAFETY: cached per-task mirror value.
-                     wrmsr(MSR_FS_BASE, fs_next) ;
-                }
+                // SAFETY: cached per-task mirror value.
+                 wrmsr(MSR_FS_BASE, fs_next) ;
             }
             let cc_c3 = crate::debug::cctx::now();
             crate::debug::cctx::add(&crate::debug::cctx::CW_MSR_NS, cc_c2);
