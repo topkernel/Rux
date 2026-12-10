@@ -102,7 +102,10 @@ bootreg_run() { # bootreg_run <kernel-path> <image> <qemu-system> <tag> <budget>
         sleep 1
         echo 'echo BREND'
         sleep 2
-    } | timeout "$budget" "$qemu" "$@" -display none -serial stdio -monitor none \
+    # --kill-after: a wedged guest can ignore SIGTERM; without the
+    # follow-up KILL the timeout wrapper waits forever (one bootreg
+    # round hung 40 minutes past its budget that way).
+    } | timeout --kill-after=10 "$budget" "$qemu" "$@" -display none -serial stdio -monitor none \
         -no-reboot -snapshot -kernel "$kernel" \
         -append "root=/dev/vda rw init=/bin/sh console=ttyS0" \
         -drive "file=$img,if=none,id=rootfs,format=raw,file.locking=off" \
@@ -173,7 +176,7 @@ if [ "$b1" -eq 0 ]; then
             echo '/mnt/fsfuzz 20261210'
             sleep 1
             echo 'echo FSFUZZ-LAUNCHED'
-        } | timeout "$((FUZZ_SECS + 60))" qemu-system-x86_64 -M q35 -accel kvm -cpu max -m 2G -smp 2 \
+        } | timeout --kill-after=10 "$((FUZZ_SECS + 60))" qemu-system-x86_64 -M q35 -accel kvm -cpu max -m 2G -smp 2 \
               -display none -serial stdio -monitor none -no-reboot -snapshot \
               -drive "file=$LTP_IMG,if=none,id=rootfs,format=raw,file.locking=off" \
               -device virtio-blk-pci,disable-legacy=on,drive=rootfs \
