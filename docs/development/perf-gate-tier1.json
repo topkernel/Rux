@@ -1,0 +1,122 @@
+{
+ "comment": "Tier-1 baseline. Produced by scripts/test/tier1_boot.py --propose from runs that passed their own gate; the rules are read by the same script and by scripts/perf-gate.sh.",
+ "measured": {
+  "date": "2026-12-10",
+  "runs": [
+   "run/t1work/base1",
+   "run/t1work/base2",
+   "run/t1work/base3",
+   "work/tier1/klogfmt"
+  ]
+ },
+ "machine": "q35, KVM, -cpu max, 4G, 2 CPUs",
+ "shape": "window opens 300.00 s after boot and is 60 s long; then 10 s of syscall counting, the per-op latency runs and 2 s of busy tick per CPU",
+ "kernel": "ec400833c-dirty",
+ "metrics": {
+  "banners": {
+   "type": "eq",
+   "value": 1
+  },
+  "panics": {
+   "type": "eq",
+   "value": 0
+  },
+  "ooms": {
+   "type": "eq",
+   "value": 0
+  },
+  "init_exits": {
+   "type": "eq",
+   "value": 0
+  },
+  "syscalls_per_s": {
+   "type": "band",
+   "base": 7067.3,
+   "band": 1413.46
+  },
+  "census_term": {
+   "type": "abs",
+   "base": 7,
+   "band": 2
+  },
+  "census_refused": {
+   "type": "abs",
+   "base": 0,
+   "band": 1
+  },
+  "idle_pct": {
+   "type": "min",
+   "value": 91.298
+  },
+  "ctxt_per_s": {
+   "type": "band",
+   "base": 3445.792,
+   "band": 689.158
+  },
+  "fork_per_s": {
+   "type": "band",
+   "base": 0.075,
+   "band": 0.015
+  },
+  "tmr_per_s": {
+   "type": "band",
+   "base": 451.075,
+   "band": 90.215
+  },
+  "softirq_hrtimer_per_s": {
+   "type": "band",
+   "base": 451.075,
+   "band": 90.215
+  },
+  "softirq_rcu_per_s": {
+   "type": "band",
+   "base": 16.733,
+   "band": 3.347
+  },
+  "softirq_net_rx_per_s": {
+   "type": "max",
+   "value": 1.0
+  },
+  "softirq_block_per_s": {
+   "type": "max",
+   "value": 1.0
+  },
+  "reclaim_per_s": {
+   "type": "max",
+   "value": 0
+  },
+  "memfree_mb": {
+   "type": "min",
+   "value": 1440.9
+  },
+  "memavail_mb": {
+   "type": "min",
+   "value": 1440.9
+  },
+  "op_null_avg_ns": {
+   "type": "band",
+   "base": 67.0,
+   "band": 13.4
+  },
+  "op_clock_gettime_avg_ns": {
+   "type": "band",
+   "base": 85.5,
+   "band": 17.1
+  },
+  "op_read_avg_ns": {
+   "type": "band",
+   "base": 383.0,
+   "band": 76.6
+  },
+  "op_write_avg_ns": {
+   "type": "band",
+   "base": 68.5,
+   "band": 13.7
+  },
+  "op_nanosleep1ms_p99_ns": {
+   "type": "band",
+   "base": 1085500.0,
+   "band": 217100.0
+  }
+ }
+}

@@ -299,3 +299,11 @@ help:
 # docs/development/perf-gate-baseline.md — refresh in the same commit.
 perf-gate:
 	@bash scripts/perf-gate.sh --tiers $(TIERS) --kernel target/x86_64-unknown-none/release/bzImage
+
+# ci: one complete SYNCHRONOUS test pass with a final verdict
+# (userspace/ci/run-ci.sh): dual-arch build, unit suite, boot
+# regression, Tier-1 performance gate, a finite fsfuzz stress window
+# and an LTP sample chunk — one QEMU at a time, about an hour.
+# Exit code: 0 all green, 1 a phase failed, 2 green-with-skips.
+ci:
+	@bash userspace/ci/run-ci.sh

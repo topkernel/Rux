@@ -150,7 +150,7 @@ check() {
 echo "--- verdicts ---"
 # boot 1
 check "klogd wrote /var/log/kmsg (non-empty)" 'OSDBG:klog_lines=[1-9]'
-check "/var/log/kmsg line shape" 'OSDBG:klog_tail=[0-9]+ [0-9]+ [0-9]+ [0-9]+ [0-9] '
+check "/var/log/kmsg line shape ([SSSSS.UUUUUU] text, the console format)" 'OSDBG:klog_tail=\[ *[0-9]+\.[0-9]{6}\] '
 check "klogd's 30 s periodic flush grew the file" 'OSDBG:klog_lines2=[1-9][0-9]+'
 check "schedstat gate reads 0 before arming" 'OSDBG:gate0=0'
 check "schedstat gate arms" 'OSDBG:gate=1'

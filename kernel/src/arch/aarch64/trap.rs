@@ -287,7 +287,8 @@ fn handle_timer_interrupt(regs: &mut PtRegs, cpu: usize) {
                                                          }
 
                                                          // 0. Per-CPU time accounting for /proc/stat
-                                                         crate::fs::procfs::stat::charge_tick(regs.user_mode());
+                                                         let tick_jiffies =
+                                                             crate::fs::procfs::stat::charge_tick(regs.user_mode());
 
                                                          // 0b. CPU-time accounting: user or system time by the mode the
                                                          // timer hit; idle accounting for kthreads.
@@ -298,11 +299,11 @@ fn handle_timer_interrupt(regs: &mut PtRegs, cpu: usize) {
                                                                  if (*task).address_space().is_some() {
                                                                      use core::sync::atomic::Ordering::Relaxed;
                                                                      if regs.user_mode() {
-                                                                         (*task).utime_ticks.fetch_add(1, Relaxed);
+                                                                         (*task).utime_ticks.fetch_add(tick_jiffies, Relaxed);
                                                                          crate::debug::syscost::tick_user();
                                                                          crate::perf::note_tick(regs.pc, crate::perf::MODE_USER, (*task).pid());
                                                                      } else {
-                                                                         (*task).stime_ticks.fetch_add(1, Relaxed);
+                                                                         (*task).stime_ticks.fetch_add(tick_jiffies, Relaxed);
                                                                          crate::debug::syscost::tick_kern(regs.pc);
                                                                          crate::perf::note_tick(regs.pc, crate::perf::MODE_KERNEL, (*task).pid());
                                                                      }

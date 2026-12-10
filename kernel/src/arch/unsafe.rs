@@ -14085,8 +14085,11 @@ pub mod x86_64 {
             // 0. Per-CPU time accounting for /proc/stat (Linux
             // account_process_tick): the idle task means the CPU had nothing to
             // run, otherwise the tick is user time (the timer hit the task in
-            // user mode) or system time (it hit it in kernel mode).
-            crate::fs::procfs::stat::charge_tick(regs.user_mode());
+            // user mode) or system time (it hit it in kernel mode). The
+            // returned count is the wall-clock scaled jiffy amount (the
+            // dispatch rate is hrtimer-boosted past KERNEL_HZ — see
+            // stat::accrue_jiffies); the per-task charge below uses it too.
+            let tick_jiffies = crate::fs::procfs::stat::charge_tick(regs.user_mode());
 
             // 0b. CPU-time accounting: charge the tick to the interrupted task,
             // user or system time by the mode the timer hit (user tasks only).
@@ -14097,7 +14100,7 @@ pub mod x86_64 {
                     if task.address_space().is_some() {
                         use core::sync::atomic::Ordering::Relaxed;
                         if regs.user_mode() {
-                            task.utime_ticks.fetch_add(1, Relaxed);
+                            task.utime_ticks.fetch_add(tick_jiffies, Relaxed);
                             crate::debug::syscost::tick_user();
                             // leg-40C perf rider: user-mode rip sampling for
                             // launcher-comm tasks (dfx-gated inside).
@@ -14114,7 +14117,7 @@ pub mod x86_64 {
                                 task.tgid(),
                             );
                         } else {
-                            task.stime_ticks.fetch_add(1, Relaxed);
+                            task.stime_ticks.fetch_add(tick_jiffies, Relaxed);
                             // sc105 stime-burn attribution: sample WHERE the
                             // kernel-mode tick landed (4 KiB page bucket keyed by
                             // task comm, so one task's burn is separable from the

@@ -526,20 +526,25 @@ impl Ext4FileSystem {
                     return Err(errno::Errno::IOError.as_neg_i32()); // EIO
                 }
 
-                // Read descriptor safely based on desc_size.
-                // If desc_size < size_of::<Ext4GroupDesc>(), only read what's
-                // available — high 64-bit fields default to zero.
+                // Read the descriptor: the reference reads s_desc_size bytes
+                // and the 32-byte layout of a filesystem without 64bit
+                // decodes with zero high halves (parse_group_desc). The
+                // former inline read handed from_bytes a short slice and
+                // silently kept the default (all-zero) descriptor — an
+                // image without 64bit mounted with free counts of 0 and an
+                // inode table pointing at block 0.
                 let mut gd = superblock::Ext4GroupDesc::default();
-                let copy_len = desc_size.min(core::mem::size_of::<superblock::Ext4GroupDesc>());
-                {
-                    // (unsafe-slim r3) slice-indexed source; the one raw
-                    // copy moves copy_len bytes into the packed struct.
-                    let src_bytes = &gd_data[gd_offset..gd_offset + copy_len];
-                    // The packed on-disk group descriptor as a value
-                    // (CopyBytes owns the byte-image read).
-                    if let Some(g) = crate::safety::bytes::from_bytes::<superblock::Ext4GroupDesc>(src_bytes) {
-                        gd = g;
-                    }
+                if let Some(g) = superblock::parse_group_desc(&gd_data[gd_offset..gd_offset + desc_size]) {
+                    gd = g;
+                } else {
+                    crate::pr_err!(
+                        "ext4: group {} descriptor image too short ({} bytes) — refusing mount",
+                        i,
+                        desc_size
+                    );
+                    bio::brelse(gd_bh);
+                    bio::brelse(sb_bh);
+                    return Err(errno::Errno::IOError.as_neg_i32()); // EIO
                 }
 
                 // The reference's ext4_check_descriptors(): a bitmap or an
