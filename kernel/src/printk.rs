@@ -1722,12 +1722,49 @@ fn kmsg_console_allows_echo() -> bool {
 /// `off` (ring only). The RING always records every line in all three
 /// modes, so hilog consumers lose nothing.
 fn kmsg_file_write(_file: &crate::fs::file::File, buf: &[u8]) -> isize {
-    let text = core::str::from_utf8(buf).unwrap_or("<binary>");
-    let (level, text) = match text.as_bytes() {
-        [b'<', d, b'>', rest @ ..] if (b'0'..=b'7').contains(d) => {
-            (d - b'0', core::str::from_utf8(rest).unwrap_or(text))
+    kmsg_record(&[buf])
+}
+
+/// writev entry for /dev/kmsg (sys_writev gathers the caller's iovecs):
+/// the whole vector is ONE record.
+pub fn kmsg_write_buf(buf: &[u8]) -> isize {
+    kmsg_record(&[buf])
+}
+
+/// One /dev/kmsg record: the reference's devkmsg_write — parse and strip
+/// the multi-digit `<N>` syslog prefix (level = N & 7), store the line
+/// VERBATIM. `parts` are the concatenated pieces of the caller's write
+/// (a writev arrives as one record, never one record per iovec).
+fn kmsg_record(parts: &[&[u8]]) -> isize {
+    let mut joined: alloc::vec::Vec<u8> =
+        alloc::vec::Vec::with_capacity(parts.iter().map(|p| p.len()).sum());
+    for p in parts {
+        joined.extend_from_slice(p);
+    }
+    // The reference caps a user record at PRINTKRB_RECORD_MAX (2 KiB):
+    // a longer write is EINVAL, nothing recorded.
+    if joined.len() > 2048 {
+        return -22; // EINVAL
+    }
+    let text = core::str::from_utf8(&joined).unwrap_or("<binary>");
+    let bytes = text.as_bytes();
+    let (level, text) = if bytes.first() == Some(&b'<') {
+        // position() on the tail returns a RELATIVE index; make it the
+        // absolute index of '>' before slicing (the <27> case: digits at
+        // bytes[1..gt], text from bytes[gt+1..]).
+        let gt = bytes.iter().skip(1).position(|&b| b == b'>').map(|p| p + 1);
+        match gt {
+            Some(g) if g > 1 && bytes[1..g].iter().all(|b| b.is_ascii_digit()) => {
+                let v: usize = core::str::from_utf8(&bytes[1..g])
+                    .unwrap_or("")
+                    .parse()
+                    .unwrap_or(6);
+                ((v & 7) as u8, core::str::from_utf8(&bytes[g + 1..]).unwrap_or(text))
+            }
+            _ => (loglevel::KERN_INFO, text),
         }
-        _ => (loglevel::KERN_INFO, text),
+    } else {
+        (loglevel::KERN_INFO, text)
     };
     let echo = kmsg_console_allows_echo();
     // The record text enters the ring and the console VERBATIM (after the
@@ -1735,7 +1772,7 @@ fn kmsg_file_write(_file: &crate::fs::file::File, buf: &[u8]) -> isize {
     // user line as-is and its console render adds only the standard printk
     // timestamp — no source tag.
     printk_ring_always_ex(level, format_args!("{}", text), echo);
-    buf.len() as isize
+    joined.len() as isize
 }
 
 /// Poll handler for /dev/kmsg: POLLIN iff a record newer than the fd's

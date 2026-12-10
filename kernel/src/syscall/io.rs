@@ -1217,6 +1217,36 @@ pub fn sys_writev(args: SyscallArgs) -> i64 {
     // before any transfer). Zero-length and NULL-base entries are the
     // harmless shapes the validator lets through — skip them here; a
     // vector of only such entries transfers nothing and returns 0.
+    // /dev/kmsg is record-oriented: the whole writev is ONE record (the
+    // reference's devkmsg_write consumes one iov_iter). The per-iovec
+    // loop below split systemd's kmsg writev(header, ident, pid-suffix,
+    // message) into separate ring records and console lines.
+    if file
+        .get_ops()
+        .is_some_and(|o| core::ptr::eq(o as *const _, &crate::printk::KMSG_OPS))
+    {
+        let mut gathered: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+        for i in 0..iovcnt {
+            let Some(iov) = crate::arch::uaccess_safe::read_user::<Iovec>(
+                iov_addr + i * core::mem::size_of::<Iovec>(),
+            ) else {
+                return -errno::EFAULT as i64;
+            };
+            if iov.iov_base.is_null() || iov.iov_len == 0 {
+                continue;
+            }
+            if gathered.len() + iov.iov_len > 4096 {
+                return -errno::EINVAL as i64;
+            }
+            let mut tmp = alloc::vec![0u8; iov.iov_len];
+            if crate::arch::uaccess_safe::copy_in(&mut tmp, iov.iov_base as usize) != 0 {
+                return -errno::EFAULT as i64;
+            }
+            gathered.extend_from_slice(&tmp);
+        }
+        return crate::printk::kmsg_write_buf(&gathered) as i64;
+    }
+
     for i in 0..iovcnt {
         // Read the iovec entry through the exception-table copy.
         let Some(iov) = crate::arch::uaccess_safe::read_user::<Iovec>(
