@@ -1070,6 +1070,22 @@ fn pipe_write_common(file: &File, src: usize, count: usize, user: bool) -> isize
 
         // Loop write until all data written or error encountered
         while total_written < count {
+            // Reference fs/pipe.c pipe_write: a reader-less pipe ends the
+            // write on EVERY iteration (SIGPIPE, then the partial count or
+            // EPIPE). The entry check above and the post-sleep check below
+            // leave a window: the last reader closing while this writer is
+            // copying (or between prepare_to_wait and the re-check) makes
+            // the re-check-continue path loop without ever sleeping or
+            // reaching a signal check — an unkillable writer.
+            if pipe.is_read_closed() {
+                if let Some(current) = crate::sched::current() {
+                    let _ = crate::signal::send_signal_directed((*current).pid(), crate::signal::Signal::SIGPIPE as i32);
+                }
+                if total_written > 0 {
+                    return total_written as isize;
+                }
+                return -(crate::errno::constants::EPIPE) as isize;
+            }
             let remaining = count - total_written;
 
             // POSIX PIPE_BUF atomicity: a write of <= PIPE_BUF bytes must be
@@ -1485,7 +1501,13 @@ pub fn pipe_file_poll(file: &File, events: u16) -> u16 {
             }
         }
         if can_write && events & POLLOUT != 0 {
-            if pipe.buffer.lock().available_write() > 0 {
+            // Writable means a PIPE_BUF write would not block (reference
+            // pipe_poll: EPOLLOUT only while !pipe_full — a whole slot
+            // free). With "any byte free" a non-blocking 4 KiB writer saw
+            // POLLOUT, got EAGAIN from the atomic-write rule, and polled
+            // again — a busy loop in level-triggered event loops (measured:
+            // 100 bytes free, poll reported POLLOUT, write(4096) EAGAIN'd).
+            if pipe.buffer.lock().available_write() >= PIPE_BUF {
                 ready |= POLLOUT | POLLWRNORM;
             }
         }
