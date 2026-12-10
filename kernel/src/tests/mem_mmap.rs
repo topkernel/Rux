@@ -80,6 +80,25 @@ pub fn test_mmap_syscalls() {
     // Should return error (ENOMEM or EINVAL)
     test_assert!(result != 0, "sys_mprotect invalid address returns error");
 
+    // Test 8a: sys_mprotect reference conformance (do_mprotect_pkey,
+    // mm/mprotect.c): len == 0 is a no-op SUCCESS, and an unaligned
+    // length is PAGE_ALIGNed before any range math. The old code
+    // returned EINVAL for len == 0 and split VMAs at the raw unaligned
+    // end while the PTE rewrite rounded up — one syscall, two ranges.
+    {
+        const PAGE: u64 = 4096;
+        let base = sys_mmap([0, 2 * PAGE, 0x3, 0x22, !0u64, 0]); // RW anon
+        if base > 0 && base != -1 {
+            let zero = sys_mprotect([base as u64, 0, 0x3, 0, 0, 0]);
+            test_assert!(zero == 0, "sys_mprotect len==0 is a no-op success");
+            let ragged = sys_mprotect([base as u64, PAGE + 123, 0x3, 0, 0, 0]);
+            test_assert!(ragged == 0, "sys_mprotect unaligned len is page-rounded");
+            let _ = sys_munmap([base as u64, 2 * PAGE, 0, 0, 0, 0]);
+        } else {
+            test_skip("sys_mprotect len conformance", "no VMA context in test");
+        }
+    }
+
     // Test 8b: sys_mprotect INTERIOR range — the musl pthread-stack
     // shape (mmap PROT_NONE whole, mprotect RW past a one-page guard).
     // Regression guard (perf-sched lane, 2026-10-31): the bounded

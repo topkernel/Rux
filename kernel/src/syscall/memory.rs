@@ -1754,27 +1754,29 @@ fn sys_mprotect_inner(args: [u64; 6]) -> i64 {
         });
     }
 
-    // Validate arguments
+    // Validate arguments — the reference order is do_mprotect_pkey
+    // (mm/mprotect.c): start unaligned -> EINVAL; len == 0 -> 0 (a
+    // no-op success, not EINVAL); len = PAGE_ALIGN(len); align
+    // overflow (end <= start) -> ENOMEM. The old code rejected len == 0
+    // and never aligned the length, so the PTE rewrite below rounded its
+    // walk up while the VMA surgery split at the raw unaligned end — the
+    // two halves of one syscall disagreeing about its own range.
+    if addr % PAGE_SIZE as usize != 0 {
+        return -22_i64;  // EINVAL
+    }
     if length == 0 {
-        return -22_i64;  // EINVAL
+        return 0_i64;
     }
-
-    // Hostile length guard: a length near usize::MAX wraps the page
-    // round-up in the PTE walk below (num_pages) — EINVAL like the
-    // reference kernel's wrapped-end check.
-    if round_up_pages_checked(length).is_none() {
-        return -22_i64;  // EINVAL
-    }
+    let aligned_len = match round_up_pages_checked(length) {
+        Some(l) => l,
+        None => return -12_i64, // ENOMEM: PAGE_ALIGN wrapped the end
+    };
+    let length = aligned_len;
 
     // Unknown protection bits are EINVAL. PROT_GROWSDOWN/GROWSUP are
     // mprotect *flags* living in the high bits — accepted (and ignored,
     // since we operate on the exact range passed).
     if prot & !(crate::arch::mm::prot::PROT_MASK | 0x0100_0000 | 0x0200_0000) != 0 {
-        return -22_i64;  // EINVAL
-    }
-
-    // Address must be page aligned
-    if addr % PAGE_SIZE as usize != 0 {
         return -22_i64;  // EINVAL
     }
 
