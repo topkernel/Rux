@@ -124,7 +124,7 @@
 </ul>
 
 <h2 id="lessons"><span class="anchor">§6</span>Lesson: a gate fails on its own</h2>
-<p>A commit on 12-01 turned the counters the performance gate reads into a configuration key, off by default, while the gate's make target still boots the default kernel, which no longer prints the data. A gate run on 12-09 read two FAILs and four SKIPs because there was no data. Two improvements follow: a gate must recognize "no data" and fail on it instead of reporting FAIL; the gate is being moved to the standard interfaces and will no longer depend on a kernel with the counter table (in design).</p>
+<p>A commit on 12-01 turned the counters the performance gate reads into a configuration key, off by default, while the gate's make target still boots the default kernel, which no longer prints the data. A gate run on 12-09 read two FAILs and four SKIPs because there was no data. Two improvements followed from that: a gate must recognize "no data" and report it as SKIP instead of FAIL, and the gate must move to standard interfaces so it stops depending on a kernel with the counter table. Both landed on 12-10 (§7).</p>
 <p>Where each check stands on the day of writing, and the list of what is not built yet, is in <a href="pipeline.html">The pipeline</a>.</p>
 
     <div class="callout"><a href="review.html">‹ Self-verification and review: the feature and its test report go to the reviewer together</a> · <a href="index.html">Back to the column</a> · <a href="spec.html">Where the specification comes from: the compatibility surface and the mechanism layer ›</a></div>

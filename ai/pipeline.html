@@ -112,10 +112,10 @@
     <tr><td>单元测试</td><td>内核内套件,在客户机里执行。2,706 项,139 个文件;每次合并、每次推送</td><td>已自动化</td></tr>
     <tr><td>属性测试与形式验证</td><td>验证镜像上的属性测试:1,190 项,其中 118 个属性测试套件,每次推送。Kani 164 个证明、loom 8 个场景、SPIN 4 个模型、Miri,在夜间</td><td>已自动化</td></tr>
     <tr><td>冒烟测试</td><td>最小系统启动回归(3 种架构);合并后把桌面系统启动到登录界面才推送;各子系统的专项冒烟脚本。共 128 个探针、冒烟与启动驱动</td><td>脚本化;触发靠规则</td></tr>
-    <tr><td>系统与验收测试</td><td>LTP 1,869 项;kselftest 风格的用例;不加修改的发行版镜像</td><td>按需运行;一键流水线待移植</td></tr>
+    <tr><td>系统与验收测试</td><td>LTP 1,869 项;kselftest 风格的用例;不加修改的发行版镜像</td><td>已移植(12-10):<code>make ci</code> 六相同步(构建、单元、双架构引导回归、第 1 层门禁、fsfuzz 有限窗、LTP 抽样),单 QEMU,终局判定;全量 LTP 与压力舰队仍按需运行</td></tr>
     <tr><td>压力与稳定性测试</td><td>无人值守的测试流程:内存压力、长时间启动、随机命令、文件系统模糊测试。9 种模式;裁决记录 3,479 行</td><td>部分自动化</td></tr>
     <tr><td>持续集成</td><td>推送触发的构建、宿主验证、客户机套件(3 个任务);夜间的形式验证(4 个工作流)</td><td>已自动化;主平台缺一条(§8)</td></tr>
-    <tr><td>性能回归测试</td><td>三层性能门禁、基线文档、六个看护域;pbench 7 组,lmbench 29 项,fio、Geekbench、rt-tests</td><td>规则有效;第 1 层读不到数据(§7)</td></tr>
+    <tr><td>性能回归测试</td><td>三层性能门禁、基线文档、六个看护域;pbench 7 组,lmbench 29 项,fio、Geekbench、rt-tests</td><td>已自动化;第 1 层 12-10 建成,默认内核出数(§7)</td></tr>
     <tr><td>代码评审</td><td>评审包随改动提交;功能和性能两个维度;否决之后重新设计</td><td>人来做,按规则</td></tr>
     <tr><td>缺陷与知识管理</td><td>事故表、编码规范里每条规则的出处、安全与性能台账、设计登记册(38 条在册的分歧)</td><td>按规则执行</td></tr>
   </tbody>
@@ -141,20 +141,21 @@
 </ul>
 <p><b>现在的问题</b> 第 1 层门禁(所有内核改动都要过)读的数字,来自内核里的一张计数表。12-01,这张表改成配置键,默认关闭;12-03,一次提交删掉了定时软中断里周期输出它的调用。从那以后门禁在任何一棵树上都读不到数据,而它的输出是两项 FAIL 加四项 SKIP,看起来像性能回退,不像仪表断线。12-09 才查明。</p>
 <p><b>约定(12-09)</b> 性能测试不改变被测对象:不为测量去编译一个带仪表的内核,数字来自标准接口和现成工具。</p>
-<p><b>设计</b> 每个看护域至少有一个数字,数据来自内核本来就提供的接口:</p>
+<p><b>建成(12-10)</b> 第 1 层门禁现在是 <code>scripts/perf-gate.sh --tiers 1</code>:默认 release 内核 + 固定镜像的安静启动(静置 300 秒后开 60 秒测量窗),数据全部来自标准接口。26 项带宽基线放在 <code>perf-gate-tier1.json</code>,由 <code>--propose</code> 从通过门禁的启动生成,六条合格启动全部 26/26 通过。单次在内核里的耗时用 tracefs 的 sys_enter/sys_exit 配对算修剪均值:空调用 67 纳秒,clock_gettime 85 纳秒,读 4 KiB 383 纳秒;每秒系统调用 7067±1413;繁忙时每个 CPU 的 tick 交付 ≥99.5 每秒;调度普查 TERM 7±2。缺页率降为信息项:五条合格启动读数 618–1588 每秒,纯粹随窗口负载变化。</p>
+<p><b>各看护域的现状</b>(每个域至少一个数字,数据来自内核本来就提供的接口):</p>
 <div class="tbl-wrap"><table>
   <thead><tr><th>看护域</th><th>数据来源</th><th>状态</th></tr></thead>
   <tbody>
-    <tr><td>tick 速率</td><td><code>/proc/interrupts</code>、<code>/proc/stat</code>(后者的中断与软中断列现在填 0,待补)</td><td>设计已定,门禁脚本待改</td></tr>
-    <tr><td>软中断</td><td><code>/proc/softirqs</code></td><td>设计已定,门禁脚本待改</td></tr>
-    <tr><td>系统调用总量与单次耗时</td><td>tracefs 的 <code>raw_syscalls:sys_enter/sys_exit</code> 事件</td><td>设计已定,门禁脚本待改</td></tr>
-    <tr><td>调度</td><td><code>/proc/schedstat</code></td><td>设计已定,门禁脚本待改</td></tr>
-    <tr><td>唤醒普查</td><td>tracefs 的 <code>rux:wwcensus</code> 事件</td><td>设计已定,门禁脚本待改</td></tr>
+    <tr><td>tick 速率</td><td><code>/proc/schedstat</code> 的 jiffies 字段(繁忙 2 秒测得)与 <code>/proc/interrupts</code> 的每行合计</td><td>已有(Tier-1 门禁行)</td></tr>
+    <tr><td>软中断</td><td><code>/proc/softirqs</code> 与 <code>/proc/stat</code> 的每向量速率</td><td>已有(Tier-1 门禁行)</td></tr>
+    <tr><td>系统调用总量与单次耗时</td><td>tracefs 的 <code>raw_syscalls:sys_enter/sys_exit</code>:环形统计差分算速率,按 pid 配对算修剪均值</td><td>已有(Tier-1 门禁行)</td></tr>
+    <tr><td>调度</td><td><code>/proc/schedstat</code> 的 tick 交付与 <code>rux:wwcensus</code> 普查</td><td>已有(Tier-1 门禁行)</td></tr>
+    <tr><td>唤醒普查</td><td>tracefs 的 <code>rux:wwcensus</code> 事件(TERM 7±2,REFUSED 0±1)</td><td>已有(Tier-1 门禁行)</td></tr>
     <tr><td>进程间通信</td><td>pbench 的管道与 unix 套接字往返(P5)</td><td>已有</td></tr>
     <tr><td>上下文切换</td><td>pbench 的上下文切换(P2)</td><td>已有;从唤醒到被选中的延迟待接</td></tr>
     <tr><td>文件系统热路径</td><td>pbench 的 stat、mkdir+rmdir、unlink、write+fsync 各行</td><td>部分;同步写计数与缓冲命中率待换成 tracefs 事件</td></tr>
-    <tr><td>内存分配与回收</td><td>待定:类锁段数、慢路径占比、回收慢路径出现的次数</td><td>设计中;现在只有带仪表的内核能测</td></tr>
-    <tr><td>中断路径</td><td>关中断时间的占比</td><td>设计中;依赖内核里的探针补丁,要换成基于 tracefs 的办法</td></tr>
+    <tr><td>内存分配与回收</td><td>缺页/分配/回收速率与空闲内存下限(Tier-1);类锁段数与慢路径占比仍需仪表内核</td><td>部分(Tier-1 行已接)</td></tr>
+    <tr><td>中断路径</td><td>关中断时间的占比</td><td>设计中;现成工具方案待定,release 内核上第 3 层报 SKIP</td></tr>
     <tr><td>binder</td><td>慢事务的计数与事务吞吐</td><td>设计中;binder 的 tracepoint 加客户机探针</td></tr>
   </tbody>
 </table></div>
@@ -165,12 +166,12 @@
 <div class="tbl-wrap"><table>
   <thead><tr><th>项</th><th>现状</th><th>设计,以及完成的判据</th></tr></thead>
   <tbody>
-    <tr><td>性能门禁第 1 层</td><td>读不到数据(§7)</td><td>改读标准接口,见上表。<br>完成的判据:默认的内核上就能报出全部读数</td></tr>
+    <tr><td>性能门禁第 1 层</td><td>12-10 建成(§7):六条合格启动 26/26 全绿<br>剩余:第 2 层 pbench 锚在 KVM 上的刷新;第 3 层的现成工具方案</td></tr>
     <tr><td>测试先行门禁</td><td>不是硬约束:804 个改动内核的提交里 76 个带单元测试</td><td>修复类提交不带测试时,必须在台账里写一行原因,与 unsafe 台账同一形态。<br>完成的判据:检查脚本、台账、接入 CI</td></tr>
     <tr><td>合并报告</td><td>规则要求证据和改动在同一提交里,但没有固定格式,也不自动生成</td><td>由脚本从检查输出、套件结果、探针记录和性能读数生成一份报告,随合并请求一起提交。<br>完成的判据:一次合并等于一个提交序列加一份自动生成的报告</td></tr>
     <tr><td>长期红着的检查</td><td>镜像同步 5 处分歧;unsafe 台账缺 1,537 行(主线上的读数;12-09 的收口把它降到 1,476);热路径打印 2 个文件超标;测试位置 20 处违规;评审覆盖表已过期</td><td>一条规则:红着的检查要么在约定期内修好,要么明确改成"只报告"。一直红的检查等于没有检查。<br>完成的判据:每项检查要么是绿的,要么标明"只报告"及原因</td></tr>
     <tr><td>主平台的 CI</td><td>CI 里的客户机套件跑在 riscv64 加 TCG 上;主要的开发和调试平台是 x86_64 加 KVM</td><td>带 KVM 的自托管运行机,跑同一套套件和启动冒烟。<br>完成的判据:每次推送在 x86_64 上有一份结果</td></tr>
-    <tr><td>一键流水线</td><td>6 个阶段的 <code>make ci</code> 在另一条分支上,当前主线的 Makefile 里没有这个目标</td><td>移植到当前主线,压力循环改成同时只开一台虚拟机。<br>完成的判据:主线上 <code>make ci</code> 一条命令跑完</td></tr>
+    <tr><td>一键流水线</td><td>12-10 已移植:六个同步阶段跑在主线上(<code>make ci</code>),单 QEMU,终局判定;首跑 PASS=4 FAIL=0 SKIP=2,两个 SKIP 当日修复<br>剩余:作为常备门禁保持全绿</td></tr>
     <tr><td>系统级用例的余量</td><td>LTP 通过 1,139 / 1,869;行覆盖率基线 30.0%(11-28),目标 95%,12-02 起暂停</td><td>每修一项 LTP,加一条能独立运行的回归用例;覆盖率做增量门禁。<br>完成的判据:LTP 的剩余项逐族减少</td></tr>
     <tr><td>否决记录</td><td>被否决的方案散在提交信息和会话记录里,新会话会重新提出</td><td>一张"已否决方案"表(方案、理由、替代做法),动手之前先查。<br>完成的判据:评审时能按表核对</td></tr>
   </tbody>
