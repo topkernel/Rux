@@ -2061,16 +2061,6 @@ mod intx {
             if isr != 0 {
                 let svc = SERVICES[i].load(Ordering::Acquire);
                 if svc != 0 {
-                    // One-shot visibility for polling-driven devices: their
-                    // events are consumed by poll loops, not this service.
-                    if svc == super::intx_ack_only_service as u64
-                        && !ACK_ONLY_LOGGED[i].swap(true, Ordering::AcqRel)
-                    {
-                        crate::pr_info!(
-                            "virtio-pci: INTx event for polling device (ISR @{:#x}) - acked",
-                            isr_addr
-                        );
-                    }
                     // INV-SAFECAST-1: nonzero values were stored from
                     // fn pointers by `register` (u64 and fn() are both
                     // 8 bytes on all Rux targets).

@@ -12657,16 +12657,20 @@ pub mod x86_64 {
                         );
                         }
                     }
-                    crate::pr_info!(
-                        "fpu: OSXSAVE+XCR0={:#x}{} (xsave area {:#x})",
-                        ((hi as u64) << 32) | lo as u64,
-                        if (((hi as u64) << 32) | lo as u64) & 4 != 0 {
-                            " AVX"
-                        } else {
-                            " NO-AVX"
-                        },
-                        d_ebx,
-                    );
+                    // BSP-only report: fpu_init runs per CPU; the
+                    // reference prints the XSAVE feature list once.
+                    if crate::arch::cpu_id() == 0 {
+                        crate::pr_info!(
+                            "fpu: OSXSAVE+XCR0={:#x}{} (xsave area {:#x})",
+                            ((hi as u64) << 32) | lo as u64,
+                            if (((hi as u64) << 32) | lo as u64) & 4 != 0 {
+                                " AVX"
+                            } else {
+                                " NO-AVX"
+                            },
+                            d_ebx,
+                        );
+                    }
                 } else {
                     crate::pr_warn!(
                         "fpu: CPU reports no OSXSAVE (ecx={:#x}) — AVX stays disabled",
