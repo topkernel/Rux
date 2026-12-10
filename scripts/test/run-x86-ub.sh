@@ -6,6 +6,18 @@
 # (virtio-blk rootfs + virtio-gpu + virtio-keyboard/tablet + virtio-net),
 # serial console on ttyS0.
 #
+# KERNEL IDENTITY (glibc loader ABI gate): the kernel booted here must
+# carry the Ubuntu-compat uname identity, which `make ubuntu-run`
+# selects automatically (RUX_CONFIG_FRAGMENTS=kernel/configs/ubuntu.toml
+# -> sysname=Linux, release=6.8.0-rux). glibc's dynamic loader reads
+# uname(2) at startup and aborts EVERY dynamically-linked binary with
+# "FATAL: kernel too old" before main unless sysname is Linux and the
+# release parses at or above the binaries' .note.ABI-tag floor (the
+# ub2404 glibc 2.39 reads Linux 3.2.0). A plain-identity kernel
+# (sysname=Rux from Kernel.toml [general]) boots the image fine and then
+# nothing on it runs — build through make ubuntu-run, or add the
+# fragment yourself.
+#
 # Usage: ./scripts/test/run-x86-ub.sh [console|gui|debug]
 #   console - headless serial run, exits at kernel stop (default)
 #   gui     - native SDL window + serial in this terminal (login: root/rux)

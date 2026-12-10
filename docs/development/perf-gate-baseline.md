@@ -955,3 +955,30 @@ longer emits the WAKE-REFUSED line at all (0 rows in both 12-10 gate
 serials, against a 228+-100 band) and the tick-rate row has its
 documented no-tick-dump instrument gap — re-banking those belongs to
 the perf lane with the syscost=1 boot shape the SKIPped rows name.
+
+## Tier-1 data-volume repair + WAKE-REFUSED re-bank (12-10, ud-census board)
+
+The Tier-1 OH boot's userdata volume (`userdata-tok-r4fix.img`) was
+found TRUNCATED (fs wants 16 GB / 4194304 blocks, file 1.33 GB — the
+journal sits past the cut, e2fsck cannot even read it). Every Tier-1
+boot since the truncation (mtime 11-14) mounted a broken /data: the
+service storm degraded, and WAKE-REFUSED stopped being produced at all
+(0 rows against the 228+-100 band in both 12-10 gate runs). pa_boot.sh
+now defaults the volume to the store's `userdata.img` (16 GB, clean,
+the pairing `make oh-run` historically used); verified: resize2fs
+runs, zero err-30 cascade, the storm returns (TERM-DESCHED 8 — band
+unchanged).
+
+WAKE-REFUSED re-banked to **0 +-0**: the 12-02 228-band was a
+pathology rate (the lost-wake family); the emit site is live and
+rate-limited 12 (task.rs WAKE-REFUSE-PT4) and the funnel panics at the
+cause for any illegitimate refusal, so zero is the only healthy value
+on the repaired shape. One operational note: the census token
+(`trace_event=wwcensus`) lives in pa_boot's DEFAULT append — setting
+APPEND_EXTRA replaces the whole default (the 12-10 syscost=1 run lost
+the census this way and read zeros).
+
+Still open on this shape (perf lane): the syscall-volume /
+clock_gettime / nanosleep rows need the syscost=1 summary the 12-09
+mandate replaced with standard interfaces, and the tick-rate row keeps
+its no-tick-dump instrument gap.

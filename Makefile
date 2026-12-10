@@ -117,6 +117,19 @@ ubuntu-image:
 # to override). Native SDL window (WSLg); keyboard works in the window
 # AND in this terminal (serial). Login: root / rux.
 #
+# The Ubuntu targets select the compat identity fragment
+# (kernel/configs/ubuntu.toml) for the kernel build. This is the glibc
+# loader ABI-compat switch: glibc's dynamic loader reads uname(2) at
+# startup and aborts every dynamically-linked binary with "FATAL:
+# kernel too old" before main unless sysname is Linux and the release
+# parses at or above the binaries' .note.ABI-tag floor (ub2404 glibc
+# 2.39: Linux 3.2.0). The fragment merges over Kernel.toml [general]
+# (build.rs renders it into KERNEL_NAME/KERNEL_VERSION, which sys_uname,
+# /proc/version and /proc/sys/kernel/osrelease all consume). The plain
+# `make build` keeps the project identity (Rux/<version>) — musl guests
+# do not run the glibc gate.
+ubuntu: ubuntu-run
+ubuntu-run: export RUX_CONFIG_FRAGMENTS = kernel/configs/ubuntu.toml
 # The x86_64 kernel is BUILT here (build-x86-$(UBUNTU_PROFILE)) and its
 # path is passed in explicitly: the target used to depend on the
 # riscv64 `build` and boot whatever x86 bzImage happened to sit in

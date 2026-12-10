@@ -42,7 +42,7 @@ pub fn test_procfs_all() {
         "proc/version: version string"
     );
     crate::test_assert!(
-        !crate::fs::procfs::version::get_release_string().is_empty(),
+        !crate::config::KERNEL_VERSION.is_empty(),
         "proc/version: release string"
     );
 
