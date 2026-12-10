@@ -213,8 +213,16 @@ if [ "$b1" -eq 0 ] && [ -x scripts/test/ltpscan/run1-x86.sh ] && [ -f "$LTP_IMG"
         [ -n "$filtered" ] && LTP_TESTS="$filtered"
     fi
     echo "  ltp sample: $LTP_TESTS"
+    # The budget covers the WHOLE boot (the runner's per-test timeouts
+    # nest inside): the ~15 s boot + the sample's tests at up to 30 s
+    # each, bounded below at 4 minutes.
+    n_tests=$(echo "$LTP_TESTS" | tr ',' '\n' | wc -l)
+    budget=$((120 + n_tests * 30))
+    [ "$budget" -lt 240 ] && budget=240
+    echo "  ltp budget: ${budget}s for $n_tests tests"
     if run_phase ltp "$OUT/ltp.log" env KERNEL="$RELEASE_KERNEL" IMAGE="$LTP_IMG" \
-        bash scripts/test/ltpscan/run1-x86.sh -t 90 "$LTP_TESTS"; then :; fi
+        LTP_OUT_DIR="$OUT/ltp" \
+        bash scripts/test/ltpscan/run1-x86.sh -t "$budget" "$LTP_TESTS"; then :; fi
     res=$(/usr/bin/grep -ac "^RES|" "$OUT/ltp.log")
     bad=$(/usr/bin/grep -a "^RES|" "$OUT/ltp.log" | /usr/bin/grep -acv "RES|.*|0|")
     if [ "$res" -ge 10 ] && [ "$bad" -eq 0 ]; then
