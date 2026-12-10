@@ -367,8 +367,6 @@ pub fn udp_table_ref() -> &'static UdpSocketTable {
 /// # Returns
 /// 0 on success, error code on failure
 pub fn udp_bind(fd: i32, ip: u32, port: UdpPort) -> i32 {
-    // lmbench-fix TEMP probe (drop before merge).
-    crate::pr_info!("udp-bind fd={} ip={:#x} port={}", fd, ip, port);
     // R24 (HIGH-6): table leaf lock — serializes against udp_rcv (NetRx
     // softirq) and other syscalls touching the same slot.
     let _g = UDP_TABLE_LOCK.lock_irqsave();
@@ -600,18 +598,6 @@ pub fn udp_send(fd: i32, buf: &[u8]) -> isize {
 /// # Returns
 /// Bytes sent on success, error code on failure
 pub fn udp_sendto(fd: i32, buf: &[u8], dest_ip: u32, dest_port: u16) -> isize {
-    // lmbench-fix TEMP probe (drop before merge).
-    static US_N: core::sync::atomic::AtomicU32 =
-        core::sync::atomic::AtomicU32::new(0);
-    if US_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 20 {
-        crate::pr_info!(
-            "udp-send fd={} dip={:#x} dport={} len={}",
-            fd,
-            dest_ip,
-            dest_port,
-            buf.len()
-        );
-    }
     // R24 (HIGH-6) + review-s2b lock audit: build under the table lock,
     // emit after it drops (see udp_send).
     let built = {
@@ -1550,18 +1536,6 @@ pub fn udp_rcv(skb: &SkBuff, src_ip: u32, dest_ip: u32, ttl: u8) -> Result<(), (
     // R24 (HIGH-6): serialize table iteration/enqueue against syscalls
     // (alloc/free/bind/send/recv) — the NetRx softirq runs concurrently on
     // the 4-CPU kernel. Leaf lock: nothing below re-enters UDP.
-    // lmbench-fix TEMP probe (drop before merge).
-    static UIN_N: core::sync::atomic::AtomicU32 =
-        core::sync::atomic::AtomicU32::new(0);
-    let uin_dbg = UIN_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 40;
-    if uin_dbg {
-        crate::pr_info!(
-            "udp-in dport={} sport={} len={} connected_filters_on",
-            dest_port,
-            src_port,
-            data_len
-        );
-    }
     let mut delivered_fd: Option<i32> = None;
     // net:udp_deliver outcome fields (captured under the table lock —
     // the queue length read races the consumer otherwise).
@@ -1612,14 +1586,8 @@ pub fn udp_rcv(skb: &SkBuff, src_ip: u32, dest_ip: u32, ttl: u8) -> Result<(), (
 
     if let Some(fd) = delivered_fd {
         // W3: wake blocking recv waiters on this socket (after the lock).
-        if uin_dbg {
-            crate::pr_info!("udp-in -> delivered fd={}", fd);
-        }
         crate::net::socket::wake_udp_socket(fd);
         return Ok(());
-    }
-    if uin_dbg {
-        crate::pr_info!("udp-in -> NO MATCH (port unreach path)");
     }
 
     // No socket found bound to this port. If the datagram was addressed to

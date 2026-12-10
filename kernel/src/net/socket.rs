@@ -1466,17 +1466,7 @@ fn checked_socket_ptr(file: &File, site: &'static str) -> Option<usize> {
         let strong = crate::net::edges::volatile_read_u64((raw - 16) as *const u64);
         let weak = crate::net::edges::volatile_read_u64((raw - 8) as *const u64);
         if (1..=(1 << 20)).contains(&strong) {
-            // Plausible live Arc — classify as valid, forensics only.
-            static MAG_N: core::sync::atomic::AtomicU32 =
-                core::sync::atomic::AtomicU32::new(0);
-            if MAG_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 4 {
-                crate::pr_warn!(
-                    "SOCK-UNCLASS-PTR site={} raw={:#x} strong={} (magazine-class)",
-                    site,
-                    raw,
-                    strong,
-                );
-            }
+            // Plausible live Arc — classify as valid.
             return Some(raw);
         }
         // Forged/garbage: print with the evidence and REFUSE.
