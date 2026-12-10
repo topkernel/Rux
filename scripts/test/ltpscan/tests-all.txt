@@ -78,8 +78,6 @@ cfs_bandwidth01
 cgroup_core01
 cgroup_core02
 cgroup_core03
-cgroup_fj_proc
-cgroup_regression_fork_processes
 cgroup_regression_getdelays
 cgroup_xattr
 chdir01
