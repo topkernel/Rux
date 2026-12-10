@@ -736,6 +736,11 @@ fn syscall_handler_inner(regs: &mut PtRegs) {
         _ => {}
     }
 
+    // The caller's own number, for the unknown-syscall report (on x86_64
+    // the dispatch number below is the translated one; a hole number
+    // arrives here as u64::MAX, which names nothing).
+    let native_nr = syscall_no;
+
     #[cfg(feature = "x86_64")]
     let syscall_no = match crate::syscall::x86_compat::translate(syscall_no as u64, &args) {
         Some((generic_nr, generic_args)) => {
@@ -1221,8 +1226,8 @@ fn syscall_handler_inner(regs: &mut PtRegs) {
                     None => alloc::borrow::Cow::Borrowed("?"),
                 };
                 crate::println!(
-                    "syscall: unknown syscall {} (args: {:#x}, {:#x}, {:#x}) pid={} comm={}",
-                    syscall_no, args[0], args[1], args[2],
+                    "syscall: unknown syscall {} (native {}, args: {:#x}, {:#x}, {:#x}) pid={} comm={}",
+                    syscall_no, native_nr, args[0], args[1], args[2],
                     crate::process::current_pid(),
                     comm
                 );

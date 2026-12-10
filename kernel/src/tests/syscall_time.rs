@@ -33,6 +33,70 @@ pub fn test_syscall_time() {
 
     // Test 6: Syscall number verification
     test_syscall_numbers();
+
+    // Test 7: x86_64 native-number coverage (hole list, sched remap)
+    #[cfg(feature = "x86_64")]
+    test_x86_number_translation();
+}
+
+/// The x86_64 native table: every reference-x86_64 number Rux does not
+/// implement must land in the ENOSYS hole (never the same-numbered generic
+/// call — iopl would run getpid, epoll_wait_old would run munmap), and the
+/// natives with a different generic number must keep their remaps (the
+/// sched setters moved from the x86_64 numbering to the asm-generic one).
+#[cfg(feature = "x86_64")]
+fn test_x86_number_translation() {
+    use crate::syscall::x86_compat::{native_enosys_hole, translate};
+
+    // The hole list, against the reference's sys_ni/not-implemented rows
+    // and the same-numbered-generic-different-call rows.
+    let holes: [u64; 19] = [134, 136, 154, 156, 174, 177, 178, 181, 182, 183, 184, 185,
+        205, 211, 214, 215, 236, 172, 173];
+    let bad_holes: alloc::vec::Vec<u64> = holes
+        .iter()
+        .copied()
+        .filter(|&n| !native_enosys_hole(n))
+        .collect();
+    if bad_holes.is_empty() {
+        test_pass("x86_64 ENOSYS hole list");
+    } else {
+        test_fail("x86_64 ENOSYS hole list", &alloc::format!("missing {:?}", bad_holes));
+    }
+
+    // The sched setters remap onto the asm-generic numbers (142
+    // sched_setparam -> 118, 144 sched_setscheduler -> 119, 203
+    // sched_setaffinity -> 122, 24 sched_yield -> 124).
+    let args = [1u64, 2, 3, 4, 5, 6];
+    let remaps: [(u64, u64); 4] = [(142, 118), (144, 119), (203, 122), (24, 124)];
+    let mut bad_remaps: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
+    for (native, generic) in remaps {
+        match translate(native, &args) {
+            Some((nr, _)) if nr == generic => {}
+            _ => bad_remaps.push(native),
+        }
+    }
+    if bad_remaps.is_empty() {
+        test_pass("x86_64 sched native remaps");
+    } else {
+        test_fail("x86_64 sched native remaps", &alloc::format!("missing {:?}", bad_remaps));
+    }
+
+    // The pre-translate natives must NOT be identity-mapped in translate()
+    // (that would silently re-route them around their dedicated handlers):
+    // 7 poll, 23 select, 33 dup2, 37 alarm, 78 getdents, 213 epoll_create,
+    // 232 epoll_wait — none of these numbers names the same call in the
+    // generic table.
+    let pre_armed: [u64; 7] = [7, 23, 33, 37, 78, 213, 232];
+    let leaked: alloc::vec::Vec<u64> = pre_armed
+        .iter()
+        .copied()
+        .filter(|&n| translate(n, &args).is_some())
+        .collect();
+    if leaked.is_empty() {
+        test_pass("x86_64 pre-translate natives stay out of translate()");
+    } else {
+        test_fail("x86_64 pre-translate natives", &alloc::format!("leaked {:?}", leaked));
+    }
 }
 
 /// TimeVal structure (for gettimeofday)
