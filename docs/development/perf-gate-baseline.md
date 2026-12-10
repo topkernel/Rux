@@ -76,36 +76,75 @@ main lands, do not cherry-pick rows.
 > vehicle in the refresh section; census/ticks/per-op-cost rows are
 > lineage-robust and re-banked unchanged.
 
-## Tier 1 — quiet syscost boot (KVM, q35, smp2/4G, syscost=1, 780s window)
+## Tier 1 — quiet probe boot (KVM, q35, smp2/4G, release kernel; settle 300 s, 60 s window)
+
+**Instrument (2026-12-09 rework, user mandate "measure with stock tools,
+no instrumented kernel"):** the syscost probe kernel is retired. Tier 1
+boots the DEFAULT RELEASE kernel through `scripts/test/tier1_boot.py`
+(OH image rig, `trace_event=wwcensus` for the census lines) and reads
+stock interfaces only: procfs (`/proc/stat`, `/proc/interrupts`,
+`/proc/softirqs`, `/proc/vmstat`, `/proc/meminfo`, `/proc/schedstat`),
+tracefs (`raw_syscalls:sys_enter`/`sys_exit` with a `common_pid` filter,
+per-CPU ring stats) and the guest probe `test/t1probe.c`
+(`userspace/probes/probes.tar.gz`). Per-op in-kernel durations come from
+pairing the sys_enter/sys_exit trace records of the probe's own pid;
+the number is the trimmed mean (lowest 99 %), not a userspace loop
+average. The bands live in `docs/development/perf-gate-tier1.json`
+(regenerate with `--propose` from runs that passed their own gate); the
+table below mirrors the 2026-12-09 baseline (runs base1/base2/base3,
+kernel b58527645).
 
 | metric | baseline | band |
 |---|---|---|
-| TERM-DESCHED census | 8 | 6–10 |
-| WAKE-REFUSED census | 228 (2026-12-02 re-anchor; see below) | 128–328 |
+| banners / panics / OOM / init exits | 1 / 0 / 0 / 0 | exact |
+| census TERM-DESCHED | 8 | ±2 |
+| census WAKE-REFUSED | 0 | ±1 (see re-anchor note) |
+| WAKE-STRANDED | 0 observed | info only |
+| tick rate while busy (lowest CPU) | 100 / s | ≥ 99.5 |
+| syscall rate (10 s count window, steady state) | 7043 / s | ±20 % |
+| idle share (60 s window) | 93.6 % | ≥ 91.3 % |
+| context switches / s | 3409 | ±682 |
+| timer interrupts / s (all CPUs) | 451 | ±90 |
+| softirq hrtimer / s | 451 | ±90 |
+| softirq rcu / s | 17.2 | ±3.4 |
+| softirq net_rx, block / s | 0 | ceiling: max of the runs |
+| pgfault / s | 1587 | ±787 (workload-coupled; wide band) |
+| pgalloc / s | 1583 | ±787 |
+| reclaim (pgscan + allocstall) / s | 0 | ≤ 0 |
+| MemFree / MemAvailable | 1601 MB | ≥ 1441 MB |
+| null getpid, trimmed mean | 67 ns | ±13 |
+| clock_gettime(CLOCK_MONOTONIC), trimmed mean | 87 ns | ±17 |
+| read 4 KiB from /dev/zero, trimmed mean | 385 ns | ±77 |
+| write 4 KiB to /dev/null, trimmed mean | 70 ns | ±14 |
+| nanosleep 1 ms, p99 | 1.095 ms | ±219 µs |
+| kernel console lines by class | PREEMPT-LEAK ~300, drm[656] ~135, SLOW-TXN ~53 family | info (a new class = look before merging) |
 
-> **WAKE-REFUSED re-anchor (2026-12-02, cov-campaign gate runs)**: the
-> counter is boot-progress-coupled on the OH quiet boot. A/B across
-> the F4 park fixes landing the same morning: the pre-fix bzImage
-> parked OH init at its first ext4 create (the F4 race) — the boot
-> stalled early and the census read **3**; the post-fix bzImage ran
-> init through the full service storm (refusals on pids up to 884,
-> init deep in /data/service creation) and read **228**. Same anatomy
-> as the 2026-11-19 note: every row target state=0x0 linked=true
-> curr_on=false — a second wake racing a queued-but-unpicked task
-> (benign double-wake; the reference refuses those identically via
-> the state gate). Band 128–328 is deliberately wide: the counter
-> conflates boot progress with wake health until wakewatch splits
-> redundant from lost. Everything else in both runs was in band
-> (TERM-DESCHED 8 exact, panics 0, OOM 0, WAKE-STRANDED 3 organic,
-> no grid class). Known instrument gap (both runs): pa-boot emits no
-> tick dumps, so the gate's tick-rate row cannot rate on this shape —
-> the tick/rig reconciliation belongs to the perf lane.
-| WAKE-STRANDED | 23–31 organic, 1–2 s family (pa109dbg/pa112tok/pa113tok), max 32–107 s; seed-vehicle reads 0–65 organic, max 297 s (pa-116 series, 2026-11-04) with the same no-grid verdict | no 1001ms-grid class |
-| tick rate per CPU | 99.74–99.98 /s (pre-2026-11-01 semantics); 104–124+/s class on the current arc (hooks fire beyond jiffies — pa116 series reads 104–107/s) | ≥99.5 sustained (quiet window; one-CPU marginal misses under heavy foreign-QEMU load are the documented flake class) |
-| kernel panics / new OOM classes | 0 | 0 |
-| total syscall volume (780s boot) — **profile-classed** (2026-11-15, gate-bank lane; supersedes the invalid 15.36M single bank) | debug class: 15.5M family base (family 7.2–25.2M, 4 boots: relw6dbg/relw4dbg/sysrep1/gbank2dbg); release class: 50M family base (family 30.8–73.5M, 5 boots: relw7mrel/relw5mrel/relw2/relw1/gbank1rel) | debug ±80% of 15.5M (3.1–27.9M); release ±60% of 50M (20–80M). Both are wide FAMILY bands: the image-side hilog recvmsg storm's amplitude is boot luck (2.4x within release, 3.5x within debug), so a tight band fails healthy boots by construction; the rows' job is class separation + gross-depth catching (parked 1.5M, runaway amplification), not ±10% depth accounting. Observed classes are disjoint (debug max 25.2M < release min 30.8M) but the bands overlap in 20–27.9M — profile identity comes from --profile/kernel-path/banner detection, never from volume. The 2026-11-14 single 15,359,337 bank is INVALID: it is girebank1's counter frozen at its t=120 summary (all print paths died t=217; dumps stop at t=180), and its debug "corroboration" compared release@t=120-wedged vs debug@t=720 across different kernels — wrong on both ends (relwedge adjudication, run/RELWEDGE-FINDINGS.md; gate-bank re-adjudication, run/GATE-BANK.md). Vehicle-bound: a fresh tok lineage or seed cook needs its own banks. Two new guard rows back this up in run/perf-gate.sh: "dump cadence reaches window end" (girebank1's face: 3 dumps then silence) and "volume counter not frozen" (last summary must be the last dump's) |
-| clock_gettime avg | 3–4 µs | ±20% or better |
-| nanosleep avg | 203 ms (pa50main, n=26,945); family 158–222 ms through 2026-11-01 (pa115debt1 read 158.4 ms, n=29.5k) | ≤244 ms (one-sided; 203 ms +20% top). 2026-11-04: SEED-vehicle populations (n=3.0–5.2k, long-sleep dominated) read 529–927 ms — population artifact, not sleep cost: the p7_sleep1ms overshoot probe reads 15.8 µs on the same kernel (TCG family 54.4 µs); enforce the avg row only on tok-class populations |
+> **WAKE-REFUSED re-anchor (2026-12-09):** every reworked-gate boot reads
+> **0** (trend2/base1/base2/base3). The 2026-12-02 band (128–328, and
+> 32±4 before that) was anchored on boots that carried the syscost
+> instrument AND predate the 12-03…12-08 wake-path fixes (PF_EXITING
+> wake window, epoll extra-queue delivery, the futex/round delivery
+> family). The census emission site and its semantics (a second wake
+> racing a queued-but-unpicked task, refused by the state gate) are
+> unchanged; the population it counted is gone from the quiet OH boot.
+> A nonzero read under the new bands is a real signal, not an
+> instrument artifact — rerun once, then treat as a scheduler
+> regression.
+
+> **Census semantics history (2026-11-18/19, 2026-12-02, kept for the
+> WAKE-REFUSED anatomy it documents):** the counter is
+> boot-progress-coupled on the OH quiet boot; every refused line was
+> the same shape — target state=0x0 linked=true curr_on=false
+> on_cpu=false, a second wake racing a queued-but-unpicked task
+> (benign double-wake; the reference refuses those identically via the
+> state gate). The 128–328 band was deliberately wide because the
+> counter conflated boot progress with wake health. Both instrument
+> notes (the dfx→trace token migration requiring
+> `syscost=1 trace_event=wwcensus`, and the volume re-bank battles of
+> 2026-11-14/15) are superseded: the token today is the bare
+> `trace_event=wwcensus` and the volume rows are retired with the
+> syscost instrument — see the reworked table above. The full old
+> text stays in git history (this file before 2026-12-09).
 
 ## Tier 2 — pbench P1-P7 medians (main-class kernel, usbless image)
 
@@ -698,17 +737,26 @@ DFX tool", not "skip the check".
 
 ## Tier 3 — IF=0 share (allocator / IRQ-path changes)
 
-The EFLAGS-pair probe (syscost if0 v3, rest/hard/soft/uart zones +
-per-site REST histogram) is ON main since this arc — Tier-3 is now an
-official measurement, not a proxy. Current accepted read (pa115debt1,
-main@afc41b8b, KVM q35 smp2): IF=0 = 20.4% of machine (c0 20.8 / c1
-20.0), heal miss = 0, REST-zone max closed cli segments 6–9 ms (≤10 ms
-band; the 594–599 ms one-shot class on 82059759 is gone), SOFTIRQ
-share of IF=0 4.1% avg. Historical anchor: pa27 read 25.7% pre
-phantom-bits. The old interim proxy (tick-mode kernel share 83–86%)
-is retired, and the tick-counter semantics changed on this arc
-(hooks fire beyond jiffies) — that proxy row must not be re-derived
-from this arc's counters without fixing the accounting first.
+**Status since the 2026-12-09 instrument rework:** the IF=0 probe lives
+in the syscost instrument class that the release kernel no longer
+carries, and performance measurement no longer builds an instrumented
+kernel (user mandate). `scripts/perf-gate.sh` reports Tier 3 as SKIP on
+a release kernel until a stock-interface successor exists (candidates:
+`/proc/interrupts` + `perf stat` inside the guest, or a tracepoint).
+Allocator/IRQ-path changes therefore gate on Tier 1 + Tier 2 plus an
+explicit written justification, same as any unmeasurable change —
+"add the DFX tool that measures it" now means a stock-interface tool,
+not a kernel counter patch.
+
+Historical anchor (the syscost-era read, kept until the successor
+lands): the EFLAGS-pair probe (syscost if0 v3, rest/hard/soft/uart
+zones + per-site REST histogram) read IF=0 = 20.4% of machine
+(pa115debt1, main@afc41b8b, KVM q35 smp2; c0 20.8 / c1 20.0), heal
+miss = 0, REST-zone max closed cli segments 6–9 ms (≤10 ms band;
+the 594–599 ms one-shot class on 82059759 is gone), SOFTIRQ share of
+IF=0 4.1% avg. Earlier anchors: pa27 25.7% pre phantom-bits; the old
+interim proxy (tick-mode kernel share 83–86%) retired with its
+counter semantics.
 
 ## Notes
 
