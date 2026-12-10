@@ -1007,14 +1007,40 @@ pub(crate) fn do_execve_elf(
 
     // READBACK probe: the installed words through the USER PTE path must
     // equal the buffer we just copied (argc, AT_RANDOM, AT_EXECFN).
+    //
+    // The AT_EXECFN probe reads AT the pathname STRING's address, which
+    // sits at the very top of the layout — a short path ("/init" is 6
+    // bytes with the NUL) leaves fewer than 8 bytes before the buffer
+    // ends, so the kernel-side read is CLAMPED to the in-bounds bytes
+    // and only the prefix is compared. The user-side 8-byte read stays
+    // full-width: the stack mapping is page-granular, the read stays
+    // inside the mapped page.
     let probe = |vaddr: u64, label: &str| {
         let byte_off = (vaddr - stack.sp) as usize;
+        if byte_off >= args_buf.len() {
+            crate::pr_err!(
+                "DIVERGE probe {} past args_buf ({} bytes)",
+                label,
+                args_buf.len()
+            );
+            return;
+        }
+        let avail = 8usize.min(args_buf.len() - byte_off);
         let mut wb = [0u8; 8];
-        wb.copy_from_slice(&args_buf[byte_off..byte_off + 8]);
+        wb[..avail].copy_from_slice(&args_buf[byte_off..byte_off + avail]);
         let want = u64::from_le_bytes(wb);
         match crate::process::edges::exec_probe_read_u64(user_ppn, vaddr) {
             Some((v, ppn)) => {
-                if v != want {
+                // Compare only the in-bounds prefix: the rest of the
+                // 8-byte window past a short top string is outside the
+                // buffer (the user page beyond it is mapped but holds
+                // whatever the layout left there).
+                let mask = if avail >= 8 {
+                    u64::MAX
+                } else {
+                    (1u64 << (8 * avail)) - 1
+                };
+                if want & mask != v & mask {
                     crate::pr_err!(
                         "DIVERGE pid={} {}: want={:#x} pte={:#x} mapped_ppn={:#x}",
                         crate::process::current_pid(), label, want, v, ppn
