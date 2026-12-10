@@ -1099,6 +1099,21 @@ impl MmStruct {
 
     // ==================== VMA Operations ====================
 
+    /// Does the VMA covering `addr` allow writes?
+    ///
+    /// The COW write paths ask this before breaking a COW leaf.
+    /// mprotect() drops W from a leaf but keeps its COW bit (so a later
+    /// PROT_WRITE can restore it), so the leaf alone cannot tell "shared
+    /// after fork" from "write-protected by the VMA" — the reference arch
+    /// fault handlers check the VMA (access_error) before do_wp_page.
+    /// Measured: a forked COW page under an mprotect(PROT_READ) VMA took
+    /// the COW branch and the child's write WENT THROUGH.
+    pub fn vma_allows_write(&self, addr: usize) -> bool {
+        self.vma_read()
+            .find(crate::mm::page::VirtAddr::new(addr))
+            .is_some_and(|v| v.flags().is_writable())
+    }
+
     /// Acquire VMA read lock. SLEEPABLE (rwsem, the mmap_read_lock
     /// shape): on contention the caller parks instead of spinning
     /// preempt-disabled; a held section is preemptible. Task/syscall

@@ -8623,6 +8623,14 @@ pub mod riscv64 {
                     // Check COW
                     // SAFETY: root_ppn is a valid page table root. is_cow_page only reads the PTE.
                     if is_write &&  is_cow_page(root_ppn, fault_addr)  {
+                        // A COW leaf in a VMA that no longer allows writes
+                        // (mprotect(PROT_READ) after fork) is a protection
+                        // fault, not a COW break — see
+                        // MmStruct::vma_allows_write. Measured: the child's
+                        // write went through a read-only VMA without this.
+                        if !addr_space.vma_allows_write(fault_addr.as_usize()) {
+                            return MmFaultResult::PermissionDenied;
+                        }
                         crate::pr_debug!("pagefault: cow at {:#x}", fault_addr.bits());
                         return MmFaultResult::CowPending;
                     }
@@ -17959,6 +17967,14 @@ irq_exit_maybe_preempt_kernel(regs_ref);
                     // Check COW
                     // SAFETY: root_ppn is a valid page table root. is_cow_page only reads the PTE.
                     if is_write &&  is_cow_page(root_ppn, fault_addr)  {
+                        // A COW leaf in a VMA that no longer allows writes
+                        // (mprotect(PROT_READ) after fork) is a protection
+                        // fault, not a COW break — see
+                        // MmStruct::vma_allows_write. Measured: the child's
+                        // write went through a read-only VMA without this.
+                        if !addr_space.vma_allows_write(fault_addr.as_usize()) {
+                            return MmFaultResult::PermissionDenied;
+                        }
                         // wildwrite-hunt note: arming CR0.WP makes supervisor uaccess
                         // writes take this path too (previously they silently wrote
                         // through the COW protection). OH boots then COW-fault the
@@ -23639,6 +23655,15 @@ pub mod aarch64 {
                     // COW check first (write fault on an RO+COW leaf)
                     // SAFETY: read-only walk.
                     if is_write && { is_cow_page(root_ppn, fault_addr) } {
+                        // A COW leaf in a VMA that no longer allows writes
+                        // (mprotect(PROT_READ) after fork) is a protection
+                        // fault, not a COW break — see
+                        // MmStruct::vma_allows_write. Measured on the twin:
+                        // the child's write went through a read-only VMA
+                        // without this.
+                        if !addr_space.vma_allows_write(fault_addr.as_usize()) {
+                            return MmFaultResult::PermissionDenied;
+                        }
                         crate::pr_debug!("pagefault: cow at {:#x}", fault_addr.bits());
                         return MmFaultResult::CowPending;
                     }
