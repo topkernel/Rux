@@ -5797,3 +5797,44 @@ session before the first store). The restore makes the fault benign,
 but finding and fixing the writer is the real closure; the new
 `segv leaf pte` print gives every future occurrence the evidence for
 free.
+
+## W2 false-alarm split round (2026-12-11): the lost-wake guard stops
+## panicking on the already-linked race, the wake path keeps the strand
+## panics
+
+Evidence: relL (2026-12-10, lane branch, full systemd boot) panicked
+`W2-WAKE-REFUSED-SLEEPING` on a snapd thread during
+`kill_other_threads` sibling SIGKILLs. The panic's own anatomy
+disproved the lost wake: `se.on_rq=false` and `state=RUNNING
+claim=1 on_cpu=true` at the unlocked re-read — a racing waker had
+linked and started the target microseconds after the funnel's locked
+read. The funnel's refusal was the correct already-queued drop: R39's
+ordering leaves `state=INTERRUPTIBLE` with the entity still queued
+during the target's own prepare_to_wait→schedule window, so a
+concurrent wake reads exactly sleeping+on_rq=1.
+
+Fix (sched/sched.rs + process/task.rs): the site-4 class-insert
+refusal now stamps `WAKE_V_ALREADY_LINKED` when the entity is
+PHYSICALLY linked (R41 `is_linked`, under the same GRQ hold), and the
+caller drops that verdict before the panic. The phantom shape (on_rq
+claimed, node absent) and the frozen-switch shape keep their panics —
+no heal, classification only, reference ttwu already-queued parity.
+
+Boot evidence: relS (segv8) runs the full systemd boot through the
+exact window that killed relL (gdm/kernelloops/snapd services up,
+gdm session scope started) with zero `W2-WAKE-REFUSED` reports.
+
+## mprotect reference-parity round (2026-12-11): len==0 is a no-op
+## success and PAGE_ALIGN precedes the range math
+
+Evidence: the reference `do_mprotect_pkey` (mm/mprotect.c) returns 0
+for len==0 and rounds the length up before any boundary math; the old
+code returned EINVAL for len==0 and split VMAs at the raw unaligned
+end while the PTE rewrite rounded its walk up — one syscall
+disagreeing with itself about its own range.
+
+Fix (syscall/memory.rs): addr-unaligned stays EINVAL, len==0 returns
+0, the length is page-rounded once (align overflow ENOMEM, as in the
+reference), and every downstream consumer (USER_END bound, coverage
+walk, EACCES scan, PTE rewrite, VMA surgery) uses the aligned length.
+Unit test 8a (tests/mem_mmap.rs) pins both behaviors.
