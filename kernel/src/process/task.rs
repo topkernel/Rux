@@ -2504,6 +2504,27 @@ impl Task {
                         if pid == 0 {
                             return false;
                         }
+                        // 121st (W2 false-alarm split, relL 2026-12-10):
+                        // the refusal stamped ALREADY_LINKED — the entity
+                        // was PHYSICALLY queued at the locked read (R41
+                        // is_linked). That is the reference's
+                        // already-queued case: a racing waker on another
+                        // GRQ hold linked it first, or the target sits in
+                        // its own prepare_to_wait→schedule window (state
+                        // already INTERRUPTIBLE, entity still queued —
+                        // exactly the R39 ordering gap). The linkage
+                        // satisfies the wake; relL's panic caught a snapd
+                        // thread mid kill_other_threads whose sibling's
+                        // wake had queued it (running under claim by the
+                        // unlocked re-read). Drop as benign; the phantom
+                        // shape (on_rq claimed, node absent) still falls
+                        // through to the panic below.
+                        if locked_verdict
+                            & crate::sched::sched::WAKE_V_ALREADY_LINKED
+                            != 0
+                        {
+                            return false;
+                        }
                         // NO-HEAL (2026-12-05): a SLEEPING target with
                         // on_cpu set and a busy slot naming it was
                         // exempted here as "mid-pick, the in-flight pick

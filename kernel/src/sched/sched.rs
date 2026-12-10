@@ -5555,6 +5555,16 @@ pub const WAKE_V_SLEEPING: u64 = 1;
 /// and never completed the switch-out). Read under the same hold as the
 /// sleeping bit, so the two describe one instant.
 pub const WAKE_V_SLOT_BACKED: u64 = 2;
+/// verdict bit: the class insert refused because the entity is ALREADY
+/// PHYSICALLY LINKED (R41 is_linked, not just the on_rq flag) — a racing
+/// waker linked it first, or the target sits in the legitimate
+/// prepare_to_wait→schedule window (state already INTERRUPTIBLE, entity
+/// still queued). The reference's ttwu already_queued case: the wake is
+/// satisfied by the linkage; the refusal is benign and the caller must
+/// NOT treat it as a lost wake (relL 2026-12-10: kill_other_threads'
+/// SIGKILL to a sibling hit this window and the W2 guard panicked on a
+/// target that was linked and running microseconds later).
+pub const WAKE_V_ALREADY_LINKED: u64 = 4;
 
 #[inline]
 fn wake_locked_verdict_set(sleeping: bool) {
@@ -5741,8 +5751,23 @@ fn enqueue_task_locked(grq: &mut GlobalRunQueue, task: &mut Task) -> bool {
         // The class enqueue refused (on_rq double-enqueue guard, a poisoned
         // timeline descent, or the idle/rt class guards): payload = se.on_rq
         // + the timeline-key presence, the two class-level refusal inputs.
+        // 121st (W2 false-alarm split, relL 2026-12-10): a refusal whose
+        // entity is PHYSICALLY LINKED (R41 is_linked — the node is in the
+        // tree, not just the flag) is the already-queued race: a waker on
+        // another GRQ hold linked it first, or the target sits in its own
+        // prepare_to_wait→schedule window (state INTERRUPTIBLE, still
+        // queued). The wake is satisfied by the linkage — stamp the
+        // verdict so the caller's lost-wake guard treats it as the
+        // benign drop it is. A refusal with on_rq claimed but the node
+        // ABSENT keeps the plain refusal (the phantom-on_rq strand, the
+        // frozen-switch family — still the caller's panic case).
         let onrq = task.sched_entity().on_rq.load(core::sync::atomic::Ordering::Relaxed) as u32;
         let key = task.sched_entity().timeline_key().is_some() as u32;
+        if matches!(policy, SchedPolicy::Normal | SchedPolicy::Batch | SchedPolicy::Idle)
+            && grq.cfs_rq.is_linked(task_ptr)
+        {
+            wake_locked_verdict_or(WAKE_V_ALREADY_LINKED);
+        }
         return enq_refuse(4 + policy as u32, (onrq << 1) | key);
     }
     if inserted {
