@@ -1415,6 +1415,17 @@ pub fn read_file(path: &str) -> Option<Vec<u8>> {
     // Handle /proc/[pid]/xxx paths directly (lookup() doesn't support PID dirs)
     let components: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
 
+    // /proc/kmsg is NOT a snapshot file: it is the blocking record-at-a-
+    // time stream (PROC_KMSG_OPS, single-reader, shared consumption
+    // cursor). Serving the ring dump as a memory file here shadows the
+    // stream for every openat reader — EOF after one dump, no cursor
+    // consumption, and the single-reader gate left held by a fd whose
+    // close path never runs. Fall through to the generic open so
+    // procfs_open attaches the real ops.
+    if path == "/proc/kmsg" {
+        return None;
+    }
+
     // Match /proc/[pid]/file or /proc/self/file
     if components.len() == 3 && components[0] == "proc" {
         let first = if components[1] == "self" {
