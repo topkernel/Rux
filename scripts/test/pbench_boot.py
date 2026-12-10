@@ -228,6 +228,24 @@ def main():
             if b"PBENCH DONE rc=0" in data:
                 done = True
                 print("[boot] DONE marker at t=%ds" % (time.time() - t0))
+                # The final PBENCH rows can lag the DONE marker in the
+                # serial file's write order — drain for a few more polls
+                # and print any late rows before leaving (the re-bank
+                # aggregation reads the driver stdout; a truncated stdout
+                # lost p6_write_fsync/p7_sleep1ms on all three 12-10
+                # boards even though the serial carried them).
+                for _ in range(3):
+                    time.sleep(3)
+                    try:
+                        with open(serial, "rb") as f:
+                            data = f.read()
+                    except FileNotFoundError:
+                        break
+                    lines = data.split(b"\n")
+                    for line in lines[seen:]:
+                        if line.startswith(b"PBENCH "):
+                            print("[probe] %s" % line.decode(errors="replace"))
+                    seen = len(lines)
                 time.sleep(3)   # let poweroff settle
                 break
             if b"panicked" in data or b"Kernel panic" in data:
