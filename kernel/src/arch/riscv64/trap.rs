@@ -533,26 +533,6 @@ fn handle_illegal_instruction(regs: &mut PtRegs) {
                                                          instr16,
                                                          regs.status & SR_FS
                                                      );
-                                                     // SIGILL-FORENSIC (gnome-sigill): when userspace manages to jump
-                                                     // into a garbage/data page, the halfword alone is not enough —
-                                                     // print WHICH mapping swallowed epc, the page's PTE, a hexdump of
-                                                     // the page around epc, and the full VMA table so the layout of the
-                                                     // dying process is recoverable from the console alone.
-                                                     //
-                                                     // Serial-cleanliness (print-audit lane, 2026-11): one dump is
-                                                     // ~100 lines (~5 KB, tens of ms of polled UART) — "one-shot per
-                                                     // death" was only cheap while deaths were rare. A respawn loop
-                                                     // over a broken binary (the sh-retry family that produced this
-                                                     // probe) paid it per crash. Budget 2 per boot: the first two
-                                                     // deaths carry full attribution, later ones keep the one-liner
-                                                     // above.
-                                                     {
-                                                         static SIGILL_DUMPS: core::sync::atomic::AtomicUsize =
-                                                             core::sync::atomic::AtomicUsize::new(0);
-                                                         if SIGILL_DUMPS.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 2 {
-                                                             sigill_mapping_forensics(pid as usize, epc as usize);
-                                                         }
-                                                     }
                                                  }
 
                                                  if regs.user_mode() {
@@ -561,13 +541,6 @@ fn handle_illegal_instruction(regs: &mut PtRegs) {
 
                                                  // Do NOT advance epc — the task is now ZOMBIE and will not resume
 
-}
-/// SIGILL-FORENSIC (gnome-sigill): console dump of the dying task's VMA
-///
-/// Collected into `arch::arch_floor` (INV-ARCH-TRAP-26): the unsafe floor moved there
-/// verbatim; this safe wrapper keeps the original call path.
-pub(crate) fn sigill_mapping_forensics(pid: usize, epc: usize) {
-    crate::arch::arch_floor::riscv64::trap::sigill_mapping_forensics(pid, epc)
 }
 /// Handle breakpoint
 ///
