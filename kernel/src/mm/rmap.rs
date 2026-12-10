@@ -255,11 +255,20 @@ pub fn page_record_mapping(page: &Page, mm_ptr: usize, vaddr: usize) {
     }
 
     // TRIPWIRE (heapstress/gnome-shell corruption hunt): a SECOND mapping
-    // of the same frame into the SAME mm at a different va. In the
-    // anonymous single-mm workloads that reproduce the heap corruption
-    // this never happens legitimately — it means the frame was handed to
-    // two faults (allocator double-handout, or freed while still mapped
-    // and reused). Slot 0 carries no mm; only alt slots are checkable.
+    // of the same frame into the SAME mm at a different va, on a PRIVATE
+    // anonymous page. In the anonymous single-mm workloads that reproduce
+    // the heap corruption this never happens legitimately — it means the
+    // frame was handed to two faults (allocator double-handout, or freed
+    // while still mapped and reused). Slot 0 carries no mm; only alt
+    // slots are checkable.
+    //
+    // SwapBacked is the private-anonymous marker at this call site (the
+    // anon fault arm sets it, the SharedMemory arm does not): the same mm
+    // legitimately maps a SHARED page at two addresses — mmap the same
+    // memfd twice (libffi's closure double-map does exactly that, and
+    // checks the two views alias) — so an unfiltered tripwire fires ~20
+    // times per OH boot on shmem pages with mapcount in the dozens. Only
+    // a private page's same-mm double map is the corruption signature.
     {
         static DMAP_N: core::sync::atomic::AtomicUsize =
             core::sync::atomic::AtomicUsize::new(0);
@@ -269,7 +278,10 @@ pub fn page_record_mapping(page: &Page, mm_ptr: usize, vaddr: usize) {
                 same_mm = true;
             }
         });
-        if same_mm && DMAP_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 40 {
+        if same_mm
+            && page.test_flag(super::page_desc::PageFlag::SwapBacked)
+            && DMAP_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 40
+        {
             crate::pr_err!(
                 "FRAME-DOUBLE-MM page={:#x} slot0_vpn={} new_vpn={} mm={:#x} pid={} mapcount={}",
                 page as *const _ as usize,
