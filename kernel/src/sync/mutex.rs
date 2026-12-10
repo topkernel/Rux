@@ -70,23 +70,6 @@
 use crate::process::wait::WaitQueueHead;
 use crate::sync::spinlock::Spinlock;
 
-/// R77-style stall tripwire support: is the recorded owner still a live
-/// task? (pid-hash lookup; the stall tripwire only fires while the owner
-/// lives — a DEAD owner means the lock leaked with its holder unless
-/// release_if_owner ran.)
-fn locked_owner_alive_wait(owner: &u32) -> bool {
-    if *owner == 0 {
-        return false;
-    }
-    let t = crate::process::pid_hash::pid_hash_lookup_pinned(*owner);
-    if t.is_null() {
-        return false;
-    }
-    let alive = !crate::sched::edges::task_shared(t).state().is_dead();
-    crate::process::task::Task::task_put(t);
-    alive
-}
-
 struct SleepMutexState {
     locked: bool,
     owner: u32,
@@ -162,11 +145,6 @@ impl SleepMutex {
     /// self-heal that bounds any residual gate pathology at a few
     /// seconds of extra wait instead of an unbounded wedge.
     const ANTI_STARVE_JIFFIES: u64 = crate::config::KERNEL_HZ as u64 * 5;
-
-    /// R84: stall tripwire threshold on the WAITER's own queue age.
-    /// Normal parking lasts milliseconds; 3 s queued means the handoff
-    /// is not reaching this waiter.
-    const STALL_WAITER_JIFFIES: u64 = crate::config::KERNEL_HZ as u64 * 3;
 
     /// A waiter parked longer than this may take a free lock at the
     /// registration re-check even with other waiters queued: bounded-
@@ -655,71 +633,6 @@ impl SleepMutex {
             // critical section; lock_killable() parks TASK_KILLABLE — see
             // the prepare_to_wait note above).
             //
-            // R77 wedge-hunt tripwire: a holder that never releases
-            // (killed synchronously inside the critical section — RAII
-            // never runs through do_exit) shows up as held growing. R84:
-            // a WAITER parked/retrying for many seconds while holders
-            // cycle (held ~0) is the starvation shape the fairness gate
-            // exists to kill. R85: the stranded-LOCK-FREE shape (owner=0,
-            // waiters stuck, dropped handoff) is reported too — the b148
-            // silent crawl printed nothing while the whole cohort sat in
-            // D-state against a free lock. Rate-limited to one line per
-            // 10 s.
-            {
-                let now = crate::drivers::timer::get_jiffies();
-                let (owner, depth, held, nwaiters, locked) = {
-                    let st = self.state.lock();
-                    (
-                        st.owner,
-                        st.depth,
-                        now.saturating_sub(st.acquired_at),
-                        st.waiters,
-                        st.locked,
-                    )
-                };
-                let waited = now.wrapping_sub(first_park);
-                let stranded_free = !locked && nwaiters > 0 && waited >= Self::STALL_WAITER_JIFFIES;
-                if (waited >= Self::STALL_WAITER_JIFFIES
-                    || held >= crate::config::KERNEL_HZ as u64 * 10)
-                    && (stranded_free || locked_owner_alive_wait(&owner))
-                {
-                    static LAST_WAIT_REPORT: core::sync::atomic::AtomicU64 =
-                        core::sync::atomic::AtomicU64::new(0);
-                    let last = LAST_WAIT_REPORT.load(core::sync::atomic::Ordering::Relaxed);
-                    if now.wrapping_sub(last) >= crate::config::KERNEL_HZ as u64 * 10
-                        && LAST_WAIT_REPORT
-                            .compare_exchange(
-                                last,
-                                now,
-                                core::sync::atomic::Ordering::Relaxed,
-                                core::sync::atomic::Ordering::Relaxed,
-                            )
-                            .is_ok()
-                    {
-                        let cur_pid = crate::process::current_pid();
-                        if stranded_free {
-                            crate::pr_err!(
-                                "{}-STALL-FREE waiter={} owner=none waiters={} waited={}j (dropped handoff / stuck count)",
-                                self.name,
-                                cur_pid,
-                                nwaiters,
-                                waited
-                            );
-                        } else {
-                            crate::pr_err!(
-                                "{}-STALL waiter={} holder={} depth={} held={}j waiters={} waited={}j",
-                                self.name,
-                                cur_pid,
-                                owner,
-                                depth,
-                                held,
-                                nwaiters,
-                                waited
-                            );
-                        }
-                    }
-                }
-            }
             // R85: arm the anti-starve self-wake. schedule() below blocks
             // until SOMETHING wakes us; when the handoff was dropped (the
             // empty-queue release) or our token is stolen, that someone
