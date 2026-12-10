@@ -5759,3 +5759,41 @@ forensics must start its serial reader first.
    (present before this round, independent of the layout).
 3. ldconfig, a static-PIE binary, faults in its TLS bootstrap
    (independent of the layout).
+
+## Stale read-only leaf round (2026-12-10): a helper heap write hit a
+## read-only PTE whose VMA still said rw (port-fixes lane)
+
+The gstreamer plugin-scanner helper died on its first heap store every
+GNOME session: `Permission denied` page fault, cr2 in an anonymous
+mapping whose VMA read `rw`, leaf PTE `Present|User|Accessed|Dirty|RO`
+with no COW marker — the VMA and the page table disagreed, and the
+fault handler sided with the PTE (`PermissionDenied`) instead of the
+VMA. The reference re-presents the leaf with the VMA's permissions in
+this case (`handle_pte_fault` -> `do_wp_page` / `wp_page_reuse`).
+Reproduction: any uid=1000 process spawning the scanner helper with a
+cleared registry cache (`GST_REGISTRY_FORK=yes gst-launch ...`) faults
+on the first store; the same command as root never faults (different
+heap layout). gdb itself faults the same way under uid=1000, which
+also blocked the usual live-debugging route — the fix plus the new
+VMA/PTE fault report were used instead.
+
+Fix (arch/unsafe.rs, x86_64 `handle_mm_fault` already-mapped arm): a
+store fault on a leaf without the write bit, where the covering VMA is
+writable and private, restores the write bit from the VMA (`wp_page_reuse`
+parity), flushes, and retries — instead of killing the task. The USEGV
+report now also prints the faulting leaf PTE and the covering VMA line
+(the riscv64 fault path already printed the VMA).
+
+Boot evidence: with the fix, the GNOME session reaches the welcome
+wizard on the Ubuntu 24.04 desktop with zero `USEGV` reports from
+`gst-plugin-scanner` (the unfixed kernel faults on the same session
+every time); `gst-inspect-1.0` lists 114 plugins / 609 features; the
+scanner helper spawned by `gst-launch` exits rc=0 as uid=1000.
+
+**Leftovers.** The trigger that originally stripped the write bit is
+still unidentified (a protection change that dropped W and the COW
+marker without the VMA following — the stale state is recreated each
+session before the first store). The restore makes the fault benign,
+but finding and fixing the writer is the real closure; the new
+`segv leaf pte` print gives every future occurrence the evidence for
+free.

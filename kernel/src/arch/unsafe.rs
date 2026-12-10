@@ -8663,6 +8663,7 @@ pub mod riscv64 {
                             }
                             return MmFaultResult::Handled;
                         }
+
                     }
 
                     return MmFaultResult::PermissionDenied;
@@ -13626,6 +13627,46 @@ pub mod x86_64 {
                     "USEGV pid={} comm='{}' rip={:#x} cr2={:#x} rsp={:#x}",
                     pid, comm, regs.rip, fault_addr, regs.rsp
                 );
+                // The mapping that holds the fault address, with its
+                // permissions — a "Permission denied" fault is a write to a
+                // read-only mapping, and the VMA line says which one
+                // (gst-plugin-scanner, 2026-12-10). Same report the riscv64
+                // page-fault path prints.
+                if let Some(t) = crate::sched::current().and_then(|t| t.address_space()) {
+                    let root = t.root_ppn();
+                    let root_ppn = crate::sched::current()
+                        .and_then(|t| t.address_space())
+                        .map(|a| a.root_ppn())
+                        .unwrap_or(0);
+                    match crate::arch::x86_64::mm::page_fault::read_pte_raw(
+                        root_ppn,
+                        crate::arch::x86_64::mm::memory_layout::VirtAddr::new(fault_addr),
+                    ) {
+                        Some(e) => crate::pr_err!("  segv leaf pte: {:#x}", e),
+                        None => crate::pr_err!("  segv leaf pte: walk-failed"),
+                    }
+                }
+                if let Some(aspace) = crate::sched::current()
+                    .and_then(|t| t.address_space())
+                {
+                    let vma = aspace.find_vma(crate::mm::page::VirtAddr::new(fault_addr as usize));
+                    if let Some(v) = vma {
+                        let perms = {
+                            let f = v.flags();
+                            let mut st = alloc::string::String::new();
+                            if f.contains(crate::mm::vma::VmaFlags::READ) { st.push('r'); }
+                            if f.contains(crate::mm::vma::VmaFlags::WRITE) { st.push('w'); }
+                            if f.contains(crate::mm::vma::VmaFlags::EXEC) { st.push('x'); }
+                            st
+                        };
+                        crate::pr_err!(
+                            "  segv vma [{:#x}-{:#x}] {} file-anon origin={:?}",
+                            v.start().as_usize(), v.end().as_usize(), perms, v.origin()
+                        );
+                    } else {
+                        crate::pr_err!("  segv vma[{:#x}]: unmapped", fault_addr);
+                    }
+                }
             }
             crate::debug::oops::die_lock_exit();
         }
@@ -18024,6 +18065,47 @@ irq_exit_maybe_preempt_kernel(regs_ref);
                                 crate::arch::cpu::invlpg(fault_addr.bits());
                             
                             return MmFaultResult::Handled;
+                        }
+
+                        // R-SEGV-STALE-RO (gst-plugin-scanner, 2026-12-10): a leaf
+                        // that lost its write bit while the covering VMA still
+                        // grants write (a stale protection change left the PTE
+                        // read-only with no COW marker) is NOT a user error. The
+                        // reference re-presents the leaf with the VMA's
+                        // permissions here (handle_pte_fault -> do_wp_page /
+                        // wp_page_reuse). Without this, the first store of the
+                        // gstreamer plugin-scanner helper at its heap header
+                        // killed the process and every GNOME session popped the
+                        // crash dialog (uid=1000 only; root never hit the
+                        // layout).
+                        if is_write && !is_exec {
+                            let vma_mgr = addr_space.vma_read();
+                            let vma_ok = vma_mgr
+                                .find(page_virt_addr)
+                                .map(|v| v.flags().is_writable() && !v.flags().is_shared())
+                                .unwrap_or(false);
+                            drop(vma_mgr);
+                            if vma_ok {
+                                if let Some(old) =
+                                    crate::arch::x86_64::mm::page_fault::read_pte_raw(
+                                        root_ppn,
+                                        fault_addr,
+                                    )
+                                {
+                                    let new_bits = (old
+                                        & !(crate::arch::x86_64::mm::mm_ops::cow_flags::COW))
+                                        | PageTableEntry::W
+                                        | PageTableEntry::A
+                                        | PageTableEntry::D;
+                                    crate::arch::x86_64::mm::page_fault::write_pte_raw(
+                                        root_ppn,
+                                        fault_addr,
+                                        new_bits,
+                                    );
+                                    crate::arch::cpu::invlpg(fault_addr.bits());
+                                    return MmFaultResult::Handled;
+                                }
+                            }
                         }
                     }
 
