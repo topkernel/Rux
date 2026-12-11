@@ -1657,65 +1657,6 @@ impl BinderTxn {
     }
 }
 
-/// Per-thread transition history (sc74 wedge forensics): the observed death
-/// loop ends in a state — server thread parked in the blocking read owing a
-/// reply, own todo empty, no nested txn anywhere in the world — that no
-/// single-threaded execution of this driver plus OH libipc can produce. The
-/// ring records the last BHIST state transitions under WORLD so the next
-/// stall dump names the exact step that never happened (or shows a
-/// transition sequence only corruption can produce).
-#[derive(Clone, Copy)]
-pub struct BinderEv {
-    pub j: u32,
-    pub ev: u8,
-    pub a: u32,
-    pub b: u32,
-}
-
-pub const BHIST: usize = 24;
-
-pub const EV_TXN_SENT: u8 = 1;
-pub const EV_TXN_TQUEUED: u8 = 2;
-pub const EV_TXN_PQUEUED: u8 = 3;
-pub const EV_TXN_PARKED_ASYNC: u8 = 4;
-pub const EV_REPLY_POP: u8 = 5;
-pub const EV_REPLY_PUSHED: u8 = 6;
-pub const EV_REPLY_GONE: u8 = 7;
-pub const EV_TXN_RECV: u8 = 8;
-pub const EV_REPLY_RECV: u8 = 9;
-pub const EV_TC_RECV: u8 = 10;
-pub const EV_ERR_RECV: u8 = 11;
-pub const EV_PARK: u8 = 12;
-pub const EV_WAKE_RET: u8 = 13;
-pub const EV_BWR: u8 = 14;
-pub const EV_REAP: u8 = 15;
-pub const EV_DEAD_REPLY: u8 = 16;
-pub const EV_REKICK: u8 = 17;
-pub const EV_TXN_RECV_END: u8 = 18;
-
-pub fn ev_name(ev: u8) -> &'static str {
-    match ev {
-        EV_TXN_SENT => "TXN_SENT",
-        EV_TXN_TQUEUED => "TXN_TQUEUED",
-        EV_TXN_PQUEUED => "TXN_PQUEUED",
-        EV_TXN_PARKED_ASYNC => "PARKED_ASYNC",
-        EV_REPLY_POP => "REPLY_POP",
-        EV_REPLY_PUSHED => "REPLY_PUSHED",
-        EV_REPLY_GONE => "REPLY_GONE",
-        EV_TXN_RECV => "TXN_RECV",
-        EV_REPLY_RECV => "REPLY_RECV",
-        EV_TC_RECV => "TC_RECV",
-        EV_ERR_RECV => "ERR_RECV",
-        EV_PARK => "PARK",
-        EV_WAKE_RET => "WAKE_RET",
-        EV_BWR => "BWR",
-        EV_REAP => "REAP",
-        EV_DEAD_REPLY => "DEAD_REPLY",
-        EV_REKICK => "REKICK",
-        EV_TXN_RECV_END => "TXN_RECV_END",
-        _ => "?",
-    }
-}
 
 struct ThreadState {
     looper: u32,
@@ -1771,9 +1712,6 @@ struct ThreadState {
     /// loop condition).
     err_staged: bool,
     err_is_write: bool,
-    /// Transition ring (sc74 forensics); written under WORLD only.
-    hist: [BinderEv; BHIST],
-    hcur: usize,
     /// Live BWR ioctl shadow (r41v6): (write_size, write_consumed,
     /// read_size, first pending write cmd) of the binder_write_read this
     /// thread is currently executing — recorded at ioctl entry, consumed
@@ -1810,26 +1748,6 @@ pub(super) struct BinderThread {
     /// wait-return->staging (the read path itself — WORLD acquire and
     /// drain). Relaxed atomic; diagnostic only.
     read_wake_ns: core::sync::atomic::AtomicU64,
-    /// One stall report per wait episode (avoids per-scan spam).
-    stall_reported: core::sync::atomic::AtomicBool,
-    /// One REKICK hist record per wait episode (the re-kick itself still
-    /// runs every scan; only the ring entry is gated so the forensics
-    /// history is not flooded by heal noise).
-    rekicked: core::sync::atomic::AtomicBool,
-    /// Kicks issued in the current wait episode — >= 2 means the thread is
-    /// still parked in the SAME read wait one scan after a kick. That is
-    /// usually the benign idle-reader re-park (the kick ran it; no work was
-    /// readable, so the wait_event loop slept again — see wrl_last_exec_ns
-    /// for the discriminator), NOT by itself a wake→run leak; the scheduler
-    /// view is dumped then (WAKE-RUN-LEAK line) with the exec-delta shape.
-    rekick_count: core::sync::atomic::AtomicU32,
-    /// sc252/sc253 attribution (leg 19): outcome counters for this
-    /// thread's OWN wait-queue kicks, read by the WAKE-RUN-LEAK dump —
-    /// wok>=1 with the task still parked means the wake linked the task
-    /// and the PICK side never ran it; wno-only means every kick was
-    /// silently refused (the R82 DL-ENQ-DEFERRED / R80-phantom families).
-    kick_wake_ok: core::sync::atomic::AtomicU32,
-    kick_wake_refused: core::sync::atomic::AtomicU32,
     /// wrl-class lane: exec_ns the WAKE-RUN-LEAK print last sampled for
     /// this thread (per wait episode, reset with the kick counters). The
     /// census row's exec delta between scans separates the dominant
@@ -1850,11 +1768,6 @@ impl BinderThread {
             wait: WaitQueueHead::new(),
             read_wait_since: core::sync::atomic::AtomicU64::new(0),
             read_wake_ns: core::sync::atomic::AtomicU64::new(0),
-            stall_reported: core::sync::atomic::AtomicBool::new(false),
-            rekicked: core::sync::atomic::AtomicBool::new(false),
-            rekick_count: core::sync::atomic::AtomicU32::new(0),
-            kick_wake_ok: core::sync::atomic::AtomicU32::new(0),
-            kick_wake_refused: core::sync::atomic::AtomicU32::new(0),
             wrl_last_exec_ns: core::sync::atomic::AtomicU64::new(0),
             st: core::cell::UnsafeCell::new(ThreadState {
                 looper: 0,
@@ -1868,8 +1781,6 @@ impl BinderThread {
                 sender_pid_nr: 0,
                 err_staged: false,
                 err_is_write: false,
-                hist: [BinderEv { j: 0, ev: 0, a: 0, b: 0 }; BHIST],
-                hcur: 0,
                 live_bwr: None,
             }),
         }
@@ -1883,13 +1794,6 @@ impl BinderThread {
         crate::ipc::edges::cell_mut(&self.st)
     }
 
-    /// Append one transition to the ring. INV-BINDER-HELD: token proof.
-    fn hist(&self, _held: &World, ev: u8, a: u32, b: u32) {
-        let th = self.st(_held);
-        let j = crate::drivers::timer::get_jiffies() as u32;
-        th.hist[th.hcur] = BinderEv { j, ev, a, b };
-        th.hcur = (th.hcur + 1) % BHIST;
-    }
 }
 
 struct ProcInner {
@@ -2355,11 +2259,6 @@ fn wake_thread_hint(t: &BinderThread, sync: bool) {
     // clear-and-continue). 0 therefore means "no entry transitioned":
     // either the queue is empty (the thread parks elsewhere — a futex)
     // or every attempt was refused.
-    if n > 0 {
-        t.kick_wake_ok.fetch_add(n as u32, core::sync::atomic::Ordering::Relaxed);
-    } else {
-        t.kick_wake_refused.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    }
     // 118th kick forensics (rate-limited): the queue's TRUE state at the
 }
 
@@ -2404,7 +2303,6 @@ fn post_txn_to_child_thread(
     th.todo.push_back(Work::Transaction(txn.clone()));
     th.process_todo = true;
     let tid = t.tid;
-    t.hist(world, EV_TXN_TQUEUED, txn.id as u32, tid);
     Some(t)
 }
 
@@ -2628,7 +2526,6 @@ fn deliver_txn_to_selected_thread(
     th.todo.push_back(Work::Transaction(txn.clone()));
     th.process_todo = true;
     let tid = t.tid;
-    t.hist(world, EV_TXN_TQUEUED, txn.id as u32, tid);
     Some(t)
 }
 
@@ -3119,7 +3016,6 @@ fn dead_reply_to_sender(
             // the same (binder_send_failed_reply) and pops the stack
             // entry regardless, so the call resolves exactly once.
             stage_thread_error(world, &ft, BR_DEAD_REPLY, false, fp.pid);
-            ft.hist(world, EV_DEAD_REPLY, txn.id as u32, ftid);
             // Exact-thread wake, same as the BC_REPLY path: the proc-wide
             // pick-one wake (wake_proc_one) only selects threads with an
             // EMPTY todo, so a thread carrying this ReturnError would
@@ -3177,7 +3073,6 @@ fn send_failed_reply(
     let th = thread.st(world);
     th.todo.push_back(Work::TransactionComplete);
     th.process_todo = true;
-    thread.hist(world, EV_ERR_RECV, err, in_reply_to.id as u32);
     // Originator: pop + error + exact-thread wake.
     if let (Some(fp), Some(ftid)) = (in_reply_to.from_proc.clone(), in_reply_to.from_tid) {
         if let Some(ft) = pm(world, &fp).im(world).threads.iter().find(|x| x.tid == ftid).cloned() {
@@ -3186,7 +3081,6 @@ fn send_failed_reply(
             // Single-slot parity (see stage_thread_error): at most one
             // unconsumed error per thread; a second is dropped.
             stage_thread_error(world, &ft, err, false, fp.pid);
-            ft.hist(world, EV_DEAD_REPLY, in_reply_to.id as u32, ftid);
             // oh-launch round 4 (fh4): DEFERRED to the WORLD release
             // (wake_q discipline — under-WORLD direct wakes were the
             // 2 s+ holder's sampled site).
@@ -5325,46 +5219,6 @@ fn outstanding_from_tid(world: &World, pid: u32, tid: u32) -> alloc::string::Str
     found
 }
 
-/// One line of the transition ring (sc74 forensics). sc89: the ring is
-/// SNAPSHOTTED under WORLD into a fixed array; formatting + printing
-/// happen after the guard drops.
-/// INV-BINDER-HELD (unsafe-slim r3): un-signed; token-checked accessors.
-fn hist_snapshot(
-    world: &World,
-    t: &Arc<BinderThread>,
-) -> [(u8, u32, u32, u32); BHIST] {
-    let th = t.st(world);
-    let mut ring = [(0u8, 0u32, 0u32, 0u32); BHIST];
-    for k in 0..BHIST {
-        let idx = (th.hcur + k) % BHIST;
-        let e = &th.hist[idx];
-        ring[k] = (e.ev, e.a, e.b, e.j);
-    }
-    ring
-}
-
-/// Format a snapshot taken by hist_snapshot. No binder state touched.
-fn hist_line_of(tid: u32, ring: &[(u8, u32, u32, u32); BHIST]) -> alloc::string::String {
-    use core::fmt::Write;
-    // ONE printk call with embedded newlines every 4 entries — separate
-    // continuation prints were spliced by concurrent console traffic at
-    // exactly the decisive ring tail (sc77: "REPLY_P|binder-stall:").
-    let mut s = alloc::string::String::new();
-    let _ = write!(s, "  hist tid {} ({} events):", tid, ring.iter().filter(|e| e.0 != 0).count());
-    let mut n = 0;
-    for &(ev, a, b, j) in ring.iter() {
-        if ev == 0 {
-            continue;
-        }
-        let _ = write!(s, " {}({},{})@{}", ev_name(ev), a, b, j);
-        n += 1;
-        if n % 4 == 0 {
-            let _ = writeln!(s);
-        }
-    }
-    s
-}
-
 /// sc77: for a SERVER-OWING holder parked in the binder read with NO
 /// outstanding nested txn (the "impossible shape" — OH libipc cannot
 /// legally park there), snapshot the USER stack at the park: the entry
@@ -5513,486 +5367,6 @@ fn thread_census_of(t: &Arc<BinderThread>) -> alloc::string::String {
         t.tid, total, woken, state, verdict
     );
     s
-}
-
-pub fn stall_report() {
-    const STALL_SECS: u64 = 120;
-    /// Re-kick threshold (heal): any binder reader parked longer than this
-    /// gets an idempotent wake — if the wedge is a lost wake anywhere in
-    /// the chain, the re-kick unwedges it; a legitimately-parked thread
-    /// just re-checks its condition and re-parks. OH's own retry ladder
-    /// runs 40 s timeouts, so a 15 s re-kick keeps chains alive without
-    /// spamming healthy 1-3 s waits.
-    const REKICK_SECS: u64 = 15;
-    let now = crate::drivers::timer::get_jiffies();
-    let hz = crate::config::KERNEL_HZ as u64;
-    if hz == 0 {
-        return;
-    }
-    let mut dump_owners: Vec<Arc<BinderProc>> = Vec::new();
-    // Threads to re-kick after WORLD is released (heal + forensics event).
-    let mut rekick: Vec<Arc<BinderThread>> = Vec::new();
-    // Procs with pending todo: re-run the pick-one wake (heals a txn that
-    // sits on a proc todo because its wake was consumed in vain).
-    let mut retodo: Vec<Arc<BinderProc>> = Vec::new();
-    // sc89: EVERYTHING slow — console output, page-table walks (user park
-    // stacks, holder forensics), futex-graph walks — moved OUT of the
-    // WORLD guard. sc82 measured the old WORLD-held dump at ~500 ms with
-    // irqs off (SpinlockIrqGuard<World> drop); khungtaskd died to the
-    // watchdog/softlockup side effects and the freeze scanner stopped
-    // scanning. Under the guard we now only FORMAT text (fast, no I/O)
-    // and snapshot POD; the one pr_warn at the end flushes it all with
-    // interrupts on.
-    let mut out = alloc::string::String::new();
-    // Impossible-shape threads: user-stack dumps AFTER the guard.
-    let mut late_parkdumps: Vec<Arc<BinderThread>> = Vec::new();
-    // Owner pids for the deferred futex-waiter graph walk.
-    let mut late_futex_graph: Vec<u32> = Vec::new();
-    // Per-owner thread list with pre-formatted lines + hist snapshots,
-    // built under the guard, printed after.
-    struct OwnerDump {
-        pid: u32,
-        name: alloc::string::String,
-        todo_depth: usize,
-        lines: Vec<(alloc::string::String, bool)>, // (stall line, stack non-empty)
-        hists: Vec<Option<[(u8, u32, u32, u32); BHIST]>>,
-        threads: Vec<Arc<BinderThread>>, // for deferred holder forensics
-    }
-    let mut owner_dumps: Vec<OwnerDump> = Vec::new();
-    let mut retire_wakes: Vec<Arc<BinderProc>> = Vec::new();
-    // leg-32B: child threads that received a retired-slot handoff txn —
-    // woken in the heal block below, outside WORLD.
-    let mut retire_wake_ths: Vec<Arc<BinderThread>> = Vec::new();
-    {
-        let w = world_lock();
-        // (unsafe-slim r3) un-signed: the traversal is pure safe code now —
-        // every raw deref rides the token-checked accessors (pm/im/st/hist,
-        // INV-BINDER-HELD), the task lookups are process::find_task_by_pid,
-        // and the phase-2 census cells carry their own audited spans.
-        {
-            let world = match w.as_ref() {
-                Some(world) => world,
-                None => return,
-            };
-            // Leg-19: the enq_j silence rule (leg-17's banked design) —
-            // retire undelivered transactions whose receivers have been
-            // silent past any plausible retry ladder. Frees the dominant
-            // floor population (parked oneways, pick_j==0) and unstacks
-            // the senders of parked sync calls.
-            let (retired, mut rw, mut rth) = sweep_silent_txns(world);
-            retire_wakes.append(&mut rw);
-            retire_wake_ths.append(&mut rth);
-            if retired > 0 {
-                let _ = writeln!(
-                    out,
-                    "binder-stall: SILENT-TXN-RETIRE retired {} txn(s) this scan",
-                    retired
-                );
-            }
-            for p in &world.procs {
-                let proc = pm(world, p);
-                if !proc.im(world).todo.is_empty() {
-                    retodo.push(p.clone());
-                }
-                for t in &proc.im(world).threads {
-                    let since = t.read_wait_since.load(core::sync::atomic::Ordering::Acquire);
-                    if since == 0 {
-                        continue;
-                    }
-                    let age = now.saturating_sub(since);
-                    if age >= REKICK_SECS * hz {
-                        if !t.rekicked.swap(true, core::sync::atomic::Ordering::AcqRel) {
-                            t.hist(world, EV_REKICK, (age / hz) as u32, 0);
-                        }
-                        let kicks = t.rekick_count.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
-                        if kicks >= 1 {
-                            // A previous kick failed to run this task within
-                            // a full scan interval — wake→run leak (sc76:
-                            // REKICK@6007 ignored for 230 s on a healthy
-                            // idle worker; the WAKE-STRANDED family). Dump
-                            // the task's scheduler view: linked? on_cpu?
-                            // pick_state? — names which stage ate the wake.
-                            let task = crate::process::find_task_by_pid(t.tid);
-                            let task_raw = task
-                                .as_deref()
-                                .map(|tk| {
-                                    tk as *const crate::process::task::Task
-                                        as *mut crate::process::task::Task
-                                })
-                                .unwrap_or(core::ptr::null_mut());
-                            if !task_raw.is_null() {
-                                let tk = task.as_deref().expect("task_raw non-null");
-                                let linked = match crate::sched::sched::grq_diag_cfs_linked(task_raw) {
-                                    Some(b) => {
-                                        if b { "1" } else { "0" }
-                                    }
-                                    None => "n/a",
-                                };
-                                use core::fmt::Write;
-                                // sc99: the leak persists through kicks —
-                                // name WHICH cpu slot (if any) still owns the
-                                // task (the wake_up_enqueue curr_on scan) and
-                                // each CPU's idle bit: a LYING BUSY slot
-                                // refuses every wake silently (R56c heals
-                                // only idle-marked slots) and only the idle
-                                // loop's harvester could steal it — a CPU
-                                // that never idles strands the task forever.
-                                let mut slots = alloc::string::String::from(" slots=");
-                                for (pid, idle, cur) in
-                                    crate::sched::sched::grq_diag_cpu_currents().iter()
-                                {
-                                    if *pid == u32::MAX {
-                                        continue;
-                                    }
-                                    let _ = write!(
-                                        slots,
-                                        "[pid{}{}{}]",
-                                        pid,
-                                        if *idle { "/idle" } else { "" },
-                                        if *cur == task_raw { "/OWNER" } else { "" },
-                                    );
-                                }
-                                // Leg-19 attribution: policy/on_rq/dl + the
-                                // kick outcome counters — decider between
-                                // "wake linked it, pick never ran it"
-                                // (wok>=1, on_rq=1) and "wake silently
-                                // refused" (wno-only — R82 DL defer or an
-                                // empty queue: the thread parks on a
-                                // futex, not on the binder waitqueue).
-                                let pol = tk.policy() as u8;
-                                let onrq = match tk.policy() {
-                                    crate::process::task::SchedPolicy::Fifo
-                                    | crate::process::task::SchedPolicy::Rr => {
-                                        tk.rt_entity().is_on_rq()
-                                    }
-                                    crate::process::task::SchedPolicy::Deadline => {
-                                        tk.dl_entity().is_on_rq()
-                                    }
-                                    _ => tk.sched_entity().is_on_rq(),
-                                };
-                                let dlthr = tk
-                                    .dl_entity()
-                                    .dl_throttled
-                                    .load(core::sync::atomic::Ordering::Acquire);
-                                // 118th: name the victim (the census lines
-                                // were anonymous tids — the pk=1 monopolist
-                                // and the stranded readers both need comms).
-                                let comm_bytes = tk.comm();
-                                let comm_len = comm_bytes.iter().position(|&b| b == 0).unwrap_or(16);
-                                let comm = core::str::from_utf8(&comm_bytes[..comm_len]).unwrap_or("?");
-                                // wrl-class: adjudicate the row against the
-                                // previous census sample of the SAME wait
-                                // episode. exec advanced => every kick ran
-                                // the task (benign re-park of an idle
-                                // reader); exec frozen with kicks >= 2 =>
-                                // the true wake->run leak this line was
-                                // built for. Caveats: (a) find_task_by_pid
-                                // may return a RECYCLED task after the
-                                // original exited mid-episode (exec jumps
-                                // wildly, dx saturates to 0) — treat wild
-                                // drops as re-park-class noise, follow-up
-                                // rows self-correct; (b) RT policies keep
-                                // no CFS exec accounting (SchedRtEntity has
-                                // no runtime field), so exec_ns reads 0
-                                // forever — no adjudication possible.
-                                let rt_policy = matches!(
-                                    tk.policy(),
-                                    crate::process::task::SchedPolicy::Fifo
-                                        | crate::process::task::SchedPolicy::Rr
-                                        | crate::process::task::SchedPolicy::Deadline
-                                );
-                                let exec_now = tk
-                                    .sched_entity()
-                                    .sum_exec_runtime
-                                    .load(core::sync::atomic::Ordering::Relaxed);
-                                let exec_prev = t
-                                    .wrl_last_exec_ns
-                                    .swap(exec_now, core::sync::atomic::Ordering::Relaxed);
-                                let exec_dx = exec_now.saturating_sub(exec_prev);
-                                let shape = if rt_policy {
-                                    "rt-n/a"
-                                } else if exec_prev != 0 && exec_dx == 0 {
-                                    "never-ran"
-                                } else {
-                                    "re-park"
-                                };
-                                let _ = writeln!(
-                                    out,
-                                    "binder-stall: WAKE-RUN-LEAK tid {} ({}) kicked {}x age {}s state={:#x} cfs_linked={} on_cpu={} pick_state={} cpu={} pol={} on_rq={} dl_thr={} wok={} wno={} exec_ns={} exec_dx_ns={} shape={}",
-                                    t.tid,
-                                    comm,
-                                    kicks + 1,
-                                    age / hz,
-                                    tk.state().bits(),
-                                    linked,
-                                    tk.on_cpu(),
-                                    tk.pick_state(),
-                                    tk.ti_cpu(),
-                                    pol,
-                                    onrq,
-                                    if dlthr { 1 } else { 0 },
-                                    t.kick_wake_ok.load(core::sync::atomic::Ordering::Relaxed),
-                                    t.kick_wake_refused.load(core::sync::atomic::Ordering::Relaxed),
-                                    exec_now,
-                                    exec_dx,
-                                    shape,
-                                );
-                                let _ = writeln!(out, "binder-stall:{}", slots);
-                                // Watch this victim from now on — the ring
-                                // retains its events between censuses.
-                                // Wakewatch tail: which scheduler stage last
-                                // touched the victim and when (W wake-ok,
-                                // L link, P unlink-pick, S unlink-sched,
-                                // D unlink-deq, K pick-publish, A affirm,
-                                // R refused; @jiffies-ago).
-                                // WW-PROBE: re-issue the wake RIGHT HERE and
-                                // read back linkage+state in the same breath.
-                                // If wake_up_process returns true while
-                                // linked stays 0, the enqueue lied; if it
-                                // links and the NEXT census still shows
-                                // unlinked+never-run, something unlinked a
-                                // parked task without running it.
-                                let pre_linked = crate::sched::sched::grq_diag_cfs_linked(task_raw);
-                                let probe_ret = crate::sched::wake_up_process(task_raw);
-                                let post_linked = crate::sched::sched::grq_diag_cfs_linked(task_raw);
-                                let post_state = tk.state();
-                                let _ = writeln!(
-                                    out,
-                                    "binder-stall:  WW-PROBE ret={} linked {}->{} state={:#x}",
-                                    probe_ret,
-                                    match pre_linked {
-                                        Some(true) => "1",
-                                        Some(false) => "0",
-                                        None => "?",
-                                    },
-                                    match post_linked {
-                                        Some(true) => "1",
-                                        Some(false) => "0",
-                                        None => "?",
-                                    },
-                                    post_state.bits(),
-                                );
-                            }
-                        }
-                        rekick.push(t.clone());
-                    }
-                    if age < STALL_SECS * hz {
-                        continue;
-                    }
-                    if t.stall_reported.swap(true, core::sync::atomic::Ordering::AcqRel) {
-                        continue;
-                    }
-                    let secs = (age / hz).max(1);
-                    let th = t.st(world);
-                    let pending = th.txn_stack.len();
-                    let owed_by = th.txn_stack.last().map(|txn| txn.to_proc.clone());
-                    let top_txn = th.txn_stack.last().cloned();
-                    use core::fmt::Write;
-                    match (pending, &owed_by) {
-                        (0, _) => {
-                            let _ = writeln!(
-                                out,
-                                "binder-stall: pid {} tid {} waiting {}s for work (no pending txn)",
-                                proc.pid, t.tid, secs
-                            );
-                        }
-                        (n, Some(owner)) => {
-                            // sc74 discriminator: the top txn is either one
-                            // this thread SENT (from_tid == self — classic
-                            // client waiting for its reply) or one it is
-                            // SERVICING (to_tid == self — a server parked in
-                            // read owing a reply, the death-loop terminal
-                            // shape; to_proc == own pid is NOT sufficient to
-                            // tell them apart with same-process IPC).
-                            let shape = match &top_txn {
-                                Some(txn) if txn.to_tid(world) == Some(t.tid) => "SERVER-OWING",
-                                Some(txn) if txn.from_tid == Some(t.tid) => "CLIENT-WAIT",
-                                _ => "CLIENT-WAIT?",
-                            };
-                            let _ = writeln!(
-                                out,
-                                "binder-stall: pid {} tid {} waiting {}s for reply from pid {} ({} txn(s) stacked) {}",
-                                proc.pid, t.tid, secs, owner.pid, n, shape
-                            );
-                            if let Some(txn) = top_txn {
-                                let _ = writeln!(
-                                    out,
-                                    "binder-stall:   top txn{} code {} oneway={} from pid {} tid {} to_tid {}",
-                                    txn.id,
-                                    txn.code,
-                                    txn.flags & TF_ONE_WAY != 0,
-                                    txn.from_proc.as_ref().map(|p| p.pid).unwrap_or(0),
-                                    txn.from_tid.unwrap_or(0),
-                                    txn.to_tid(world).unwrap_or(0)
-                                );
-                            }
-                            // SERVER-OWING: does a nested txn from this
-                            // thread exist anywhere in the world?
-                            if shape == "SERVER-OWING" {
-                                let from = outstanding_from_tid(world, proc.pid, t.tid);
-                                if from.is_empty() {
-                                    let _ = writeln!(
-                                        out,
-                                        "binder-stall:   NO outstanding txn from tid {} — nested call vanished or never sent",
-                                        t.tid
-                                    );
-                                    // sc77: the impossible shape gets a user-stack
-                                    // snapshot — names the OH path that parked.
-                                    // sc89: deferred past the guard (page-walk).
-                                    late_parkdumps.push(t.clone());
-                                } else {
-                                    let _ = writeln!(
-                                        out,
-                                        "binder-stall:   outstanding from tid {}:{}",
-                                        t.tid,
-                                        from
-                                    );
-                                }
-                            }
-                            let _ = writeln!(out, "binder-stall:{}", thread_census_of(t));
-                            let _ = writeln!(out, "binder-stall:{}", hist_line_of(t.tid, &hist_snapshot(world, t)));
-                            if dump_owners.len() < 2 && !dump_owners.iter().any(|o| Arc::ptr_eq(o, owner)) {
-                                dump_owners.push(owner.clone());
-                            }
-                        }
-                        (n, None) => {
-                            let _ = writeln!(
-                                out,
-                                "binder-stall: pid {} tid {} waiting {}s for reply ({} txn(s) stacked)",
-                                proc.pid, t.tid, secs, n
-                            );
-                        }
-                    }
-                }
-            }
-            // Full dump of up to two owing procs: proc todo depth + every
-            // thread's looper/wait/stack/todo state. sc89: lines formatted
-            // and hist rings snapshotted under the guard; census lines,
-            // holder forensics, futex graphs and all printing are deferred.
-            for owner in &dump_owners {
-                if let Some(op) = world.procs.iter().find(|p| Arc::ptr_eq(p, owner)) {
-                    let opm = pm(world, op);
-                    // Name the owing process via its main thread's comm.
-                    let pname = crate::process::find_task_by_pid(op.pid)
-                        .map(|mt| {
-                            let c = mt.comm();
-                            core::str::from_utf8(&c[..])
-                                .unwrap_or("?")
-                                .trim_end_matches('\0')
-                        })
-                        .unwrap_or("?");
-                    let mut od = OwnerDump {
-                        pid: op.pid,
-                        name: alloc::string::String::from(pname),
-                        todo_depth: opm.im(world).todo.len(),
-                        lines: Vec::new(),
-                        hists: Vec::new(),
-                        threads: Vec::new(),
-                    };
-                    for t in &opm.im(world).threads {
-                        let mut line = alloc::string::String::new();
-                        // (unsafe-slim r3) token-checked accessors.
-                        stall_thread_line(world, op, t, &mut line);
-                        let has_stack = !t.st(world).txn_stack.is_empty();
-                        od.hists.push(if has_stack {
-                            Some(hist_snapshot(world, t))
-                        } else {
-                            None
-                        });
-                        od.threads.push(t.clone());
-                        od.lines.push((line, has_stack));
-                    }
-                    late_futex_graph.push(op.pid);
-                    owner_dumps.push(od);
-                }
-            }
-        }
-    }
-    // Heals, outside WORLD (wake_proc_one takes the world lock itself).
-    for t in rekick {
-        wake_thread(&t);
-    }
-    // leg-32B: retired-slot handoff txns delivered to child threads.
-    for t in retire_wake_ths.drain(..) {
-        wake_thread(&t);
-    }
-    for p in retodo {
-        wake_proc_one(&p, 0);
-    }
-    for p in retire_wakes.drain(..) {
-        wake_proc_one(&p, 0);
-    }
-    // ---- sc89: slow forensics + output, all with irqs on, WORLD free ----
-    use core::fmt::Write;
-    for od in &owner_dumps {
-        let _ = writeln!(
-            out,
-            "binder-stall: owing pid {} ('{}') proc todo depth {} threads {}",
-            od.pid,
-            od.name,
-            od.todo_depth,
-            od.lines.len()
-        );
-        for (((line, has_stack), hist), thr) in od
-            .lines
-            .iter()
-            .zip(od.hists.iter())
-            .zip(od.threads.iter())
-        {
-            let _ = writeln!(out, "binder-stall:{}", line);
-            if *has_stack {
-                let _ = writeln!(out, "binder-stall:{}", thread_census_of(thr));
-                if let Some(ring) = hist {
-                    let _ = writeln!(out, "binder-stall:{}", hist_line_of(thr.tid, ring));
-                }
-                { holder_forensics(thr, &mut out) };
-            }
-        }
-    }
-    // sc75: the owing proc's full futex-waiter graph — the
-    // intra-process contention set (each entry: waiting tid,
-    // uaddr, woken). The wedge terminal so far is handlers
-    // blocked on per-thread-stack condvar/mutex words.
-    for pid in late_futex_graph {
-        let fw = crate::sync::futex::waiters_of_tgid(pid);
-        if !fw.is_empty() {
-            let mut s = alloc::string::String::new();
-            for (wpid, uaddr, woken) in fw {
-                let _ = write!(s, " [{}:{:#x} w={}]", wpid, uaddr, woken);
-            }
-            let _ = writeln!(out, "binder-stall: futex waiters of pid {}:", pid);
-            let _ = writeln!(out, "binder-stall:{}", s);
-        }
-    }
-    // Impossible-shape user-stack snapshots: the page-table walks.
-    for t in &late_parkdumps {
-        // SAFETY: no binder state touched (task lookup + mm walk).
-        user_park_stack_dump(t);
-    }
-    // One flush, interrupts on. Chunked: split on the last newline below
-    // ~950 bytes so no single console write stalls the console lock.
-    if !out.is_empty() {
-        let bytes = out.as_bytes();
-        let mut start = 0usize;
-        while start < bytes.len() {
-            let mut end = (start + 950).min(bytes.len());
-            if end < bytes.len() {
-                // extend/cut to a line boundary
-                match bytes[start..end].iter().rposition(|&b| b == b'\n') {
-                    Some(rel) if rel > 200 => end = start + rel + 1,
-                    _ => {
-                        match bytes[start..].iter().position(|&b| b == b'\n') {
-                            Some(rel) if rel < 1600 => end = start + rel + 1,
-                            _ => {}
-                        }
-                    }
-                }
-            }
-            let chunk = core::str::from_utf8(&bytes[start..end]).unwrap_or("");
-            crate::pr_debug!("binder-stall:{}", chunk);
-            start = end;
-        }
-    }
 }
 
 /// BINDER_SET_CONTEXT_MGR / _EXT body (binder_ioctl_set_ctx_mgr). The EXT
@@ -6306,7 +5680,6 @@ fn binder_ioctl_write_read(
             let w = world_lock();
             let world = w.as_ref().unwrap();
             // (unsafe-slim r3) token-checked accessor.
-            thread.hist(world, EV_BWR, first, bwr.write_size as u32);
         }
         let ret = binder_thread_write(
             proc,
@@ -7294,7 +6667,6 @@ fn binder_transaction(
                 };
                 // sc74 forensics: the pop is the point of no return — after
                 // it, a failed reply leaves the original sender unwakeable.
-                thread.hist(world, EV_REPLY_POP, t.id as u32, from_proc.pid);
                 if from_proc.im(world).is_dead {
                     // goes to the originator, the replier gets
                     // SAFETY: under WORLD.
@@ -8426,7 +7798,6 @@ fn binder_transaction(
                     // re-check runs under WORLD, so the deferral cannot
                     // lose the wake: process_todo is already set above.
                     reply_exact_wakes.push(rthread.clone());
-                    rthread.hist(world, EV_REPLY_PUSHED, txn.id as u32, *rtid);
                     // The original transaction is finished: unpin its node.
                     if let Some(orig) = &in_reply_to {
                         unpin_txn_node(world, orig);
@@ -8458,11 +7829,6 @@ fn binder_transaction(
                     wakes.push(proc.clone());
                 } else {
                     reply_target_gone = true;
-                    thread.hist(world, 
-                        EV_REPLY_GONE,
-                        in_reply_to.as_ref().map(|x| x.id as u32).unwrap_or(0),
-                        *rtid,
-                    );
                     // The original transaction's node pin is dropped inside
                     // send_failed_reply (exactly once, on every path); the
                     // buffer and any installed fds are freed after the lock.
@@ -8531,7 +7897,6 @@ fn binder_transaction(
                         }
                         ns.async_todo.push_back(txn.clone());
                         parked = true;
-                        thread.hist(world, EV_TXN_PARKED_ASYNC, txn.id as u32, ns.async_todo.len() as u32);
                         // HOTPATH-PRINT: protocol-error path only (malformed/failing transaction), not the happy path
                         crate::pr_info!(
                             "binder: oneway txn {} parked on node {} (queue len {})",
@@ -8602,7 +7967,6 @@ fn binder_transaction(
                                 }
                                 None => {
                                     pm(world, &target).im(world).todo.push_back(Work::Transaction(txn.clone()));
-                                    thread.hist(world, EV_TXN_PQUEUED, txn.id as u32, target.pid);
                                     if pref != 0 {
                                         wakes_child.push((target.clone(), pref));
                                     } else {
@@ -8701,7 +8065,6 @@ fn binder_transaction(
                     }
                 }
                 th.txn_stack.push(txn.clone());
-                thread.hist(world, EV_TXN_SENT, txn.id as u32, target.pid);
                 // POSTING FIRST (sc166): the tracer below names the route
                 // this transaction actually took.
                 let via_origin_thread = t_thread.is_some();
@@ -8710,7 +8073,6 @@ fn binder_transaction(
                     let tth = tt.st(world);
                     tth.todo.push_back(Work::Transaction(txn.clone()));
                     tth.process_todo = true;
-                    tt.hist(world, EV_TXN_TQUEUED, txn.id as u32, tt.tid);
                     wake_ths_sync.push(tt);
                     txn_route_label = "origin-thread";
                 } else {
@@ -8769,7 +8131,6 @@ fn binder_transaction(
                                 }
                                 None => {
                                     pm(world, &target).im(world).todo.push_back(Work::Transaction(txn.clone()));
-                                    thread.hist(world, EV_TXN_PQUEUED, txn.id as u32, target.pid);
                                     if pref != 0 {
                                         wakes_child.push((target.clone(), pref));
                                         txn_route_label = "child-proctodo";
@@ -9457,7 +8818,6 @@ fn binder_thread_read(
                         t_txn_stack = !th.txn_stack.is_empty();
                         t_thread_todo = !th.todo.is_empty();
                     }
-                    thread.hist(world, EV_PARK, th.txn_stack.len() as u32, 0);
                 }
                 drop(_w);
                 // Recorded outside WORLD (the ring takes its own locks);
@@ -9484,11 +8844,6 @@ fn binder_thread_read(
             thread
                 .read_wait_since
                 .store(crate::drivers::timer::get_jiffies(), core::sync::atomic::Ordering::Release);
-            thread.stall_reported.store(false, core::sync::atomic::Ordering::Release);
-            thread.rekicked.store(false, core::sync::atomic::Ordering::Release);
-            thread.rekick_count.store(0, core::sync::atomic::Ordering::Release);
-            thread.kick_wake_ok.store(0, core::sync::atomic::Ordering::Release);
-            thread.kick_wake_refused.store(0, core::sync::atomic::Ordering::Release);
             thread.wrl_last_exec_ns.store(0, core::sync::atomic::Ordering::Release);
             let r = crate::wait_event_interruptible!(&thread.wait, {
                 let w = world_lock();
@@ -9506,7 +8861,6 @@ fn binder_thread_read(
                 let world = _w.as_ref().unwrap();
                 // (unsafe-slim r3) token-checked accessors.
                 thread.st(world).waiting_for_proc_work = false;
-                thread.hist(world, EV_WAKE_RET, r as u32, 0);
             }
             if r != 0 {
                 // Reference parity (binder_thread_read's
@@ -9616,14 +8970,12 @@ fn binder_thread_read(
                     match work {
                         Work::TransactionComplete => {
                             stage_cmd!(BR_TRANSACTION_COMPLETE);
-                            thread.hist(world, EV_TC_RECV, 0, 0);
                         }
                         Work::ReturnError(cmd, param) => {
                             stage_cmd!(cmd);
                             if cmd == BR_ERROR {
                                 staged.extend_from_slice(&(param as u32).to_ne_bytes());
                             }
-                            thread.hist(world, EV_ERR_RECV, cmd, param as u32);
                             // Single-slot parity: consuming the staged
                             // error frees the slot (reference: e->cmd =
                             // BR_OK in the BINDER_WORK_RETURN_ERROR
@@ -9714,13 +9066,7 @@ fn binder_thread_read(
                         Work::Transaction(t) => {
                             let is_reply = t.target_node.is_none();
                             if is_reply {
-                                thread.hist(world, EV_REPLY_RECV, t.id as u32, 0);
                             } else {
-                                thread.hist(world, 
-                                    EV_TXN_RECV,
-                                    t.id as u32,
-                                    t.from_proc.as_ref().map(|p| p.pid).unwrap_or(0),
-                                );
                             }
                             // binder:binder_transaction_received — the
                             // transaction is being read out to its
@@ -9963,7 +9309,6 @@ fn binder_thread_read(
                                 // binder-stall wedge family). Linux
                                 // binder_thread_read returns after one
                                 // transaction delivery — mirror it.
-                                thread.hist(world, EV_TXN_RECV_END, recv_id, 1);
                                 break;
                             }
                         }

@@ -181,19 +181,6 @@ extern "C" fn khungtaskd_fn(_arg: *mut core::ffi::c_void) -> i32 {
         // Scan all tasks
         check_tasks();
 
-        // Binder stall scan: threads parked in a blocking binder read are
-        // S-state (invisible above); they mark an IPC chain that stopped
-        // answering — the common OH bring-up stall shape.
-        crate::ipc::binder::stall_report();
-
-        // rux:sleepsnap (retired dfx=sleepsnap): name the syscall every other S-state thread is
-        // parked in (appspawn-server wedge hunt, b11) — self-gated.
-        crate::ipc::binder::sleep_snapshot();
-
-        // rux:socksnap (retired dfx=socksnap): AF_UNIX listener queue depths + every epoll
-        // interest set (appspawn-server wedge hunt, b15) — self-gated.
-        crate::net::unix::unix_listener_snapshot();
-        crate::syscall::misc::epoll_interest_snapshot();
     }
 
     RUNNING.store(false, Ordering::Release);
