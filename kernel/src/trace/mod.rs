@@ -1842,26 +1842,6 @@ tracepoints! {
     };
 
 
-    /// rux:sleepsnap — the S-state entry-frame snapshot family (retired token
-    /// `rux:sleepsnap (retired dfx=sleepsnap)`; the event IS the gate — the khungtaskd-cadence
-    /// snapshot of every S-state task's user entry frame). One row per
-    /// snapshot round: pid=task count sampled. The per-task lines stay
-    /// serial echo.
-    EVENT_SLEEPSNAP / sleepsnap_fmt / trace_sleepsnap :
-        "rux", "sleepsnap", 73,
-    print: "\"kind=%s pid=%d a=%#lx b=%#lx\", __print_symbolic(REC->kind, { 0, \"SNAP\" }), REC->kind, REC->pid, REC->a, REC->b",
-    fields: "\tfield:__u32 kind;\toffset:8;\tsize:4;\tsigned:0;\n\
-             \tfield:pid_t pid;\toffset:12;\tsize:4;\tsigned:1;\n\
-             \tfield:unsigned long a;\toffset:16;\tsize:8;\tsigned:0;\n\
-             \tfield:unsigned long b;\toffset:24;\tsize:8;\tsigned:0;\n",
-    call (kind: u32, pid: u32, a: u64, b: u64),
-    render |args: &[u64; TRACE_ARGS]| {
-        let kind = match args[0] {
-            0 => "SNAP",
-            _ => "?",
-        };
-        format!("kind={} pid={} a={:#x} b={:#x}", kind, args[1] as i32, args[2], args[3])
-    };
 
     /// rux:wwcensus — the wakewatch/timer census heartbeat family (retired token
     /// `rux:wwcensus (retired dfx=wwcensus)`; the event IS the gate — the WW/WW2/WW3 ~1 Hz
@@ -2238,25 +2218,6 @@ tracepoints! {
         format!("kind={} pid={} a={:#x} b={:#x}", kind, args[1] as i32, args[2], args[3])
     };
 
-    /// rux:socksnap — the AF_UNIX namespace + epoll interest dump (retired token
-    /// `rux:socksnap (retired dfx=socksnap)`; the event IS the gate). One row per dump: pid=
-    /// listeners, a=epoll instances. The per-object lines stay serial
-    /// echo.
-    EVENT_SOCKSNAP / socksnap_fmt / trace_socksnap :
-        "rux", "socksnap", 105,
-    print: "\"kind=%s pid=%d a=%#lx b=%#lx\", __print_symbolic(REC->kind, { 0, \"SNAP\" }), REC->kind, REC->pid, REC->a, REC->b",
-    fields: "\tfield:__u32 kind;\toffset:8;\tsize:4;\tsigned:0;\n\
-             \tfield:pid_t pid;\toffset:12;\tsize:4;\tsigned:1;\n\
-             \tfield:unsigned long a;\toffset:16;\tsize:8;\tsigned:0;\n\
-             \tfield:unsigned long b;\toffset:24;\tsize:8;\tsigned:0;\n",
-    call (kind: u32, pid: u32, a: u64, b: u64),
-    render |args: &[u64; TRACE_ARGS]| {
-        let kind = match args[0] {
-            0 => "SNAP",
-            _ => "?",
-        };
-        format!("kind={} pid={} a={:#x} b={:#x}", kind, args[1] as i32, args[2], args[3])
-    };
 
     /// rux:writetrace — the short-write printable capture (retired token
     /// `rux:writetrace (retired dfx=writetrace)`; the event IS the gate for the hex-prefixed
