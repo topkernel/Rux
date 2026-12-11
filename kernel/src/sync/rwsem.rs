@@ -150,24 +150,6 @@ fn time_after(now: u64, then: u64) -> bool {
     now.wrapping_sub(then) < (1u64 << 63)
 }
 
-/// Stall tripwire (SleepMutex STALL precedent — print-only DFX, no
-/// semantic effect): a waiter parked longer than this names itself in
-/// a rate-limited print. Normal parking lasts microseconds-to-
-/// milliseconds; 3 s means the grant is not reaching this waiter.
-const STALL_WAITER_JIFFIES: u64 = (crate::config::KERNEL_HZ as u64) * 3;
-
-/// Global rate limit for RWSEM-STALL prints (one line / 10 s — the
-/// wedge class prints hundreds of lines otherwise).
-fn stall_report_ok() -> bool {
-    static LAST: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-    let now = crate::drivers::timer::get_jiffies();
-    let last = LAST.load(Ordering::Relaxed);
-    now.wrapping_sub(last) >= (crate::config::KERNEL_HZ as u64) * 10
-        && LAST
-            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
-            .is_ok()
-}
-
 /// One queued waiter (reference `struct rwsem_waiter`, rwsem.c:338).
 struct RwsemWaiter {
     task: *mut crate::process::Task,
@@ -876,23 +858,6 @@ impl RwSemaphore {
                 let list = self.wait_lock.lock();
                 !list.iter().any(|w| w.task == cur)
             };
-            // Stall tripwire (see STALL_WAITER_JIFFIES): name a waiter
-            // the grant is not reaching.
-            if !granted_now
-                && time_after(crate::drivers::timer::get_jiffies(), first_park + STALL_WAITER_JIFFIES)
-                && stall_report_ok()
-            {
-                let (count, owner, queued) = self.dfx_state();
-                crate::pr_err!(
-                    "RWSEM-STALL-R {} waiter={} waited={}j count={:#x} owner={:#x} queued={} (reader parked without grant)",
-                    self.name,
-                    crate::sched::edges::task_shared(cur).pid(),
-                    crate::drivers::timer::get_jiffies().wrapping_sub(first_park),
-                    count,
-                    owner,
-                    queued
-                );
-            }
             if granted_now {
                 {
                     crate::sched::edges::task_shared(cur).set_state(crate::process::task::TaskState::new(
@@ -1009,38 +974,6 @@ impl RwSemaphore {
                     None => true, // removed => granted earlier
                 }
             };
-            // Stall tripwire (see STALL_WAITER_JIFFIES).
-            if !acquired_now
-                && time_after(crate::drivers::timer::get_jiffies(), first_park + STALL_WAITER_JIFFIES)
-                && stall_report_ok()
-            {
-                let (count, owner, queued) = self.dfx_state();
-                // Owner liveness: a writer bit with a dead owner pid is a
-                // leaked section; a live owner is a genuinely slow holder.
-                let owner_pid = (owner & OWNER_PID_MASK) as u32;
-                let owner_alive = if owner_pid != 0 {
-                    let t = pid_hash_lookup_pinned(owner_pid);
-                    if t.is_null() {
-                        false
-                    } else {
-                        let alive = !crate::sched::edges::task_shared(t).state().is_dead();
-                        task_put(t);
-                        alive
-                    }
-                } else {
-                    false
-                };
-                crate::pr_err!(
-                    "RWSEM-STALL-W {} waiter={} waited={}j count={:#x} owner={} alive={} queued={} (writer parked without grant)",
-                    self.name,
-                    crate::sched::edges::task_shared(cur).pid(),
-                    crate::drivers::timer::get_jiffies().wrapping_sub(first_park),
-                    count,
-                    owner_pid,
-                    owner_alive,
-                    queued
-                );
-            }
             if acquired_now {
                 {
                     crate::sched::edges::task_shared(cur).set_state(crate::process::task::TaskState::new(
@@ -1056,22 +989,6 @@ impl RwSemaphore {
             // Woken: loop re-runs the queued acquire.
         }
     }
-
-    /// Diagnostic snapshot (fuxstuck census / taskdump shape,
-    /// try-locks only): (count, owner, queued; queued == usize::MAX
-    /// means the wait lock was busy).
-    pub fn dfx_state(&self) -> (i64, usize, usize) {
-        let queued = match self.wait_lock.try_lock() {
-            Some(l) => l.len(),
-            None => usize::MAX,
-        };
-        (
-            self.count.load(Ordering::Relaxed),
-            self.owner_value(),
-            queued,
-        )
-    }
-
     /// Diagnostic name.
     pub fn name(&self) -> &'static str {
         self.name
