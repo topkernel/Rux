@@ -3020,7 +3020,7 @@ pub fn path_lookup(pathname: &str, flags: u32) -> Result<VfsPath, i32> {
                         let pre_ptr = Arc::as_ptr(current.as_ref().unwrap()) as usize;
                         let hint = if hopped { None } else { Some(&child_inode) };
                         let landed =
-                            follow_symlink_hinted(current.clone().unwrap(), hint, components, &mut symlink_depth)?;
+                            follow_symlink_hinted(current.clone().unwrap(), hint, &mut symlink_depth)?;
                         // A symlink follow landed elsewhere: its inode was
                         // not fetched (perf-path carried-inode discipline).
                         if Arc::as_ptr(&landed) as usize != pre_ptr {
@@ -3172,7 +3172,7 @@ pub fn path_lookup(pathname: &str, flags: u32) -> Result<VfsPath, i32> {
             drop(claim.take());
             let pre_ptr = Arc::as_ptr(&d_arc) as usize;
             let landed =
-                follow_symlink_hinted(d_arc, Some(&inode_arc), components, &mut symlink_depth)?;
+                follow_symlink_hinted(d_arc, Some(&inode_arc), &mut symlink_depth)?;
             // Symlink follow landed elsewhere: drop the carried inode
             // (perf-path discipline — its inode was not fetched).
             current = Some(landed);
@@ -3247,151 +3247,31 @@ pub fn path_lookup(pathname: &str, flags: u32) -> Result<VfsPath, i32> {
 }
 
 /// Follow symbolic link: if dentry's inode is a symlink, resolve its target.
-/// `remaining` is the remaining path components (not yet processed).
-/// `depth` tracks nesting to prevent loops (max 8).
-fn follow_symlink(
-    dentry: alloc::sync::Arc<Dentry>,
-    remaining: &[&str],
-    depth: &mut usize,
-) -> Result<alloc::sync::Arc<Dentry>, i32> {
-    follow_symlink_hinted(dentry, None, remaining, depth)
-}
-
-/// (perf-syscall lane) Same walk with the caller's pre-fetched inode:
-/// both walk loops already hold the child's Arc (the dcache-hit arm's
-/// icache refresh / the iget arm's fresh inode), and re-reading it here
-/// cost one dentry-inode spinlock + Arc clone per component on the
-/// no-symlink fast path (the overwhelmingly common case).
-/// (perf-path lane) BORROW the hint for the is_symlink test — the old
-/// inode_hint.cloned() churned one Arc refcount pair per component even
-/// though 99.9% of components are not symlinks; only the rare symlink
-/// arm materializes an owned reference.
+/// `depth` tracks nesting to prevent loops (max 40, the reference's
+/// MAXSYMLINKS).
+///
+/// ITERATIVE on the chain shape that matters: when a link body's LAST
+/// component lands on another symlink, the outer loop re-examines the
+/// landing — a mutual A<->B loop burns O(1) stack. The recursive version
+/// pushed two frames per hop (wrapper + body walk) and a 40-hop loop
+/// overflowed the 16 KiB task stack before the ELOOP cap could fire (LTP
+/// acct01's test_file_eloop pair — and the whole scan chunk behind it
+/// wedged on the buddy lock the killed task leaked). Recursion remains
+/// only for a symlink in the MIDDLE of a link body (nested expansion,
+/// bounded by the same depth cap).
+///
+/// The old `remaining` parameter is gone: no frame ever walked it (the
+/// main walk re-enters its own loop for the original tail after the
+/// symlink lands) — it only travelled down the recursion.
 fn follow_symlink_hinted(
     dentry: alloc::sync::Arc<Dentry>,
     inode_hint: Option<&alloc::sync::Arc<crate::fs::inode::Inode>>,
-    remaining: &[&str],
     depth: &mut usize,
 ) -> Result<alloc::sync::Arc<Dentry>, i32> {
-    // Fast path: mode check through a reference, no Arc clone.
-    let is_symlink = match inode_hint {
-        Some(i) => i.mode.is_symlink(),
-        None => match dentry.get_inode() {
-            Some(i) => i.mode.is_symlink(),
-            None => return Ok(dentry),
-        },
-    };
-    if !is_symlink {
-        return Ok(dentry);
-    }
-
-    // Slow path (symlink): materialize the owned Arc.
-    let inode_owned: alloc::sync::Arc<crate::fs::inode::Inode> = match inode_hint {
-        Some(i) => alloc::sync::Arc::clone(i),
-        None => match dentry.get_inode() {
-            Some(i) => i,
-            None => return Ok(dentry),
-        },
-    };
-    let inode = &inode_owned;
-
-    // /proc/[pid]/ns/<kind> magic link: TERMINAL for path resolution —
-    // the readlink target "<kind>:[<inum>]" is an nsfs identifier, not a
-    // walkable path (Linux nd_jump_link: opening the link yields an nsfd;
-    // walking the string is always wrong). Return the link dentry itself;
-    // file_open recognizes the (pid, kind) inode and builds the ns fd.
-    // Without this, open("/proc/self/ns/mnt") ENOENTs — OH's beget then
-    // loses InitDefaultNamespace/EnterDefaultNamespace and init stays
-    // stuck inside the sandbox after its pivot_root (the lb-lane
-    // /storage-invisibility root cause).
-    if inode.fs_id == crate::fs::inode::FS_ID_PROCFS && inode.private_data.is_none() {
-        let pid_val = inode.ino / 10000;
-        let rem = inode.ino % 10000;
-        if crate::fs::procfs::pid::is_valid_pid(pid_val)
-            && rem >= crate::fs::procfs::NS_LINK_INO_OFF
-            && rem < crate::fs::procfs::NS_LINK_INO_OFF + 6
-        {
-            return Ok(dentry);
-        }
-    }
-
-    // /proc/[pid]/fd/N magic link: resolution goes straight to the target
-    // descriptor's dentry, never through the target path STRING — the
-    // printed path is stale for unlinked files (O_TMPFILE linkat, LTP
-    // open14/openat03) and unwalkable for pipes/sockets. This mirrors
-    // Linux proc magic-link semantics (nd_jump_link).
-    if inode.fs_id == crate::fs::inode::FS_ID_PROCFS && inode.private_data.is_none() {
-        let pid_val = inode.ino / 10000;
-        let rem = inode.ino % 10000;
-        if crate::fs::procfs::pid::is_valid_pid(pid_val)
-            && rem >= crate::fs::procfs::FD_LINK_INO_OFF
-            && rem < crate::fs::procfs::FD_LINK_INO_OFF + 1024
-        {
-            if let Some(file) = crate::fs::procfs::pid::get_fd_file(
-                pid_val,
-                (rem - crate::fs::procfs::FD_LINK_INO_OFF) as u32,
-            ) {
-                // dentry written once at open; accessor handles it.
-                let target = file.get_dentry().cloned();
-                if let Some(d) = target {
-                    // Unlinked-while-open (O_TMPFILE, or any fd surviving
-                    // an unlink): vfs_unlink strips the dentry's inode to
-                    // keep readdir honest, but the DESCRIPTOR still pins
-                    // the inode — exactly like Linux's unhashed-but-live
-                    // dentry. A magic-link walk referencing this fd
-                    // re-attaches the live inode so linkat/chmod/stat
-                    // through /proc/[pid]/fd/N work on the real file.
-                    if d.get_inode().is_none() {
-                        // inode written once at open; accessor handles it.
-                        let live = file.get_inode().cloned();
-                        if let Some(inode_arc) = live {
-                            d.set_inode(inode_arc);
-                            d.clear_negative();
-                        }
-                    }
-                    *depth += 1;
-                    if *depth > crate::config::MAX_SYMLINKS {
-                        return Err(errno::Errno::TooManySymbolicLinks.as_neg_i32());
-                    }
-                    return Ok(follow_mount(d));
-                }
-            }
-            // No dentry (pipe/socket/anon inode) or task gone: fall
-            // through to the string-based walk below, which reports
-            // ENOENT for the unwalkable target — same observable errno
-            // as Linux for these.
-        }
-    }
-
-    *depth += 1;
-    // Linux MAXSYMLINKS = 40 (review 5.1: was 8, rejecting deep-but-legal
-    // symlink chains that glibc/coreutils happily create).
-    if *depth > crate::config::MAX_SYMLINKS {
-        return Err(errno::Errno::TooManySymbolicLinks.as_neg_i32());
-    }
-
-    // Read symlink target. Heap-allocate the buffer: follow_symlink is
-    // recursive (one frame per nested symlink hop, up to MAX_SYMLINKS=40),
-    // and the old [0u8; 4096] stack array burned ~4KB of the 128KB kernel
-    // stack per level — a symlink loop like LTP's test_eloop overflowed it
-    // before the depth counter could return ELOOP (chmod06 STACK-OVERFLOW
-    // → KERNPANIC).
-    let mut target_buf = alloc::vec![0u8; 4096];
-    let target_len = inode.op_readlink(&mut target_buf);
-    if target_len <= 0 {
-        return Err(errno::Errno::NoSuchFileOrDirectory.as_neg_i32());
-    }
-
-    let target = core::str::from_utf8(&target_buf[..target_len as usize])
-        .map_err(|_| errno::Errno::InvalidArgument.as_neg_i32())?;
-
-    // Resolve target path relative to the symlink's parent directory.
+    // Loop-invariant anchors, resolved once: the VFS root and the task's
+    // root dentry (absolute symlink base + the ".." clamp anchor).
     let vfs_root = VFS_STATE.lock().root_dentry.clone()
         .ok_or(errno::Errno::NoSuchFileOrDirectory.as_neg_i32())?;
-
-    // P1 chroot: an ABSOLUTE symlink target is interpreted in the CURRENT
-    // TASK'S namespace (Linux: absolute symlinks resolve from nd->root, not
-    // the global root). Walk the (normalized) root prefix to its dentry;
-    // ".." inside the target is clamped at that dentry below.
     let task_root_dentry: Arc<Dentry> = {
         let root = get_process_root();
         if root == "/" {
@@ -3402,94 +3282,212 @@ fn follow_symlink_hinted(
         }
     };
 
-    let base = if target.starts_with('/') {
-        // Absolute symlink — start from the task's root
-        follow_mount(task_root_dentry.clone())
-    } else {
-        // Relative symlink — start from symlink's parent
-        let parent_opt = dentry.parent.lock().clone();
-        match parent_opt {
-            Some(p) => follow_mount(p),
-            None => follow_mount(task_root_dentry.clone()),
+    let mut current = dentry;
+    let mut hint: Option<alloc::sync::Arc<crate::fs::inode::Inode>> =
+        inode_hint.map(|a| alloc::sync::Arc::clone(a));
+
+    loop {
+        // Fast path: symlink test through a borrow — no Arc clone on the
+        // not-a-symlink landing (the overwhelmingly common case).
+        let is_symlink = match hint.as_ref() {
+            Some(i) => i.mode.is_symlink(),
+            None => current
+                .get_inode()
+                .map(|i| i.mode.is_symlink())
+                .unwrap_or(false),
+        };
+        if !is_symlink {
+            return Ok(current);
         }
-    };
+        // Slow path (symlink): materialize the owned Arc.
+        let inode_owned: alloc::sync::Arc<crate::fs::inode::Inode> = match hint.take() {
+            Some(a) => a,
+            None => match current.get_inode() {
+                Some(i) => i,
+                None => return Ok(current),
+            },
+        };
+        let inode = &*inode_owned;
 
-    // Parse target path components
-    let target_components: Vec<&str> = target
-        .split('/')
-        .filter(|s| !s.is_empty() && *s != ".")
-        .collect();
-
-    let mut current = base;
-    for component in target_components.iter() {
-        // ENOTDIR: same rule as the path_lookup main loop — every
-        // component source during symlink-body resolution must be a
-        // directory.
-        if let Some(ref cur_inode) = current.get_inode() {
-            if !cur_inode.mode.is_directory() {
-                return Err(errno::Errno::NotADirectory.as_neg_i32());
+        // /proc/[pid]/ns/<kind> magic link: TERMINAL for path resolution —
+        // the readlink target "<kind>:[<inum>]" is an nsfs identifier, not a
+        // walkable path (Linux nd_jump_link: opening the link yields an nsfd;
+        // walking the string is always wrong). Return the link dentry itself;
+        // file_open recognizes the (pid, kind) inode and builds the ns fd.
+        // Without this, open("/proc/self/ns/mnt") ENOENTs — OH's beget then
+        // loses InitDefaultNamespace/EnterDefaultNamespace and init stays
+        // stuck inside the sandbox after its pivot_root (the lb-lane
+        // /storage-invisibility root cause).
+        if inode.fs_id == crate::fs::inode::FS_ID_PROCFS && inode.private_data.is_none() {
+            let pid_val = inode.ino / 10000;
+            let rem = inode.ino % 10000;
+            if crate::fs::procfs::pid::is_valid_pid(pid_val)
+                && rem >= crate::fs::procfs::NS_LINK_INO_OFF
+                && rem < crate::fs::procfs::NS_LINK_INO_OFF + 6
+            {
+                return Ok(current);
             }
         }
 
-        // DAC (B4): resolving a symlink body walks directories the caller
-        // never named.  Linux checks search (MAY_EXEC) permission on every
-        // directory traversed during symlink expansion, exactly like the
-        // path_lookup main loop above; without this, a world-readable
-        // symlink pointing into a 0700 directory bypassed the traversal
-        // check entirely (open /link succeeded where open /dir/file got
-        // EACCES).  Nested symlinks re-enter follow_symlink and hit the
-        // same check on their own walks.
-        if let Some(ref dir_inode) = current.get_inode() {
-            if !crate::fs::permission::inode_permission(dir_inode, crate::fs::permission::MAY_EXEC) {
-                return Err(errno::Errno::PermissionDenied.as_neg_i32());
-            }
-        }
-
-        if *component == ".." {
-            // Clamp at the task root (chroot) — an absolute symlink like
-            // "/../../etc" must not climb out of the jail.
-            if Arc::ptr_eq(&current, &task_root_dentry) {
-                continue;
-            }
-            let parent_opt = current.parent.lock().clone();
-            match parent_opt {
-                Some(p) => current = follow_mount(p),
-                None => {}
-            }
-            continue;
-        }
-
-        // Look up in dentry cache or ask filesystem
-        let child = match current.lookup_child(component) {
-            Some(c) => {
-                // Negative dentry — file known not to exist
-                if c.is_negative() {
-                    return Err(errno::Errno::NoSuchFileOrDirectory.as_neg_i32());
-                }
-                // Check icache for fresh inode data
-                // (perf-syscall lane) skip the set_inode lock+Arc swap
-                // when the icache hands back the SAME inode the dentry
-                // already holds — a no-op replace that still took the
-                // inode spinlock and churned the Arc refcount on every
-                // walk of every cached component.
-                if let Some(ref cached_inode) = c.get_inode() {
-                    if let Some(fresh) = crate::fs::inode::icache_lookup(cached_inode.ino, cached_inode.fs_id) {
-                        if !alloc::sync::Arc::ptr_eq(&fresh, cached_inode) {
-                            c.set_inode(fresh);
+        // /proc/[pid]/fd/N magic link: resolution goes straight to the target
+        // descriptor's dentry, never through the target path STRING — the
+        // printed path is stale for unlinked files (O_TMPFILE linkat, LTP
+        // open14/openat03) and unwalkable for pipes/sockets. This mirrors
+        // Linux proc magic-link semantics (nd_jump_link).
+        if inode.fs_id == crate::fs::inode::FS_ID_PROCFS && inode.private_data.is_none() {
+            let pid_val = inode.ino / 10000;
+            let rem = inode.ino % 10000;
+            if crate::fs::procfs::pid::is_valid_pid(pid_val)
+                && rem >= crate::fs::procfs::FD_LINK_INO_OFF
+                && rem < crate::fs::procfs::FD_LINK_INO_OFF + 1024
+            {
+                if let Some(file) = crate::fs::procfs::pid::get_fd_file(
+                    pid_val,
+                    (rem - crate::fs::procfs::FD_LINK_INO_OFF) as u32,
+                ) {
+                    // dentry written once at open; accessor handles it.
+                    let target = file.get_dentry().cloned();
+                    if let Some(d) = target {
+                        // Unlinked-while-open (O_TMPFILE, or any fd surviving
+                        // an unlink): vfs_unlink strips the dentry's inode to
+                        // keep readdir honest, but the DESCRIPTOR still pins
+                        // the inode — exactly like Linux's unhashed-but-live
+                        // dentry. A magic-link walk referencing this fd
+                        // re-attaches the live inode so linkat/chmod/stat
+                        // through /proc/[pid]/fd/N work on the real file.
+                        if d.get_inode().is_none() {
+                            // inode written once at open; accessor handles it.
+                            let live = file.get_inode().cloned();
+                            if let Some(inode_arc) = live {
+                                d.set_inode(inode_arc);
+                                d.clear_negative();
+                            }
                         }
+                        *depth += 1;
+                        if *depth > crate::config::MAX_SYMLINKS {
+                            return Err(errno::Errno::TooManySymbolicLinks.as_neg_i32());
+                        }
+                        return Ok(follow_mount(d));
                     }
                 }
-                c
+                // No dentry (pipe/socket/anon inode) or task gone: fall
+                // through to the string-based walk below, which reports
+                // ENOENT for the unwalkable target — same observable errno
+                // as Linux for these.
             }
-            None => {
-                let dir_inode = current.get_inode()
-                    .ok_or(errno::Errno::NoSuchFileOrDirectory.as_neg_i32())?;
-                let ops = dir_inode.ops.as_ref()
-                    .ok_or(errno::Errno::NotADirectory.as_neg_i32())?;
+        }
 
-                // INV-VFSOPS-1 dispatchers; unsupported errno is ENOTDIR
-                // for both (the original fn-None branches).
-                {
+        *depth += 1;
+        // Linux MAXSYMLINKS = 40 (review 5.1: was 8, rejecting deep-but-legal
+        // symlink chains that glibc/coreutils happily create).
+        if *depth > crate::config::MAX_SYMLINKS {
+            return Err(errno::Errno::TooManySymbolicLinks.as_neg_i32());
+        }
+
+        // Read symlink target. Heap-allocate the buffer: nothing on this
+        // walk's stack scales with the body length or the chain depth.
+        let mut target_buf = alloc::vec![0u8; 4096];
+        let target_len = inode.op_readlink(&mut target_buf);
+        if target_len <= 0 {
+            return Err(errno::Errno::NoSuchFileOrDirectory.as_neg_i32());
+        }
+
+        let target = core::str::from_utf8(&target_buf[..target_len as usize])
+            .map_err(|_| errno::Errno::InvalidArgument.as_neg_i32())?;
+
+        // Resolve target path relative to the symlink's parent directory.
+        // P1 chroot: an ABSOLUTE symlink target is interpreted in the CURRENT
+        // TASK'S namespace (Linux: absolute symlinks resolve from nd->root, not
+        // the global root). Walk the (normalized) root prefix to its dentry;
+        // ".." inside the target is clamped at that dentry below.
+        let base = if target.starts_with('/') {
+            // Absolute symlink — start from the task's root
+            follow_mount(task_root_dentry.clone())
+        } else {
+            // Relative symlink — start from symlink's parent
+            let parent_opt = current.parent.lock().clone();
+            match parent_opt {
+                Some(p) => follow_mount(p),
+                None => follow_mount(task_root_dentry.clone()),
+            }
+        };
+
+        // Parse target path components
+        let target_components: Vec<&str> = target
+            .split('/')
+            .filter(|s| !s.is_empty() && *s != ".")
+            .collect();
+
+        let mut walk = base;
+        let last_body = target_components.len().saturating_sub(1);
+        for (bi, component) in target_components.iter().enumerate() {
+            // ENOTDIR: same rule as the path_lookup main loop — every
+            // component source during symlink-body resolution must be a
+            // directory.
+            if let Some(ref cur_inode) = walk.get_inode() {
+                if !cur_inode.mode.is_directory() {
+                    return Err(errno::Errno::NotADirectory.as_neg_i32());
+                }
+            }
+
+            // DAC (B4): resolving a symlink body walks directories the caller
+            // never named.  Linux checks search (MAY_EXEC) permission on every
+            // directory traversed during symlink expansion, exactly like the
+            // path_lookup main loop above; without this, a world-readable
+            // symlink pointing into a 0700 directory bypassed the traversal
+            // check entirely (open /link succeeded where open /dir/file got
+            // EACCES).  Nested symlinks re-enter follow_symlink and hit the
+            // same check on their own walks.
+            if let Some(ref dir_inode) = walk.get_inode() {
+                if !crate::fs::permission::inode_permission(dir_inode, crate::fs::permission::MAY_EXEC) {
+                    return Err(errno::Errno::PermissionDenied.as_neg_i32());
+                }
+            }
+
+            if *component == ".." {
+                // Clamp at the task root (chroot) — an absolute symlink like
+                // "/../../etc" must not climb out of the jail.
+                if Arc::ptr_eq(&walk, &task_root_dentry) {
+                    continue;
+                }
+                let parent_opt = walk.parent.lock().clone();
+                match parent_opt {
+                    Some(p) => walk = follow_mount(p),
+                    None => {}
+                }
+                continue;
+            }
+
+            // Look up in dentry cache or ask filesystem
+            let child = match walk.lookup_child(component) {
+                Some(c) => {
+                    // Negative dentry — file known not to exist
+                    if c.is_negative() {
+                        return Err(errno::Errno::NoSuchFileOrDirectory.as_neg_i32());
+                    }
+                    // Check icache for fresh inode data
+                    // (perf-syscall lane) skip the set_inode lock+Arc swap
+                    // when the icache hands back the SAME inode the dentry
+                    // already holds — a no-op replace that still took the
+                    // inode spinlock and churned the Arc refcount on every
+                    // walk of every cached component.
+                    if let Some(ref cached_inode) = c.get_inode() {
+                        if let Some(fresh) = crate::fs::inode::icache_lookup(cached_inode.ino, cached_inode.fs_id) {
+                            if !alloc::sync::Arc::ptr_eq(&fresh, cached_inode) {
+                                c.set_inode(fresh);
+                            }
+                        }
+                    }
+                    c
+                }
+                None => {
+                    let dir_inode = walk.get_inode()
+                        .ok_or(errno::Errno::NoSuchFileOrDirectory.as_neg_i32())?;
+                    let ops = dir_inode.ops.as_ref()
+                        .ok_or(errno::Errno::NotADirectory.as_neg_i32())?;
+
+                    // INV-VFSOPS-1 dispatchers; unsupported errno is ENOTDIR
+                    // for both (the original fn-None branches).
                     let ino = match ops.call_lookup(
                         &*dir_inode,
                         component.as_bytes(),
@@ -3514,22 +3512,46 @@ fn follow_symlink_hinted(
                     let name = String::from(*component);
                     let d = alloc::sync::Arc::new(Dentry::new(name.clone()));
                     d.set_inode(child_inode.clone());
-                    d.set_parent(current.clone());
-                    current.add_child(name.clone(), d.clone());
+                    d.set_parent(walk.clone());
+                    walk.add_child(name.clone(), d.clone());
                     crate::fs::inode::icache_add(child_inode.clone());
-                    let hopped = d.get_mount().is_some();
-                    current = follow_mount(d);
-                    let hint = if hopped { None } else { Some(&child_inode) };
-                    current = follow_symlink_hinted(current, hint, remaining, depth)?;
+                    let d_arc = follow_mount(d);
+                    // A symlink in the MIDDLE of the body (NOT the last
+                    // component): resolve it now (the next body component
+                    // walks under its target). Depth-capped recursion, no
+                    // tail threading. The LAST body component is left to
+                    // the outer loop — that is what keeps mutual A<->B
+                    // loops O(1) on the stack.
+                    if bi != last_body
+                        && d_arc
+                            .get_inode()
+                            .map(|i| i.mode.is_symlink())
+                            .unwrap_or(false)
+                    {
+                        walk = follow_symlink_hinted(d_arc, None, depth)?;
+                        continue;
+                    }
+                    walk = d_arc;
                     continue;
                 }
+            };
+            // A symlink in the MIDDLE of the body (dcache hit): resolve it
+            // now, same as the miss arm above.
+            let mid_symlink = child
+                .get_inode()
+                .map(|i| i.mode.is_symlink())
+                .unwrap_or(false);
+            walk = follow_mount(child);
+            if mid_symlink && bi != last_body {
+                walk = follow_symlink_hinted(walk, None, depth)?;
             }
-        };
-        current = follow_mount(child);
-        current = follow_symlink(current, remaining, depth)?;
-    }
+        }
 
-    Ok(current)
+        // The body walked: the landing may itself be a symlink (the body's
+        // last component) — the loop top follows it with O(1) stack, which
+        // is what mutual A<->B loops ride.
+        current = walk;
+    }
 }
 
 /// Lookup parent directory and extract final component
