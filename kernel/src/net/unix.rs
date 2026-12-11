@@ -4022,45 +4022,6 @@ pub fn unix_poll_unwait(file: &File, task: *mut crate::process::task::Task) {
         socket.wait_queue.remove(task);
     }
 }
-
-/// rux:socksnap (retired dfx=socksnap) (appspawn wedge hunt, b15): one console line per
-/// LISTENING socket in the namespace — registry key, accept-queue depth,
-/// backlog cap, and the open-file-description id that epoll registrations
-/// key on. Cross-reference the printed file id against the epoll interest
-/// dump (syscall::misc::epoll_interest_snapshot) to decide whether a
-/// wedged server's listener is still registered anywhere. Purely
-/// diagnostic; self-gated, OFF unless rux:socksnap (retired dfx=socksnap) is on the cmdline.
-pub fn unix_listener_snapshot() {
-    if !crate::trace::EVENT_SOCKSNAP.armed() {
-        return;
-    }
-    let table = UNIX_TABLE.lock();
-    for (key, sock) in table.iter() {
-        if *sock.state.lock() != UnixState::Listening {
-            continue;
-        }
-        let q = sock.accept_queue.lock().len();
-        let bk = *sock.backlog.lock();
-        let fid = sock.file_id.load(core::sync::atomic::Ordering::Acquire);
-        // bound_name is the sun_path the server bound (display name);
-        // the registry key is an inode identity for fs sockets. Show
-        // the NAME — the launcher-chain hunt needs "which server is
-        // which" (AppSpawn vs hilogInput vs ...) without a guest shell.
-        let name = sock
-            .bound_name
-            .lock()
-            .clone()
-            .unwrap_or_else(|| String::from(key_shown(key)));
-        crate::pr_info!(
-            "socksnap: LISTEN name={} q={} backlog={} fid={:#x}",
-            key_shown(&name),
-            q,
-            bk,
-            fid
-        );
-    }
-}
-
 // ============================================================================
 // Socket creation / fd plumbing
 // ============================================================================

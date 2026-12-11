@@ -2568,6 +2568,67 @@ fn proc_of_file(file: &crate::fs::File) -> Option<&'static BinderProc> {
     Some(crate::ipc::edges::raw_ref(ptr))
 }
 
+/// Per-thread transition history (sc74 wedge forensics): the observed death
+/// loop ends in a state — server thread parked in the blocking read owing a
+/// reply, own todo empty, no nested txn anywhere in the world — that no
+/// single-threaded execution of this driver plus OH libipc can produce. The
+/// ring records the last BHIST state transitions under WORLD so the next
+/// stall dump names the exact step that never happened (or shows a
+/// transition sequence only corruption can produce).
+#[derive(Clone, Copy)]
+pub struct BinderEv {
+    pub j: u32,
+    pub ev: u8,
+    pub a: u32,
+    pub b: u32,
+}
+
+pub const BHIST: usize = 24;
+
+pub const EV_TXN_SENT: u8 = 1;
+pub const EV_TXN_TQUEUED: u8 = 2;
+pub const EV_TXN_PQUEUED: u8 = 3;
+pub const EV_TXN_PARKED_ASYNC: u8 = 4;
+pub const EV_REPLY_POP: u8 = 5;
+pub const EV_REPLY_PUSHED: u8 = 6;
+pub const EV_REPLY_GONE: u8 = 7;
+pub const EV_TXN_RECV: u8 = 8;
+pub const EV_REPLY_RECV: u8 = 9;
+pub const EV_TC_RECV: u8 = 10;
+pub const EV_ERR_RECV: u8 = 11;
+pub const EV_PARK: u8 = 12;
+pub const EV_WAKE_RET: u8 = 13;
+pub const EV_BWR: u8 = 14;
+pub const EV_REAP: u8 = 15;
+pub const EV_DEAD_REPLY: u8 = 16;
+pub const EV_REKICK: u8 = 17;
+pub const EV_TXN_RECV_END: u8 = 18;
+
+pub fn ev_name(ev: u8) -> &'static str {
+    match ev {
+        EV_TXN_SENT => "TXN_SENT",
+        EV_TXN_TQUEUED => "TXN_TQUEUED",
+        EV_TXN_PQUEUED => "TXN_PQUEUED",
+        EV_TXN_PARKED_ASYNC => "PARKED_ASYNC",
+        EV_REPLY_POP => "REPLY_POP",
+        EV_REPLY_PUSHED => "REPLY_PUSHED",
+        EV_REPLY_GONE => "REPLY_GONE",
+        EV_TXN_RECV => "TXN_RECV",
+        EV_REPLY_RECV => "REPLY_RECV",
+        EV_TC_RECV => "TC_RECV",
+        EV_ERR_RECV => "ERR_RECV",
+        EV_PARK => "PARK",
+        EV_WAKE_RET => "WAKE_RET",
+        EV_BWR => "BWR",
+        EV_REAP => "REAP",
+        EV_DEAD_REPLY => "DEAD_REPLY",
+        EV_REKICK => "REKICK",
+        EV_TXN_RECV_END => "TXN_RECV_END",
+        _ => "?",
+    }
+}
+
+
 /// Owned twin of [`proc_of_file`]: ioctl paths hold the proc across
 /// sleeps, so they take a proper Arc clone instead of a borrow.
 fn proc_ref(file: &crate::fs::File) -> Option<Arc<BinderProc>> {
