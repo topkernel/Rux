@@ -804,9 +804,3 @@ pub fn rt_list_del(task: *mut Task) {
     // intrusive unlink under the GRQ.
     t.rt_run_list.del()
 }
-
-/// Byte offset of the 100-head priority queue array inside this struct
-/// (layout audit accessor for the grq_layout unit test).
-pub fn rt_queue_offset() -> usize {
-    core::mem::offset_of!(RtRunQueue, queue)
-}
