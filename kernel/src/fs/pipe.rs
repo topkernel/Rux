@@ -807,9 +807,7 @@ pub fn pipe_vmsplice_from(file: &File, iovs: &[(usize, usize)], nonblock: bool) 
 }
 
 pub fn pipe_file_read(file: &File, buf: &mut [u8]) -> isize {
-    let r = pipe_read_common(file, buf.as_mut_ptr(), buf.len(), false);
-    pr_disposition(file, buf.len(), r);
-    r
+    pipe_read_common(file, buf.as_mut_ptr(), buf.len(), false)
 }
 
 /// read(2) fast path for pipes: transfer directly user↔ring.
@@ -823,49 +821,7 @@ pub fn pipe_read_user(file: &File, dst: *mut u8, count: usize) -> isize {
     crate::debug::cctx::bump(&crate::debug::cctx::PR_N);
     let r = pipe_read_common(file, dst, count, true);
     crate::debug::cctx::add(&crate::debug::cctx::PR_NS, cc_t);
-    pr_disposition(file, count, r);
     r
-}
-
-/// childhang lane: name every bench-shaped pipe read's disposition
-/// (pid, pipe, want, got) — the bench hang's parent consumed the
-/// "ready" byte and still looped forever (budget 8; called from BOTH
-/// the read(2) fast path and the FileOps read wrapper).
-fn pr_disposition(file: &File, want: usize, got: isize) {
-    static PRL_N: core::sync::atomic::AtomicUsize =
-        core::sync::atomic::AtomicUsize::new(0);
-    if PRL_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 40 {
-        if let Some(t) = crate::sched::current() {
-            let cpid = t.pid();
-            if cpid > 1 {
-                // resume-hunt: UNCONDITIONAL (any user task) — the bench
-                // pipes were being drained by reads that never logged
-                // under the lat_/pid-range gates: the foreign-reader
-                // hypothesis needs to see readers that are NOT the bench
-                // pids. Budget 40 covers the whole case window.
-                use crate::console::putchar_no_lock as prput;
-                let mut s = alloc::string::String::new();
-                use core::fmt::Write;
-                let pipe_ptr = file
-                    .private_data_ptr()
-                    .map(|p| p as usize)
-                    .unwrap_or(0);
-                let _ = write!(
-                    s,
-                    "PR pid={} j={} pipe={:#x} want={} got={} fl={:#x}\n",
-                    cpid,
-                    crate::drivers::timer::get_jiffies(),
-                    pipe_ptr,
-                    want,
-                    got,
-                    file.flags_bits()
-                );
-                for &c in s.as_bytes() {
-                    prput(c);
-                }
-            }
-        }
-    }
 }
 
 /// Shared pipe read core: `user` selects exception-table user copies

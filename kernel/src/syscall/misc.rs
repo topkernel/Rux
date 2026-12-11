@@ -1324,6 +1324,12 @@ fn poll_wait_impls(file: &crate::fs::File) -> Option<(PollWaitRegFn, PollWaitUnr
             crate::fs::sysfs::poll_unwait,
         ));
     }
+    if is(&crate::net::netlink::NETLINK_OPS) {
+        return Some((
+            crate::net::netlink::netlink_poll_wait,
+            crate::net::netlink::netlink_poll_unwait,
+        ));
+    }
     if is(&super::EVENTFD_OPS) {
         return Some((eventfd_poll_wait, eventfd_poll_unwait));
     }
@@ -2959,6 +2965,41 @@ pub fn param_stall_dump() {
             );
         });
     }
+    // 120th (EINTR-storm hunt, relQ 2026-12-10): the su child shell spun at
+    // ~500 context switches per second with every pipe read returning -EINTR
+    // — name every task carrying a NONZERO pending signal set with its
+    // pending bitmap and blocked mask, so a stuck/undeliverable pending bit
+    // (queued but never dequeued → every interruptible read EINTRs) is
+    // visible per task. Bounded to the first 8 carriers, dump-only.
+    {
+        let mut shown = 0u32;
+        crate::process::pid_hash::pid_hash_for_each_task_try(|t| {
+            if shown >= 8 {
+                return;
+            }
+            let t = t as *const crate::process::task::Task
+                as *mut crate::process::task::Task;
+            let tk = crate::process::edges::borrow_task(t);
+            let pend = tk.pending.get_all();
+            if pend == 0 {
+                return;
+            }
+            shown += 1;
+            let cb: &[u8; 16] = tk.comm();
+            let cl = cb.iter().position(|&b| b == 0).unwrap_or(16);
+            let comm = core::str::from_utf8(&cb[..cl]).unwrap_or("?");
+            crate::pr_warn!(
+                "PARAM-SIGPEND pid={} tgid={} ({}) pend={:#x} mask={:#x} st={:#x} pk={}",
+                tk.pid(),
+                tk.tgid(),
+                comm,
+                pend,
+                tk.sigmask,
+                tk.state().bits(),
+                tk.pick_state(),
+            );
+        });
+    }
     param_sender_dump();
 }
 
@@ -3994,22 +4035,6 @@ fn sys_epoll_wait_inner(args: SyscallArgs) -> i64 {
 /// # Returns
 /// Returns number of ready events on success, 0 on timeout, negative error code on failure
 pub fn sys_epoll_pwait(args: SyscallArgs) -> i64 {
-    // 120th (loglevel hunt): pid 1's pwait park signature — the timeout
-    // argument separates an infinite wait (-1) from a long-poll retry
-    // (huge ms). Budgeted, first 12 then 1-in-2000.
-    {
-        use core::sync::atomic::{AtomicU64, Ordering as Rel};
-        static N: AtomicU64 = AtomicU64::new(0);
-        let n = N.fetch_add(1, Rel::Relaxed);
-        if crate::process::current_pid() == 1 && (n < 12 || n % 2000 == 0) {
-            crate::pr_warn!(
-                "P1PWAIT epfd={} timeout={} events_ptr={:#x}",
-                args[0],
-                args[3] as i64,
-                args[1]
-            );
-        }
-    }
     // P3 LTP round 3: epoll_pwait's sigmask argument REPLACES the blocked
     // mask for the duration of the wait (Linux semantics). Validate the
     // pointer (EFAULT) and size (EINVAL), apply, wait, restore. Without
@@ -4530,6 +4555,16 @@ pub(crate) static TIMERFD_OPS: crate::fs::FileOps = crate::fs::FileOps::builder(
 // Poll-wait registration: timerfd / signalfd (P3: event-driven poll)
 // ============================================================================
 
+/// Register `task` on the sysfs attribute's wait queue (kernfs poll
+/// parity): the reference's kernfs attributes are pollable and
+/// systemd-logind's console watch (/sys/class/tty/tty0/active) rides
+/// them. Without this entry, every poll()/epoll_wait() that watches a
+/// sysfs fd took the NotWired path: the round unwound ALL its queue
+/// registrations and fell back to the 10 ms re-check slice — no waker
+/// but the slice timer. A slice timer whose wake is consumed (the
+/// timer-delivery hole) then parks the watcher forever with zero
+/// registrations: the systemd-logind freeze on ub2404 (a lost slice
+/// wake left logind parked with ep.wq and every fd queue empty, all
 /// Register `task` on the timerfd's wait queue; timerfd_expire_notify
 /// wakes it when the timer fires.
 fn timerfd_poll_wait(file: &crate::fs::File, task: *mut crate::process::task::Task) -> bool {

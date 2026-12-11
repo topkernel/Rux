@@ -22,87 +22,36 @@ use alloc::format;
 
 pub mod arch;
 
-/// Print initialization status message
+/// Print an initialization progress line (the per-subsystem boot
+/// report; the reference's pr_info probe lines are the model — e.g.
+/// "virtio_blk virtio1: [vda] ..." — plain "module: fact", no status
+/// column). Direct console write so the lines stay visible at
+/// loglevel=4 like every other boot-progress line.
 ///
-/// # Arguments
-/// - `module`: Module name
-/// - `desc`: Feature description
-/// - `success`: Whether successful
-///
-/// # Format
-/// Success: "module:             desc              [ok]"
-/// Failure: Red line "module:             desc              [fail]"
-pub fn print_status(module: &str, desc: &str, success: bool) {
-    print_status_ex(module, desc, if success { Some(true) } else { Some(false) });
+/// - `module`: subsystem prefix
+/// - `desc`: the fact being reported (carries its own outcome)
+pub fn print_status(module: &str, desc: &str, _success: bool) {
+    print_status_ex(module, desc, None);
 }
 
-/// Print initialization status message with extended status support.
-///
-/// # Arguments
-/// - `module`: Module name
-/// - `desc`: Feature description
-/// - `success`: Some(true) = [ok], Some(false) = [fail], None = [done] (neutral)
+/// Same line; `success` = Some(false) appends "(failed)".
 pub fn print_status_ex(module: &str, desc: &str, success: Option<bool>) {
-    // ANSI color codes
-    const RED: &[u8] = b"\x1b[31m";
-    const RESET: &[u8] = b"\x1b[0m";
-    const OK: &[u8] = b"[ok]";
-    const FAIL: &[u8] = b"[fail]";
-    const DONE: &[u8] = b"[done]";
-
     // Stage the whole line, then ONE batched console write
-    // (perf-console): the old per-byte putchar loop paid a full UART
-    // irqsave lock pair plus per-byte 16550 register traffic on every
-    // one of the ~150 boot-table lines. Widths: 5 (RED) + 16 + 2 + 32
-    // + 3 + 6 (FAIL) + 5 (RESET) + 1 (NL) = 70 max.
-    fn push(line: &mut [u8; 80], n: &mut usize, bytes: &[u8]) {
+    // (perf-console). 512 bytes fit the full boot command line.
+    fn push(line: &mut [u8; 512], n: &mut usize, bytes: &[u8]) {
         let room = line.len() - *n;
         let take = bytes.len().min(room);
         line[*n..*n + take].copy_from_slice(&bytes[..take]);
         *n += take;
     }
-    let mut line = [0u8; 80];
+    let mut line = [0u8; 512];
     let mut n = 0usize;
-
-    // Print red start code on failure
-    if success == Some(false) {
-        push(&mut line, &mut n, RED);
-    }
-
-    // Print module name + colon (fixed width 16 chars, left-aligned)
     push(&mut line, &mut n, module.as_bytes());
-    push(&mut line, &mut n, b":");
-    let module_len = module.len() + 1; // +1 for colon
-    if module_len < 16 {
-        let pad = 16 - module_len;
-        push(&mut line, &mut n, &[b' '; 16][..pad]);
-    }
-
-    // Print description (fixed width 32 chars, left-aligned, truncate if too long)
-    // Print 2 spaces first as column separator
-    push(&mut line, &mut n, b"  ");
-    let desc_bytes = desc.as_bytes();
-    let desc_len = if desc_bytes.len() > 32 { 32 } else { desc_bytes.len() };
-    push(&mut line, &mut n, &desc_bytes[..desc_len]);
-    if desc_len < 32 {
-        let pad = 32 - desc_len;
-        push(&mut line, &mut n, &[b' '; 32][..pad]);
-    }
-    // Leave 3 spaces before status column for alignment
-    push(&mut line, &mut n, b"   ");
-
-    // Print status symbol
-    match success {
-        Some(true) => push(&mut line, &mut n, OK),
-        Some(false) => push(&mut line, &mut n, FAIL),
-        None => push(&mut line, &mut n, DONE),
-    }
-
-    // Print color reset code on failure
+    push(&mut line, &mut n, b": ");
+    push(&mut line, &mut n, desc.as_bytes());
     if success == Some(false) {
-        push(&mut line, &mut n, RESET);
+        push(&mut line, &mut n, b" (failed)");
     }
-
     push(&mut line, &mut n, b"\n");
     crate::console::puts_bytes(&line[..n]);
 }
@@ -339,25 +288,7 @@ pub fn rust_main_tail() -> ! {
 
     // ========== Heap initialized, format! can be used below ==========
 
-    // Print boot message (batched: one console write per constant —
-    // perf-console; identical byte stream to the old per-byte putchar
-    // loop, raw \n, no CR expansion)
-    {
-        crate::console::puts_bytes(b"\x1b[33m");
-        crate::console::puts_bytes(b"Kernel starting...\n\n");
-        crate::console::puts_bytes(b"\x1b[0m");
-    }
-
-    // Print table header (batched, same rationale)
-    {
-        crate::console::puts_bytes(b"\x1b[36m");
-        // Module(16) + 2 spaces + Description(32) + 3 spaces + Status
-        crate::console::puts_bytes(b"Module            Description                        Status\n");
-        crate::console::puts_bytes(b"----------------  --------------------------------   --------\n");
-        crate::console::puts_bytes(b"\x1b[0m");
-    }
-
-    print_status("console", "UART ns16550a driver", true);
+    print_status("console", "16550 UART driver", true);
 
     // Initialize SMP multi-core support info
     {
@@ -367,10 +298,6 @@ pub fn rust_main_tail() -> ! {
         }
     }
 
-    print_status("trap", "stvec handler installed", true);
-    print_status("trap", "ecall syscall handler", true);
-    print_status("mm", "Sv39 3-level page table", true);
-    print_status("mm", "satp CSR configured", true);
     print_status("mm", "buddy allocator order 0-12", true);
 
     // Display heap size using config value
@@ -443,14 +370,7 @@ pub fn rust_main_tail() -> ! {
         }
         if let Some(cmdline) = cmdline::get_cmdline() {
             if !cmdline.is_empty() {
-                // Truncate long cmdline
-                let display = if cmdline.len() > 22 {
-                    let end = cmdline.floor_char_boundary(22);
-                    format!("cmd: {}...", &cmdline[..end])
-                } else {
-                    format!("cmd: {}", cmdline)
-                };
-                print_status("boot", &display, true);
+                print_status("boot", &format!("command line: {}", cmdline), true);
             }
         }
 
@@ -462,7 +382,7 @@ pub fn rust_main_tail() -> ! {
         {
             let primary = cmdline::get_console_device();
             if primary == "ttyS0" {
-                print_status("console", "console=ttyS0 (ns16550a uart)", true);
+                print_status("console", "console=ttyS0", true);
             } else {
                 print_status(
                     "console",
@@ -937,7 +857,6 @@ pub fn rust_main_tail() -> ! {
                         true,
                     );
                 } else {
-                    print_status("net", "bad ip= ignored (keep 10.0.2.15)", false);
                 }
             }
             // P1 IPv6: SLAAC link-local (fe80::/64 + EUI-64) + Router
@@ -1110,7 +1029,6 @@ pub fn rust_main_tail() -> ! {
         // Enable external interrupts
         {
             arch::trap::enable_external_interrupt();
-            print_status("trap", "sie.SEIE enabled", true);
         }
 
         // ========== Graphics System Initialization (VirtIO-GPU) ==========
@@ -1807,10 +1725,6 @@ pub extern "C" fn rust_main_impl() -> ! {
                 }
             }
         }
-        crate::println!(
-            "boot: static regions phys_end={:#x} heap_region_end={:#x} heap={:#x}+{:#x} slab={:#x}+{:#x}",
-            phys_end, heap_region_end, heap_start, heap_size, slab_start, slab_size
-        );
         HEAP_SIZE_EFF.store(heap_size, core::sync::atomic::Ordering::Release);
         HEAP_SLAB_END_EFF.store(
             heap_start + heap_size + slab_size,

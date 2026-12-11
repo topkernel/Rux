@@ -3174,201 +3174,6 @@ pub mod riscv64 {
         // INV-ARCH-TRAP-26 (collected 2026-11-27 from riscv64/trap.rs): verbatim body; callers use the safe
         // wrapper at the original path — obligations unchanged.
 
-        /// SIGILL-FORENSIC (gnome-sigill): console dump of the dying task's VMA
-        /// table + the faulting page's PTE/content. One-shot per death; only runs
-        /// on the (rare) user-mode illegal-instruction path, so the serial cost is
-        /// acceptable even for large processes.
-        pub(crate) fn sigill_mapping_forensics(pid: usize, epc: usize)  {
-
-            use crate::mm::vma::VmaType;
-
-            let task = match crate::sched::current() {
-                Some(t) => t,
-                None => return,
-            };
-            // Current task's typed handle (trap context).
-            let mm = task.address_space_arc();
-            let mm = match mm {
-                Some(m) => m,
-                None => {
-                    // HOTPATH-PRINT: fatal-path forensics — once per SIGILL death dump
-                    crate::pr_info!("SIGILL-FORENSIC pid={} no-mm", pid);
-                    return;
-                }
-            };
-
-            let page = epc & !0xFFFusize;
-            // (start, end, "rwx", "anon|file|dev|shm", contains_epc, file-start or 0)
-            let mut rows: alloc::vec::Vec<(usize, usize, alloc::string::String, &'static str, bool, usize)> =
-                alloc::vec::Vec::new();
-            {
-                let vma_mgr = mm.vma_read();
-                for vma in vma_mgr.iter() {
-                    let f = vma.flags();
-                    let perms = [
-                        if f.is_readable() { "r" } else { "-" },
-                        if f.is_writable() { "w" } else { "-" },
-                        if f.is_executable() { "x" } else { "-" },
-                    ]
-                    .concat();
-                    let ty = match vma.vma_type() {
-                        VmaType::Anonymous => "anon",
-                        VmaType::FileBacked => "file",
-                        VmaType::Device => "dev",
-                        VmaType::SharedMemory => "shm",
-                    };
-                    let contains = epc >= vma.start().as_usize() && epc < vma.end().as_usize();
-                    let file_start = if vma.vma_type() == VmaType::FileBacked {
-                        vma.start().as_usize()
-                    } else {
-                        0
-                    };
-                    rows.push((
-                        vma.start().as_usize(),
-                        vma.end().as_usize(),
-                        perms,
-                        ty,
-                        contains,
-                        file_start,
-                    ));
-                }
-            }
-            // HOTPATH-PRINT: fatal-path forensics — once per SIGILL death dump
-            crate::pr_info!(
-                "SIGILL-FORENSIC pid={} epc={:#x} page={:#x} vmas={}",
-                pid, epc, page, rows.len()
-            );
-            for (s, e, perms, ty, contains, file_start) in &rows {
-                let path = if *file_start != 0 {
-                    mm.get_vma_file(*file_start)
-                        .map(|fl| fl.path())
-                        .unwrap_or_default()
-                } else {
-                    alloc::string::String::new()
-                };
-                // HOTPATH-PRINT: fatal-path forensics — once per SIGILL death dump
-                crate::pr_info!(
-                    "  VMA {:#x}-{:#x} {} {} {}{}",
-                    s, e, perms, ty,
-                    if *contains { "=> EPC " } else { "" },
-                    path
-                );
-            }
-            if !rows.iter().any(|r| r.4) {
-                // HOTPATH-PRINT: fatal-path forensics — once per SIGILL death dump
-                crate::pr_info!("SIGILL-FORENSIC: epc NOT COVERED by any VMA");
-            }
-
-            // PTE + page content via a direct page-table walk (independent of the
-            // fault path; same technique as coredump's dump_read).
-            use crate::arch::mm::{phys_to_virt, PhysAddr};
-            let root = mm.root_ppn();
-            let page = page as u64;
-            let mut pte_addr = (root << 12) + ((page >> 30) & 0x1FF) * 8;
-            // SAFETY: walk reads valid page-table pages of the pinned mm.
-            let mut pte = {
-                unsafe {
-                core::ptr::read_volatile(phys_to_virt(PhysAddr::new(pte_addr)).0 as *const u64)
-                }
-            };
-            let mut level = 2u32;
-            loop {
-                let leaf = pte & 0xE != 0;
-                if leaf || level == 0 {
-                    break;
-                }
-                let next = ((pte >> 10) & 0xFFF_FFFF_FFFF) << 12;
-                let shift = 12 + 9 * (level - 1);
-                pte_addr = next + ((page >> shift) & 0x1FF) * 8;
-                // SAFETY: same as above.
-                pte = {
-                    unsafe {
-                    core::ptr::read_volatile(phys_to_virt(PhysAddr::new(pte_addr)).0 as *const u64)
-                    }
-                };
-                if pte & 1 == 0 {
-                    break;
-                }
-                level -= 1;
-            }
-            // HOTPATH-PRINT: fatal-path forensics — once per SIGILL death dump
-            crate::pr_info!("SIGILL-FORENSIC epc-page PTE @{:#x} = {:#x}", pte_addr, pte);
-            // SIGILL-stamp report: is the epc frame one the file-fill path stamped
-            // (a genuine text page), and for whom?
-            if pte & 1 != 0 {
-                let pfn = ((pte >> 10) & 0xFFF_FFFF_FFFF) as usize;
-                match crate::mm::page_desc::text_stamp_get(pfn) {
-                    Some((owner_pid, owner_va)) => {
-                        // HOTPATH-PRINT: fatal-path forensics — once per SIGILL death dump
-                        crate::pr_info!(
-                            "SIGILL-FORENSIC epc-frame STAMPED pfn={:#x} owner_pid={} owner_va={:#x}",
-                            pfn, owner_pid, owner_va
-                        );
-                    }
-                    None => {
-                        // HOTPATH-PRINT: fatal-path forensics — once per SIGILL death dump
-                        crate::pr_info!(
-                            "SIGILL-FORENSIC epc-frame NOT stamped pfn={:#x} (never a file-fill page, or stamp lost)",
-                            pfn
-                        );
-                    }
-                }
-            }
-            if pte & 1 == 0 {
-                return;
-            }
-            // Leaf PTE at `level` (0=4K, 1=2M, 2=1G): physical base of the mapping
-            // with the low PPN bits (large-page alignment) masked off.
-            let leaf_shift = 12 + 9 * level; // bytes covered by this leaf
-            let leaf_mask = (1u64 << leaf_shift) - 1;
-            let phys_base = ((pte >> 10) << 12) & !leaf_mask;
-            let kv_page =
-                phys_to_virt(PhysAddr::new(phys_base + (page & leaf_mask))).0 as usize;
-            // SAFETY: page is resident (PTE valid); dump raw words.
-            {
-                let p64 = kv_page as *const u64;
-                let mut words = [0u64; 8];
-                for (i, w) in words.iter_mut().enumerate() {
-                    unsafe {
-                    *w = core::ptr::read_volatile(p64.add(i));
-                    }
-                }
-                // HOTPATH-PRINT: fatal-path forensics — once per SIGILL death dump
-                crate::pr_info!(
-                    "SIGILL-FORENSIC page[0..8]: {:016x} {:016x} {:016x} {:016x} {:016x} {:016x} {:016x} {:016x}",
-                    words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7]
-                );
-                let off_words = (((epc as u64) & 0xFFF) as usize / 8).saturating_sub(2);
-                let mut w2 = [0u64; 5];
-                for (i, w) in w2.iter_mut().enumerate() {
-                    unsafe {
-                    *w = core::ptr::read_volatile(p64.add(off_words + i));
-                    }
-                }
-                // HOTPATH-PRINT: fatal-path forensics — once per SIGILL death dump
-                crate::pr_info!(
-                    "SIGILL-FORENSIC epc-16..+24: {:016x} {:016x} {:016x} {:016x} {:016x}",
-                    w2[0], w2[1], w2[2], w2[3], w2[4]
-                );
-                // SIGILL-FORENSIC full page dump (r9 corruption hunt): 64 rows of
-                // 8 u64s — the whole 4 KiB faulting page, so the exact corruption
-                // shape (splice points, shifted runs) is recoverable host-side.
-                for row in 0..64usize {
-                    let mut w8 = [0u64; 8];
-                    for (i, w) in w8.iter_mut().enumerate() {
-                        unsafe {
-                        *w = core::ptr::read_volatile(p64.add(row * 8 + i));
-                        }
-                    }
-                    // HOTPATH-PRINT: fatal-path forensics — once per SIGILL death dump
-                    crate::pr_info!(
-                        "FDP{:03x}: {:016x} {:016x} {:016x} {:016x} {:016x} {:016x} {:016x} {:016x}",
-                        row, w8[0], w8[1], w8[2], w8[3], w8[4], w8[5], w8[6], w8[7]
-                    );
-                }
-            }
-        }
-
         // INV-ARCH-TRAP-27 (collected 2026-11-27 from riscv64/trap.rs): verbatim body; callers use the safe
         // wrapper at the original path — obligations unchanged.
 
@@ -10209,17 +10014,28 @@ pub mod x86_64 {
             // the user-visible GS was already pinned to the per-CPU base).
             let fs_prev = prev.thread().fs_base;
             let fs_next = next.thread().fs_base;
+            // 122nd (segfault-at-0x28 storm, stab-r2 monkey 2026-12-11): the
+            // FS install is UNCONDITIONAL — the reference's __switch_to
+            // writes next's fsbase on every switch (x86_fsgsbase_load /
+            // wrmsrl), no cached-mirror skip. The skip silently assumed
+            // the mirror always equals the live MSR, but a mirror-only
+            // writer (fork's CLONE_SETTLS arm via set_user_tls writes the
+            // mirror of a NOT-YET-RUNNING child; the MSR write was
+            // deferred to the first switch-in "when it differs") leaves a
+            // window where mirror==fs_prev while the MSR holds the
+            // outgoing TLS: the skip then starts the child on the WRONG
+            // TLS and its loader faults at NULL+0x28 (stab-r2: sh and dd
+            // children crashing at fixed ips 0x2aaaaab00764 /
+            // 0x555555560976, intermittent under the monkey loop).
+            // Unconditional install kills the class by construction; the
+            // write is one wrfsbase/wrmsr per switch.
             if crate::arch::x86_64::cpu::fsgsbase_enabled() {
-                if fs_next != fs_prev {
-                    // SAFETY: CR4.FSGSBASE armed (gates this branch); fs_next is
-                    // the incoming task's cached canonical base.
-                     crate::arch::x86_64::cpu::wrfsbase(fs_next) ;
-                }
+                // SAFETY: CR4.FSGSBASE armed (gates this branch); fs_next is
+                // the incoming task's cached canonical base.
+                 crate::arch::x86_64::cpu::wrfsbase(fs_next) ;
             } else {
-                if fs_next != fs_prev {
-                    // SAFETY: cached per-task mirror value.
-                     wrmsr(MSR_FS_BASE, fs_next) ;
-                }
+                // SAFETY: cached per-task mirror value.
+                 wrmsr(MSR_FS_BASE, fs_next) ;
             }
             let cc_c3 = crate::debug::cctx::now();
             crate::debug::cctx::add(&crate::debug::cctx::CW_MSR_NS, cc_c2);
@@ -11898,18 +11714,6 @@ pub mod x86_64 {
                     while v > 0 && n < buf.len() { buf[n] = HEX[(v % 16) as usize]; v /= 16; n += 1; }
                     for i in (0..n).rev() { pc(buf[i]); }
                 }
-                let rsp = crate::debug::forensics_edges::sp_read_raw();
-                let (lo, hi) = crate::arch::x86_64::smp::ap_boot_stacks_range();
-                let (lo, hi) = (lo as u64, hi as u64);
-                let in_boots = rsp >= lo && rsp < hi;
-                let slot = (rsp - lo) / crate::config::SMP_BOOT_STACK_SIZE as u64;
-                for &b in b"smp: ap_entry cpu=" { pc(b); }
-                pdec(cpu as u64);
-                for &b in b" rsp=0x" { pc(b); }
-                phex(rsp);
-                for &b in b" bootslot=" { pc(b); }
-                if in_boots { pdec(slot); } else { pc(b'-'); }
-                pc(b'\n');
             }
 
             // RACE-FORENSICS (x86-smprace): a second execution of ap_entry64 for
@@ -12669,17 +12473,20 @@ pub mod x86_64 {
                         );
                         }
                     }
-                    crate::pr_info!(
-                        "fpu: OSXSAVE+XCR0={:#x}{} (cpu feature mask {:#x}, xsave area {:#x} = rt_sigframe fpstate reserve)",
-                        ((hi as u64) << 32) | lo as u64,
-                        if (((hi as u64) << 32) | lo as u64) & 4 != 0 {
-                            " AVX"
-                        } else {
-                            " NO-AVX"
-                        },
-                        mask,
-                        d_ebx,
-                    );
+                    // BSP-only report: fpu_init runs per CPU; the
+                    // reference prints the XSAVE feature list once.
+                    if crate::arch::cpu_id() == 0 {
+                        crate::pr_info!(
+                            "fpu: OSXSAVE+XCR0={:#x}{} (xsave area {:#x})",
+                            ((hi as u64) << 32) | lo as u64,
+                            if (((hi as u64) << 32) | lo as u64) & 4 != 0 {
+                                " AVX"
+                            } else {
+                                " NO-AVX"
+                            },
+                            d_ebx,
+                        );
+                    }
                 } else {
                     crate::pr_warn!(
                         "fpu: CPU reports no OSXSAVE (ecx={:#x}) — AVX stays disabled",
@@ -13240,22 +13047,6 @@ pub mod x86_64 {
                     // Page handled, re-execute instruction
                 }
                 MmFaultResult::Segfault => {
-                    // HOTPATH-PRINT: budget-gated (8/boot) — one line per user
-                    // SIGSEGV fault otherwise; the per-task death report below
-                    // carries the full forensics.
-                    static SEGV_N: core::sync::atomic::AtomicU32 =
-                        core::sync::atomic::AtomicU32::new(0);
-                    if SEGV_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
-                    crate::pr_err!(
-                        "pagefault: Segfault at {:#x}, rip={:#x}, rsp={:#x}, pid={}, mode={}, fill_site={}",
-                        fault_addr,
-                        regs.rip,
-                        regs.rsp,
-                        crate::sched::get_current_pid(),
-                        if regs.kernel_mode() { "kernel" } else { "user" },
-                        crate::arch::mm::page_fault::FILL_REFUSAL_SITE.load(core::sync::atomic::Ordering::Relaxed)
-                    );
-                    }
                     if regs.user_mode() {
                         // Linux semantics: route user-mode faults through signal
                         // delivery (force_sig_fault) — an installed SIGSEGV
@@ -13607,25 +13398,26 @@ pub mod x86_64 {
                 }
             }
             segv_hist_note(fault_addr);
-            let pid = crate::sched::get_current_pid();
-            // sc112: name the crashing process — the memfd USB DDK PnP NULL-walk
-            // kills an unnamed samgr SA host; comm decides which image cfg to cut.
-            let comm = crate::sched::current()
-                .map(|t|  (*t).comm() )
-                .map(|c| core::str::from_utf8(c).unwrap_or(""))
-                .unwrap_or("")
-                .trim_end_matches('\0');
-            // One bounded report per user SIGSEGV death (8/boot cap; the
-            // old per-class budgets fed a multi-line forensic walk). The
-            // die latch MUST be released on every exit path — a report
-            // exit that returns with it held parked whole CPUs (the
-            // usb_host storm face).
+            // One line per user SIGSEGV death (8/boot cap) — the reference's
+            // show-signal shape (traps: comm[pid] segfault at ...): names the
+            // crashing process without a forensic walk. The reference prints
+            // nothing beyond this line; the leaf-pte/VMA walk lives in the
+            // tracefs fault events when needed.
             static SEGVD_REPORTS: core::sync::atomic::AtomicUsize =
                 core::sync::atomic::AtomicUsize::new(0);
             if SEGVD_REPORTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
+                let comm = crate::sched::current()
+                    .map(|t| (*t).comm())
+                    .map(|c| core::str::from_utf8(c).unwrap_or(""))
+                    .unwrap_or("")
+                    .trim_end_matches('\0');
                 crate::pr_err!(
-                    "USEGV pid={} comm='{}' rip={:#x} cr2={:#x} rsp={:#x}",
-                    pid, comm, regs.rip, fault_addr, regs.rsp
+                    "traps: {}[{}] segfault at {:#x} ip {:#x} sp {:#x}",
+                    comm,
+                    crate::sched::get_current_pid(),
+                    fault_addr,
+                    regs.rip,
+                    regs.rsp
                 );
                 // The mapping that holds the fault address, with its
                 // permissions — a "Permission denied" fault is a write to a
@@ -17209,7 +17001,7 @@ irq_exit_maybe_preempt_kernel(regs_ref);
             pub fn init()  {
 
                 {
-                    println!("mm: x86_64 4-level page tables (building real PML4)");
+                    println!("mm: x86_64 4-level page tables");
 
                     let static_root = PtTable::static_root();
                     static_root.zero_entries();
@@ -17299,12 +17091,6 @@ irq_exit_maybe_preempt_kernel(regs_ref);
                     // SAFETY: single-CPU boot section; no concurrent reader exists.
                     { unsafe { KERNEL_MAP.size = image_size } };
 
-                    println!(
-                        "mm: switched CR3 to real PML4 (phys {:#x}), image {:#x}-{:#x}",
-                        root_phys,
-                        kernel_virt,
-                        kernel_virt + image_size as u64
-                    );
 
                     // Arm PCID now: CR3 holds the clean (low bits 0) static root.
                     // Context switches from here on carry a per-mm PCID + NOFLUSH;
@@ -18083,11 +17869,21 @@ irq_exit_maybe_preempt_kernel(regs_ref);
                         // layout).
                         if is_write && !is_exec {
                             let vma_mgr = addr_space.vma_read();
-                            let vma_ok = vma_mgr
+                            let vma_info = vma_mgr
                                 .find(page_virt_addr)
-                                .map(|v| v.flags().is_writable() && !v.flags().is_shared())
-                                .unwrap_or(false);
+                                .map(|v| {
+                                    (
+                                        v.flags().is_writable() && !v.flags().is_shared(),
+                                        v.start().as_usize(),
+                                        v.end().as_usize(),
+                                        v.flags().bits(),
+                                    )
+                                });
                             drop(vma_mgr);
+                            let vma_ok = vma_info
+                                .as_ref()
+                                .map(|vi| vi.0)
+                                .unwrap_or(false);
                             if vma_ok {
                                 if let Some(old) =
                                     crate::arch::x86_64::mm::page_fault::read_pte_raw(
@@ -18100,6 +17896,27 @@ irq_exit_maybe_preempt_kernel(regs_ref);
                                         | PageTableEntry::W
                                         | PageTableEntry::A
                                         | PageTableEntry::D;
+                                    // Stale-RO hunt (forensics build): report the
+                                    // first restorations — the surviving helper's
+                                    // maps pairs with the exact faulting page.
+                                    {
+                                        use core::sync::atomic::{AtomicU32, Ordering};
+                                        static RO_REST_REPORTS: AtomicU32 = AtomicU32::new(0);
+                                        let n = RO_REST_REPORTS.fetch_add(1, Ordering::Relaxed);
+                                        if n < 32 {
+                                            let vi = vma_info.unwrap_or((false, 0, 0, 0));
+                                            crate::pr_info!(
+                                                "RO-REST pid {} addr {:#x} leaf {:#x}->{:#x} vma [{:#x}-{:#x}] flags {:#x}",
+                                                crate::process::current_pid(),
+                                                fault_addr.bits(),
+                                                old,
+                                                new_bits,
+                                                vi.1,
+                                                vi.2,
+                                                vi.3,
+                                            );
+                                        }
+                                    }
                                     crate::arch::x86_64::mm::page_fault::write_pte_raw(
                                         root_ppn,
                                         fault_addr,
@@ -18133,19 +17950,6 @@ irq_exit_maybe_preempt_kernel(regs_ref);
                     vma = vma_mgr.find(page_virt_addr);
                     if vma.is_none() {
                         drop(vma_mgr);
-                        // Budgeted refusal print (12/boot): absent on BOTH
-                        // finds — the true-gap face (the racing thread
-                        // really unmapped), which the expansion fallback
-                        // decides.
-                        static MISS_N: core::sync::atomic::AtomicUsize =
-                            core::sync::atomic::AtomicUsize::new(0);
-                        if MISS_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 12 {
-                            crate::pr_err!(
-                                "UFILL-MISS2 pid={} addr={:#x} — absent on retry",
-                                crate::process::current_pid(),
-                                fault_addr.as_usize()
-                            );
-                        }
                         return try_expand_stack(addr_space, fault_addr, flags, root_ppn);
                     }
                 }
@@ -18330,21 +18134,6 @@ irq_exit_maybe_preempt_kernel(regs_ref);
                                 .as_ref()
                                 .is_some_and(|f| crate::fs::tmpfs::is_tmpfs_file(f.as_ref()));
                         if fully_past && !tmpfs_shared_write {
-                            crate::pr_err!(
-                                "pagefault: SIGBUS forensics: addr {:#x} vma_start {:#x} vma_off {:#x} file_off {:#x} eff_size {:#x} mmap_snap_size {:#x} fd {} pid {} path {}",
-                                page_virt_addr.as_usize(),
-                                vma_start,
-                                vma_offset,
-                                file_offset,
-                                effective_size,
-                                vma_file_size as usize,
-                                vma_file_fd,
-                                crate::process::current_pid(),
-                                vm_file
-                                    .as_ref()
-                                    .map(|f| f.path())
-                                    .unwrap_or_default(),
-                            );
                             return MmFaultResult::BusError;
                         }
 

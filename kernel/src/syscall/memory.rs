@@ -1581,7 +1581,6 @@ pub fn sys_mprotect(args: [u64; 6]) -> i64 {
         // Name the tree state at failure: GAP in the failing range vs
         // wrong-flags, plus the neighboring VMAs (bounded, failure-only
         // so volume is negligible).
-        mprotect_fail_forensics(args[0] as usize, args[1] as usize);
     } else if crate::trace::EVENT_SYSCALLTRACE.armed()
         && (args[2] as u32) & 0x6 == 0
     {
@@ -1596,93 +1595,6 @@ pub fn sys_mprotect(args: [u64; 6]) -> i64 {
     }
     ret
 }
-
-/// cfi4: VMA-tree state dump for a failed mprotect (see sys_mprotect).
-/// Verdict line: is [addr, addr+len) fully covered (wrong-flags class)
-/// or is there a GAP (a lost/mis-split mapping — the fill desync class).
-/// Then up to 6 overlapping/adjacent VMAs within +/-32MB, flags/type/
-/// fd/offset/origin — enough to name which operation ate the mapping.
-fn mprotect_fail_forensics(addr: usize, length: usize) {
-    let Some(current_task) = crate::sched::current() else {
-        return;
-    };
-    let Some(addr_space) = current_task.address_space() else {
-        return;
-    };
-    let end = addr.saturating_add(length);
-    {
-        let vma_mgr = addr_space.vma_read();
-        // Coverage verdict: walk the intersection set.
-        let mut covered_to = addr;
-        let mut gap_at: Option<usize> = None;
-        for v in vma_mgr.iter() {
-            let vs = v.start().as_usize();
-            let ve = v.end().as_usize();
-            if ve <= addr {
-                continue;
-            }
-            if vs >= end {
-                break;
-            }
-            if vs > covered_to {
-                gap_at = Some(covered_to);
-                break;
-            }
-            covered_to = covered_to.max(ve);
-            if covered_to >= end {
-                break;
-            }
-        }
-        if covered_to < end && gap_at.is_none() {
-            gap_at = Some(covered_to);
-        }
-        match gap_at {
-            // HOTPATH-PRINT: mprotect fail forensics; called only from the ret!=0 arm (1630)
-            Some(g) => crate::pr_info!(
-                "MPROTECT-FOR: range GAP at {:#x} (wanted {:#x}..{:#x})",
-                g,
-                addr,
-                end
-            ),
-            // HOTPATH-PRINT: mprotect fail forensics; called only from the ret!=0 arm (1630)
-            None => crate::pr_info!(
-                "MPROTECT-FOR: range COVERED (flags/perm class) {:#x}..{:#x}",
-                addr,
-                end
-            ),
-        }
-        // Neighbor VMAs (bounded).
-        let lo = addr.saturating_sub(0x200_0000);
-        let hi = end.saturating_add(0x200_0000);
-        let mut shown = 0usize;
-        for v in vma_mgr.iter() {
-            let vs = v.start().as_usize();
-            let ve = v.end().as_usize();
-            if ve <= lo || vs >= hi {
-                continue;
-            }
-            if shown >= 6 {
-                // HOTPATH-PRINT: mprotect fail forensics; 6-row cap inside the failure-only report
-                crate::pr_info!("MPROTECT-FOR: ... (capped)");
-                break;
-            }
-            // HOTPATH-PRINT: mprotect fail forensics; 6-row cap, failure-only report
-            crate::pr_info!(
-                "MPROTECT-FOR: vma {:#x}-{:#x} flags={:#x} type={:?} fd={} off={:#x} origin={}{}",
-                vs,
-                ve,
-                v.flags().bits(),
-                v.vma_type(),
-                v.file_fd(),
-                v.offset(),
-                v.origin().creator_name(),
-                if v.origin().is_forked() { "+FORK" } else { "" }
-            );
-            shown += 1;
-        }
-    }
-}
-
 fn sys_mprotect_inner(args: [u64; 6]) -> i64 {
     #[cfg(target_arch = "riscv64")]
     use crate::arch::mm::{PageTableEntry, PAGE_SIZE, PAGE_SHIFT, PageTable, VirtAddr};
@@ -1737,27 +1649,29 @@ fn sys_mprotect_inner(args: [u64; 6]) -> i64 {
         });
     }
 
-    // Validate arguments
+    // Validate arguments — the reference order is do_mprotect_pkey
+    // (mm/mprotect.c): start unaligned -> EINVAL; len == 0 -> 0 (a
+    // no-op success, not EINVAL); len = PAGE_ALIGN(len); align
+    // overflow (end <= start) -> ENOMEM. The old code rejected len == 0
+    // and never aligned the length, so the PTE rewrite below rounded its
+    // walk up while the VMA surgery split at the raw unaligned end — the
+    // two halves of one syscall disagreeing about its own range.
+    if addr % PAGE_SIZE as usize != 0 {
+        return -22_i64;  // EINVAL
+    }
     if length == 0 {
-        return -22_i64;  // EINVAL
+        return 0_i64;
     }
-
-    // Hostile length guard: a length near usize::MAX wraps the page
-    // round-up in the PTE walk below (num_pages) — EINVAL like the
-    // reference kernel's wrapped-end check.
-    if round_up_pages_checked(length).is_none() {
-        return -22_i64;  // EINVAL
-    }
+    let aligned_len = match round_up_pages_checked(length) {
+        Some(l) => l,
+        None => return -12_i64, // ENOMEM: PAGE_ALIGN wrapped the end
+    };
+    let length = aligned_len;
 
     // Unknown protection bits are EINVAL. PROT_GROWSDOWN/GROWSUP are
     // mprotect *flags* living in the high bits — accepted (and ignored,
     // since we operate on the exact range passed).
     if prot & !(crate::arch::mm::prot::PROT_MASK | 0x0100_0000 | 0x0200_0000) != 0 {
-        return -22_i64;  // EINVAL
-    }
-
-    // Address must be page aligned
-    if addr % PAGE_SIZE as usize != 0 {
         return -22_i64;  // EINVAL
     }
 

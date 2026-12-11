@@ -622,46 +622,6 @@ fn do_execve(pathname: &str, argv: &[alloc::string::String], envp: &[alloc::stri
     let (mut ec_path, mut ec_lookup, mut ec_read, mut ec_parse, mut ec_interp, mut ec_cred, mut ec_pre) =
         (0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
 
-    // EXECTRACE (dbus-activation hunt): activation children have been
-    // observed dying with their FORK comm (never exec'd). Trace execs of
-    // the binaries involved in D-Bus activation, and every exec issued by
-    // a task whose comm still says dbus-daemon (posix_spawn/vfork child
-    // pre-exec). Rate-limited; prints jiffies at start/end so the
-    // fork->exec latency is measurable from the console.
-    let xt_now = crate::drivers::timer::get_jiffies();
-    let xt_pid = crate::process::current_pid();
-    let xt_on = {
-        static XT_N: core::sync::atomic::AtomicUsize =
-            core::sync::atomic::AtomicUsize::new(0);
-        let caller_is_dbus = crate::sched::current()
-            .map(|c| c.comm().starts_with(b"dbus-daemon".as_slice()))
-            .unwrap_or(false);
-        let path_interesting = pathname.contains("python3.10")
-            || pathname.contains("dconf-service")
-            || pathname.contains("launch-helper")
-            || pathname.contains("dbus-daemon")
-            // ub-gfx (greeter-chain forensics): gdm's worker ladder.
-            || pathname.contains("gdm")
-            || pathname.contains("Xorg")
-            || pathname.contains("gnome-session")
-            || pathname.contains("accountsservice");
-        (caller_is_dbus || path_interesting)
-            && recursion_depth == 0
-            && XT_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 400
-    };
-    if xt_on {
-        let comm = crate::sched::current()
-            .map(|c| {
-                let raw = c.comm();
-                let len = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
-                core::str::from_utf8(&raw[..len]).unwrap_or("?")
-            })
-            .unwrap_or("?");
-        crate::pr_info!(
-            "EXECTRACE: START pid={} comm={} path={} jiffies={}",
-            xt_pid, comm, pathname, xt_now
-        );
-    }
 
     // Build full path
     let full_path = if pathname.starts_with('/') {
@@ -711,12 +671,6 @@ fn do_execve(pathname: &str, argv: &[alloc::string::String], envp: &[alloc::stri
     let mut program_data = read_file_via(&exec_file.file, exec_file.size);
     let mut main_attempt = 1;
     while program_data.is_none() && main_attempt < 3 {
-        crate::pr_err!(
-            "exec: transient read of {} failed (pid {}, attempt {}), retrying",
-            full_path.as_ref(),
-            crate::process::current_pid(),
-            main_attempt
-        );
         program_data = read_file_via(&exec_file.file, exec_file.size);
         main_attempt += 1;
     }
@@ -1060,13 +1014,6 @@ fn do_execve(pathname: &str, argv: &[alloc::string::String], envp: &[alloc::stri
                     mm.set_exe_text_key(key);
                 }
             }
-            if xt_on {
-                crate::pr_info!(
-                    "EXECTRACE: OK pid={} path={} dt_jiffies={}",
-                    xt_pid, full_path.as_ref(),
-                    crate::drivers::timer::get_jiffies().wrapping_sub(xt_now)
-                );
-            }
             // sc209 (leg 14): latch render_service's tgid for the FXRS
             // futex lifecycle tracer (SA 10 publish-wall forensics; see
             // the FXRS block in sync/futex.rs). The exec'ing task is the
@@ -1078,13 +1025,6 @@ fn do_execve(pathname: &str, argv: &[alloc::string::String], envp: &[alloc::stri
             0
         }
         Err(e) => {
-            if xt_on {
-                crate::pr_info!(
-                    "EXECTRACE: ERR pid={} path={} err={} dt_jiffies={}",
-                    xt_pid, full_path.as_ref(), e,
-                    crate::drivers::timer::get_jiffies().wrapping_sub(xt_now)
-                );
-            }
             // Roll back the credential changes: the old image keeps running.
             if let Some(saved) = cred_saved {
                 // SAFETY: current task pointer still valid on the error path.
@@ -1149,33 +1089,7 @@ pub fn sys_execve(args: SyscallArgs) -> i64 {
     } else {
         0
     };
-    // prodhunt2 (residual hang family): exec milestones. The silent
-    // case-hang variant (final-campaign write-boot1/2: fork returns, the
-    // child never produces output, NO sched-level signature — no affirm
-    // stall, no slot corpse, no gate print) needs the exec boundary
-    // named: ENTER without EXIT convicts a hang inside do_execve (ELF
-    // load / fs path); EXIT with rc<0 or a following user-side silence
-    // moves the hunt into the bench itself. Budget 16/boot, pr_warn on
-    // the cold path only.
-    {
-        static EXEC_MS_N: core::sync::atomic::AtomicU32 =
-            core::sync::atomic::AtomicU32::new(0);
-        if EXEC_MS_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 16 {
-            crate::pr_warn!(
-                "EXEC-ENTER pid={} path={}",
-                crate::process::current_pid(),
-                pathname_str
-            );
-        }
-    }
     let rc = do_execve(pathname_str, &argv, &envp, 0) as i64;
-    {
-        static EXEC_MX_N: core::sync::atomic::AtomicU32 =
-            core::sync::atomic::AtomicU32::new(0);
-        if EXEC_MX_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 16 {
-            crate::pr_warn!("EXEC-EXIT pid={} rc={}", crate::process::current_pid(), rc);
-        }
-    }
     if fp_t_exec != 0 {
         crate::debug::forkprof::add(crate::debug::forkprof::P_EXEC_TOTAL, fp_t_exec);
     }
@@ -1803,26 +1717,6 @@ pub fn sys_set_robust_list(args: SyscallArgs) -> i64 {
     }
 
     if let Some(current) = crate::sched::current() {
-        // childhang lane: who registers which head — the exit walk in
-        // exit_robust_list faults on an inherited/stale head every boot;
-        // name the setter and the address (budget 16/boot).
-        static SRL_N: core::sync::atomic::AtomicUsize =
-            core::sync::atomic::AtomicUsize::new(0);
-        if SRL_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 16 {
-            use crate::console::putchar_no_lock as rput;
-            let mut s = alloc::string::String::new();
-            use core::fmt::Write;
-            let _ = write!(
-                s,
-                "SET-ROBUST pid={} head={:#x} len={}\n",
-                current.pid(),
-                head as usize,
-                len
-            );
-            for &c in s.as_bytes() {
-                rput(c);
-            }
-        }
         // current is the running task's reference.
         current.set_robust_list(head, len);
     }

@@ -5797,3 +5797,65 @@ session before the first store). The restore makes the fault benign,
 but finding and fixing the writer is the real closure; the new
 `segv leaf pte` print gives every future occurrence the evidence for
 free.
+
+
+## W2 false-alarm investigation round (2026-12-11): the relL panic on
+## the lane branch traced to the already-linked race; main's funnel
+## already supersedes the fix
+
+Evidence: relL (lane branch, full systemd boot) panicked
+`W2-WAKE-REFUSED-SLEEPING` on a snapd thread during
+`kill_other_threads` sibling SIGKILLs; the panic's own anatomy showed
+`se.on_rq=false` with `state=RUNNING claim=1 on_cpu=true` at the
+unlocked re-read — a racing waker had linked and started the target
+microseconds after the funnel's locked read. On the lane branch the
+guard panicked on this benign already-linked refusal; the investigation
+round first shipped an ALREADY_LINKED verdict split on the lane, then
+the merge reconciliation found that main's evolved funnel already
+handles the shape end-to-end: on a refused insert,
+`ensure_linked_locked` reports a physically-linked target, the funnel
+sets RUNNING and reports the wake delivered, and the caller-side W2
+panic is unreachable for the race. No change to main was needed; the
+lane's split is superseded. relS (the round's boot) passed the same
+window with zero W2 reports on main's funnel.
+
+## mprotect reference-parity round (2026-12-11): len==0 is a no-op
+## success and PAGE_ALIGN precedes the range math
+
+Evidence: the reference `do_mprotect_pkey` (mm/mprotect.c) returns 0
+for len==0 and rounds the length up before any boundary math; the old
+code returned EINVAL for len==0 and split VMAs at the raw unaligned
+end while the PTE rewrite rounded its walk up — one syscall
+disagreeing with itself about its own range.
+
+Fix (syscall/memory.rs): addr-unaligned stays EINVAL, len==0 returns
+0, the length is page-rounded once (align overflow ENOMEM, as in the
+reference), and every downstream consumer (USER_END bound, coverage
+walk, EACCES scan, PTE rewrite, VMA surgery) uses the aligned length.
+Unit test 8a (tests/mem_mmap.rs) pins both behaviors.
+
+## Unconditional FS-base install round (2026-12-11): the switch-in
+## cached-mirror skip started fork+exec children on the wrong TLS
+
+Evidence: the stab-r2 monkey run (Ubuntu 24.04 desktop, merged main
+release kernel) caught fork+exec'd children — dash subshells and dd —
+crashing at `segfault at 0x28` (NULL pointer + 0x28 offset) in the
+loader's first fs-relative access, intermittently, at fixed instruction
+addresses (0x2aaaaab00764 in the loader, 0x555555560976 in dd), with
+the kernel confirming `segv vma[0x28]: unmapped`.
+
+Root cause: the __switch_to FS install skipped the write when the
+incoming task's cached fs_base equaled the outgoing task's, assuming
+the mirror always equals the live MSR. The mirror has a mirror-only
+writer: fork's CLONE_SETTLS arm (set_user_tls) stores the child's TLS
+in the mirror of a task that has not run yet, deferring the MSR write
+to the first switch-in "when it differs". Any window where the mirror
+matches the outgoing task's mirror while the MSR holds that outgoing
+TLS starts the child on the wrong TLS.
+
+Fix (arch/unsafe.rs): the FS base installs UNCONDITIONALLY on every
+switch-in (one wrfsbase with FSGSBASE, one wrmsr without) — the
+reference's __switch_to parity. The class is eliminated by
+construction; the per-switch cost is one instruction. The stab-r3 run
+on the fixed kernel (this round's verification) shows zero segfaults
+through the full desktop boot and monkey window.

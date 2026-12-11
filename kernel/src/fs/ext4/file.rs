@@ -255,11 +255,6 @@ fn ext4_dio_read_batched(
         let avail = block_size - block_offset;
         let len = core::cmp::min(take, avail);
         if phys == 0 {
-            crate::fs::ext4::extent::exthunt_read_hole(
-                inode.ino,
-                &inode.block,
-                block_index,
-            );
             return match dst.put_zeroes(dst_off, len) {
                 Some(n) => Some(n),
                 None => None,
@@ -273,14 +268,6 @@ fn ext4_dio_read_batched(
                 None => return None,
             };
             let data = bio::bh_data(&bh);
-            crate::fs::ext4::extent::exthunt_rd_od(
-                inode.ino as u64,
-                block_index,
-                phys,
-                data[0],
-                data[1],
-                data.as_ptr(),
-            );
             let served = dst.put(dst_off, &data[block_offset..block_offset + len]);
             bio::brelse(bh);
             served
@@ -639,11 +626,6 @@ fn ext4_dio_read_batched(
             } else {
                 core::cmp::min(remaining, block_size)
             };
-            crate::fs::ext4::extent::exthunt_read_hole(
-                inode.ino,
-                &inode.block,
-                block_index,
-            );
             match dst.put_zeroes(buf_offset, zero_len) {
                 Some(n) => {
                     total_read += n;
@@ -706,12 +688,6 @@ fn ext4_dio_read_batched(
         // device sees no work before the drain's kick either way (chains
         // publish quietly), so deferral costs nothing and lets the drain
         // fuse this run with its predecessor when both are contiguous.
-        crate::fs::ext4::extent::exthunt_rd_batch(
-            inode.ino as u64,
-            block_index,
-            run_phys,
-            n as u32,
-        );
         req_dst[count] = buf_offset;
         req_off[count] = current_offset;
         req_len[count] = span_bytes;
@@ -763,12 +739,6 @@ fn ext4_file_read_perblock(
         // block 0 (superblock-backup garbage) — review 5.5 (稀疏洞读盘 0,
         // 非缓存路径).
         if this_block == 0 {
-            // rux:exthunt (retired dfx=exthunt): O_DIRECT hole verdict — see exthunt_read_hole.
-            crate::fs::ext4::extent::exthunt_read_hole(
-                inode.ino,
-                &inode.block,
-                block_index as u64,
-            );
             let remaining = to_read - total_read;
             let available_in_block = block_size - block_offset;
             let zero_len = core::cmp::min(remaining, available_in_block);
@@ -788,15 +758,6 @@ fn ext4_file_read_perblock(
                 .ok_or(errno::Errno::IOError.as_neg_i32())?;
 
             let data = bio::bh_data(&bh);
-            // rux:exthunt (retired dfx=exthunt): O_DIRECT serve truth (see exthunt_rd_od).
-            crate::fs::ext4::extent::exthunt_rd_od(
-                inode.ino as u64,
-                block_index as u64,
-                this_block,
-                data[0],
-                data[1],
-                data.as_ptr(),
-            );
             let remaining = to_read - total_read;
             let available_in_block = block_size - block_offset;
             let read_in_block = core::cmp::min(remaining, available_in_block);
@@ -1042,21 +1003,6 @@ fn ext4_file_read_cached_dst(
             while i < run_len {
                 let in_page_off = if i == 0 { page_offset } else { 0 };
                 let remaining_now = to_read - total_read;
-                // rux:exthunt (retired dfx=exthunt): frame-hit truth for the run's first page
-                // (a poisoned frame shows zeros here) — see exthunt_rd_hit.
-                if i == 0 {
-                    // page_data is a valid page-aligned pointer of
-                    // block_size bytes pinned by get_range_into.
-                    {
-                        let pd = run[0].1;
-                        crate::fs::ext4::extent::exthunt_rd_hit(
-                            ino,
-                            page_index,
-                            crate::fs::edges::volatile_read(pd),
-                            crate::fs::edges::volatile_read_at(pd, 1),
-                        );
-                    }
-                }
                 // page_data pointers are valid page-aligned
                 // pointers of block_size bytes pinned by get_range_into;
                 // the copy length is bounded by the contiguous span and the
@@ -1203,15 +1149,6 @@ fn ext4_file_read_cached_dst(
             if block_nr != 0 {
                 if let Some(bh) = bio::bread(fs.device, block_nr) {
                     let data = bio::bh_data(&bh);
-                    // rux:exthunt (retired dfx=exthunt): sync-fallback serve truth (see
-                    // exthunt_rd_serve).
-                    crate::fs::ext4::extent::exthunt_rd_serve(
-                        ino,
-                        page_index,
-                        block_nr,
-                        data[0],
-                        data[1],
-                    );
                     let avail = block_size_usize - page_offset;
                     let copy_len = core::cmp::min(remaining, avail);
                     // the audited ReadDst::put span — the raw
@@ -1237,11 +1174,6 @@ fn ext4_file_read_cached_dst(
                 return Err(errno::Errno::IOError.as_neg_i32());
             }
             // True hole: zero-fill in place.
-            crate::fs::ext4::extent::exthunt_read_hole(
-                inode.ino as u32,
-                &inode.block,
-                page_index,
-            );
             let avail = block_size_usize - page_offset;
             let zero_len = core::cmp::min(remaining, avail);
             // dst validity documented on ReadDst::put_zeroes.
@@ -1348,13 +1280,6 @@ fn fill_page_cache_batch(
             Err(_) => break, // metadata failure: stop extending the batch
         };
         if block_nr == 0 {
-            // rux:exthunt (retired dfx=exthunt): the reader just verdict "hole" from the cached
-            // root — see exthunt_read_hole.
-            crate::fs::ext4::extent::exthunt_read_hole(
-                inode.ino as u32,
-                &inode.block,
-                idx,
-            );
             // STOP the read-ahead window at the first hole — the
             // reference kernel's readahead discipline. Holes are never
             // page-cache entries, so walking past one only re-resolves
@@ -1413,13 +1338,6 @@ fn fill_page_cache_batch(
 
         match bio::bread_async_multi(fs.device, block_nr, submit_blocks, &completions[count]) {
             Some(bh) => {
-                // rux:exthunt (retired dfx=exthunt): batch submit truth (see exthunt_rd_batch).
-                crate::fs::ext4::extent::exthunt_rd_batch(
-                    ino,
-                    run_first,
-                    block_nr,
-                    submit_blocks,
-                );
                 bh_ptrs[count] = bh;
                 ra_idx[count] = run_first;
                 ra_blk[count] = block_nr;
@@ -1614,20 +1532,6 @@ impl<'a> DioWriteSrc<'a> {
         }
     }
 
-    /// One probe byte at request offset `off` (exthunt truth).
-    fn byte_at(&self, off: usize) -> u8 {
-        match self {
-            DioWriteSrc::Staging(b) => b[off],
-            DioWriteSrc::User { pins, .. } => {
-                let mut o = off;
-                let (p, _) = pins
-                    .next_piece(&mut o, off + 1)
-                    .expect("GUP write byte_at crossed a pin hole");
-                // alias readability as in gather.
-                crate::fs::edges::volatile_read(p as *const u8)
-            }
-        }
-    }
 }
 
 /// In-flight cap of the GUP write window — one chain per span, so the
@@ -2202,10 +2106,6 @@ fn ext4_file_write_src(
                             // a freshly allocated block whose disk contents
                             // are irrelevant — getblk_zero creates a zeroed
                             // dirty buffer without the disk read.
-                            // rux:exthunt (retired dfx=exthunt): unwritten-materialization zero.
-                            crate::fs::ext4::extent::exthunt_zzero(
-                                "mat", inode.ino, block_index, phys,
-                            );
                             {
                                 if let Some(bh) = bio::getblk_zero(fs.device, phys) {
                                     bio::bh_set_state_bit(&bh, crate::fs::bio::BufferState::BH_Dirty);
@@ -2256,10 +2156,6 @@ fn ext4_file_write_src(
                             // SAFETY: freshly allocated block; getblk_zero
                             // fabricates the zeroed dirty buffer without a
                             // disk read (full-block overwrite follows).
-                            // rux:exthunt (retired dfx=exthunt): hole-fill allocation zero.
-                            crate::fs::ext4::extent::exthunt_zzero(
-                                "hole", inode.ino, block_index, new_block,
-                            );
                             {
                                 if let Some(bh) = bio::getblk_zero(fs.device, new_block) {
                                     bio::brelse(bh);
@@ -2365,14 +2261,6 @@ fn ext4_file_write_src(
                 &mut data[block_offset..block_offset + write_in_block],
             );
 
-            // rux:exthunt (retired dfx=exthunt): the writer's (logical, phys, pattern) truth.
-            crate::fs::ext4::extent::exthunt_wr_put(
-                inode.ino,
-                block_index,
-                block_num,
-                wsrc.byte_at(buf_offset),
-                data.as_ptr(),
-            );
 
             // Deferred write-back: leave the buffer BH_Dirty in the block
             // cache instead of syncing it here. A synchronous write per

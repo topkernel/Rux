@@ -2361,81 +2361,6 @@ fn wake_thread_hint(t: &BinderThread, sync: bool) {
         t.kick_wake_refused.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     }
     // 118th kick forensics (rate-limited): the queue's TRUE state at the
-    // kick — waiters counter, entry count, each entry's task pid/state/
-    // woken flag. The wakewatch ring proved the victim's own W/R events
-    // never fire for counted kicks, so something else on this queue (or
-    // the queue's view of the thread) is off; this names it directly.
-    {
-        static KF_N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-        if KF_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 24 {
-            use crate::console::putchar_no_lock as putchar;
-            fn phex(mut v: u64) {
-                use crate::console::putchar_no_lock as putchar;
-                for sh in (0..16).rev() {
-                    let nb = ((v >> (sh * 4)) & 0xF) as u8;
-                    putchar(if nb < 10 { b'0' + nb } else { b'a' + nb - 10 });
-                }
-            }
-            fn pdec(mut v: u64) {
-                use crate::console::putchar_no_lock as putchar;
-                let mut buf = [0u8; 20];
-                let mut n = 0;
-                if v == 0 {
-                    putchar(b'0');
-                    return;
-                }
-                while v > 0 {
-                    buf[n] = b'0' + (v % 10) as u8;
-                    v /= 10;
-                    n += 1;
-                }
-                while n > 0 {
-                    n -= 1;
-                    putchar(buf[n]);
-                }
-            }
-            const M: &[u8] = b"\nKICK tid=";
-            for &b in M {
-                putchar(b);
-            }
-            pdec(t.tid as u64);
-            const M2: &[u8] = b" n=";
-            for &b in M2 {
-                putchar(b);
-            }
-            pdec(n as u64);
-            let (qlen, qdump) = t.wait.debug_entries();
-            const M3: &[u8] = b" waiters_cnt=";
-            for &b in M3 {
-                putchar(b);
-            }
-            pdec(qlen as u64);
-            for (pid, st, woken, oncpu) in qdump.iter().take(4) {
-                const M4: &[u8] = b" [pid=";
-                for &b in M4 {
-                    putchar(b);
-                }
-                pdec(*pid as u64);
-                const M5: &[u8] = b" st=";
-                for &b in M5 {
-                    putchar(b);
-                }
-                phex(*st as u64);
-                const M6: &[u8] = b" w=";
-                for &b in M6 {
-                    putchar(b);
-                }
-                putchar(if *woken { b'1' } else { b'0' });
-                const M7: &[u8] = b" oncpu=";
-                for &b in M7 {
-                    putchar(b);
-                }
-                putchar(if *oncpu { b'1' } else { b'0' });
-                putchar(b']');
-            }
-            putchar(b'\n');
-        }
-    }
 }
 
 /// sc163: post a transaction aimed at a forked-child node directly onto
@@ -7346,114 +7271,9 @@ fn binder_transaction(
                         t.to_tid(world),
                         thread.tid
                     );
-                    // Full stack walk at the mismatch (why=7 hunt, budget
-                    // 20): names every entry's direction so the boot log
-                    // shows whether the top is an unresolved OUTGOING txn
-                    // (the parity gap the SYNCSEND-GUARD now rejects) or
-                    // cross-thread bookkeeping. WORLD held — ConsoleWriter.
-                    static M7_N: core::sync::atomic::AtomicUsize =
-                        core::sync::atomic::AtomicUsize::new(0);
-                    if M7_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 20 {
-                        let mut w = crate::debug::backtrace::ConsoleWriter::new();
-                        use core::fmt::Write as _;
-                        let _ = writeln!(
-                            w,
-                            "R7-STACK pid={} tid={} reply-code{:#x} depth={}",
-                            proc.pid,
-                            thread.tid,
-                            tr.code,
-                            thread.st(world).txn_stack.len()
-                        );
-                        for (i, e) in thread.st(world).txn_stack.iter().enumerate().rev() {
-                            // SAFETY: reads under WORLD.
-                            let _ = writeln!(
-                                w,
-                                "  R7[{}] txn{} code{:#x} to_tid={:?} to_pid={} from pid{} tid{} oneway={} enq_j={} pick_j={}",
-                                i,
-                                e.id,
-                                e.code,
-                                e.to_tid(world),
-                                e.to_proc.pid,
-                                e.from_proc.as_ref().map(|p| p.pid).unwrap_or(0),
-                                e.from_tid.unwrap_or(0),
-                                e.flags & TF_ONE_WAY != 0,
-                                e.enq_j,
-                                e.pick_j_rd(world)
-                            );
-                        }
-                    }
                     return;
                 }
                 let t = thread.st(world).txn_stack.pop().unwrap();
-                // sc208 SLOW-TXN probe (C-line: SAMgr SendRequest ~30 s
-                // per call with the fixed clock): split the sync-txn
-                // lifecycle into QUEUE (enq -> server pickup) and EXEC
-                // (pickup -> reply) and print both for anything over the
-                // threshold. sc269 (leg-25): 5 s hid the launcher-load
-                // family (IOsAccount ~2 s, IDisplayComposer ~3 s,
-                // AbilityManager 4-6 s, all client-visible in hilog's
-                // BlockMonitor); threshold 150 jiffies (1.5 s), sender +
-                // server comm named inline. Direct console (quietcon
-                // boots drop pr_warn pre-ring at loglevel 3), rate-capped
-                // to one line per 2 s. Printed from inside the WORLD
-                // guard like the surrounding pr_info!s on this path
-                // (single short line, bounded).
-                {
-                    let now = crate::drivers::timer::get_jiffies() as u32;
-                    let total = now.wrapping_sub(t.enq_j);
-                    if total >= 150 {
-                        static LAST: core::sync::atomic::AtomicU32 =
-                            core::sync::atomic::AtomicU32::new(0);
-                        use core::sync::atomic::Ordering::Relaxed;
-                        let last = LAST.load(Relaxed);
-                        if now.wrapping_sub(last) >= 200
-                            && LAST
-                                .compare_exchange(last, now, Relaxed, Relaxed)
-                                .is_ok()
-                        {
-                            let pick = t.pick_j_rd(world);
-                            let q = if pick != 0 { pick.wrapping_sub(t.enq_j) } else { 0 };
-                            let x = if pick != 0 { now.wrapping_sub(pick) } else { total };
-                            let from_pid =
-                                t.from_proc.as_ref().map(|p| p.pid).unwrap_or(0);
-                            // (unsafe-slim r3c) comm reads ride the safe
-                            // process::find_task_by_pid reference (same
-                            // unpinned validity contract as the sched
-                            // lookup it replaces — diagnostic read only).
-                            let from_comm = crate::process::find_task_by_pid(
-                                t.from_tid.unwrap_or(0),
-                            );
-                            let to_comm = crate::process::find_task_by_pid(
-                                t.to_tid(world).unwrap_or(t.to_proc.pid),
-                            );
-                            fn comm_of(p: Option<&crate::process::task::Task>) -> &str {
-                                match p {
-                                    Some(t) => core::str::from_utf8(t.comm())
-                                        .unwrap_or("?")
-                                        .trim_end_matches('\0'),
-                                    None => "?",
-                                }
-                            }
-                            let mut w = crate::debug::backtrace::ConsoleWriter::new();
-                            use core::fmt::Write as _;
-                            let _ = writeln!(
-                                w,
-                                "SLOW-TXN txn{} code {} from pid {} tid {} ({}) to pid {} tid {} ({}): total {} ms (queue {} ms, exec {} ms)",
-                                t.id,
-                                t.code,
-                                from_pid,
-                                t.from_tid.unwrap_or(0),
-                                comm_of(from_comm.as_deref()),
-                                t.to_proc.pid,
-                                thread.tid,
-                                comm_of(to_comm.as_deref()),
-                                total * 10,
-                                q * 10,
-                                x * 10
-                            );
-                        }
-                    }
-                }
                 // 105th RTT census (bindertrace): queue/exec split for
                 // every completed sync txn (jiffies-free; the fast-path
                 // 4-5 ms class the 103rd measured is invisible to
@@ -7697,134 +7517,21 @@ fn binder_transaction(
                         static GUARD_N: core::sync::atomic::AtomicUsize =
                             core::sync::atomic::AtomicUsize::new(0);
                         if GUARD_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 80 {
-                            let mut w = crate::debug::backtrace::ConsoleWriter::new();
-                            use core::fmt::Write as _;
-                            let depth = st.txn_stack.len();
-                            // SAFETY: reads of the top txn under WORLD.
-                            let (tid_, tcode, tto, fpid, ftid) = st
-                                .txn_stack
-                                .last()
-                                .map(|t| {
-                                    (
-                                        t.id,
-                                        t.code,
-                                        t.to_tid(world),
-                                        t.from_proc.as_ref().map(|p| p.pid).unwrap_or(0),
-                                        t.from_tid.unwrap_or(0),
-                                    )
-                                })
-                                .unwrap_or((0, 0, None, 0, 0));
-                            // SAFETY: read of the todo-head txn under
-                            // WORLD. to_tid=None means proc-addressed
-                            // work landed on a BUSY thread's todo — a
-                            // delivery shape the reference avoids (it
-                            // picks waiting_threads or the proc todo).
-                            let (hid, hcode, hto, hfpid, hftid) = match st.todo.front() {
-                                Some(Work::Transaction(t)) => {
-                                    (
-                                        t.id,
-                                        t.code,
-                                        t.to_tid(world),
-                                        t.from_proc.as_ref().map(|p| p.pid).unwrap_or(0),
-                                        t.from_tid.unwrap_or(0),
-                                    )
-                                },
-                                _ => (0, 0, None, 0, 0),
-                            };
-                            let _ = writeln!(
-                            w,
-                            "SYNCSEND-{} pid={} tid={} why={} stack_depth={} top=txn{} code{:#x} to_tid={:?} from pid{} tid{} todo_head=txn{} code{:#x} to_tid={:?} from pid{} tid{}",
-                            "GUARD",
-                            proc.pid,
-                            thread.tid,
-                            if todo_head_txn { "todo-head-txn" } else { "stack-top-not-mine" },
-                            depth,
-                            tid_,
-                            tcode,
-                            tto,
-                            fpid,
-                            ftid,
-                            hid,
-                            hcode,
-                            hto,
-                            hfpid,
-                            hftid
-                        );
-                            // Sender's transition ring: what this thread
-                            // did between stacking the top txn and this
-                            // send (tcomplete read? error delivery?
-                            // incoming handled?) — the divergence
-                            // decoder for the guard hits.
-                            let _ = writeln!(
-                                w,
-                                "{}",
-                                hist_line_of(thread.tid, &hist_snapshot(world, &thread))
+                            // One line, in the reference's binder_user_error
+                            // shape: the reference rejects these shapes with
+                            // a user error line naming the pid/thread; the
+                            // ring/todo walks were hunt machinery.
+                            let st2 = thread.st(world);
+                            let why = if todo_head_txn { "todo-head-txn" } else { "stack-top-not-mine" };
+                            crate::pr_warn!(
+                                "binder: {} pid {} tid {} rejected (sync send, stack_depth {})",
+                                why,
+                                proc.pid,
+                                thread.tid,
+                                st2.txn_stack.len()
                             );
-                            // 93rd (hp91h decode): dump the FULL todo and
-                            // txn_stack, per item. The guard's todo-head
-                            // entry printed above only names the head;
-                            // the producer question (which discipline
-                            // leaked it — an unread REPLY-shaped txn, a
-                            // leftover ReturnError truncating a read, a
-                            // double-stacked outgoing txn) needs the whole
-                            // list. r=R(reply: target_node none, from pid),
-                            // t=txn, e=err, c=tcomplete, d=death, n=node;
-                            // ages in jiffies via enq_j (txns only).
-                            let _ = write!(w, "  todo[{}]:", st.todo.len());
-                            for wi in st.todo.iter().take(12) {
-                                match wi {
-                                    Work::Transaction(t) => {
-                                        let _ = write!(
-                                            w,
-                                            " t{}{}code{:#x}from pid{}tid{}to_tid={:?}oneway={}age{}",
-                                            t.id,
-                                            if t.target_node.is_none() { "=R" } else { "" },
-                                            t.code,
-                                            t.from_proc.as_ref().map(|p| p.pid).unwrap_or(0),
-                                            t.from_tid.unwrap_or(0),
-                                            { t.to_tid(world) },
-                                            t.flags & TF_ONE_WAY != 0,
-                                            crate::drivers::timer::get_jiffies()
-                                                .wrapping_sub(t.enq_j as u64),
-                                        );
-                                    }
-                                    Work::TransactionComplete => {
-                                        let _ = write!(w, " c");
-                                    }
-                                    Work::ReturnError(c, p) => {
-                                        let _ = write!(w, " e{:#x}/{}", c, p);
-                                    }
-                                    Work::DeadBinder { .. } => {
-                                        let _ = write!(w, " d");
-                                    }
-                                    Work::Node(_) => {
-                                        let _ = write!(w, " n");
-                                    }
-                                    Work::ClearDeathDone { .. } => {
-                                        let _ = write!(w, " cd");
-                                    }
-                                }
-                            }
-                            let _ = write!(w, " stack[{}]:", st.txn_stack.len());
-                            for t in st.txn_stack.iter().take(8) {
-                                let _ = write!(
-                                    w,
-                                    " t{}{}code{:#x}from pid{}tid{}to_tid={:?}age{}",
-                                    t.id,
-                                    if t.target_node.is_none() { "=R" } else { "" },
-                                    t.code,
-                                    t.from_proc.as_ref().map(|p| p.pid).unwrap_or(0),
-                                    t.from_tid.unwrap_or(0),
-                                    { t.to_tid(world) },
-                                    crate::drivers::timer::get_jiffies()
-                                        .wrapping_sub(t.enq_j as u64),
-                                );
-                            }
-                            let _ = writeln!(w, "");
                         }
-                        // Unconditional reference-parity rejection.
                         *err_cmd = BR_FAILED_REPLY;
-                        app_txn_fail_print(proc, "syncsend-guard", tr.target_handle as u64, tr.code as u64);
                         return;
                     }
                 }

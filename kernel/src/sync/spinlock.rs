@@ -906,12 +906,13 @@ impl RawSpinlock {
                 "HOLDER-MIGRATED (bracket leak — the preempt bracket did not hold through the section)"
             };
             panic!(
-                "spinlock released by non-holder: {} lock={:#x} word={:#x} cpu={} unlock_site={:#x}",
+                "spinlock released by non-holder: {} lock={:#x} word={:#x} cpu={} unlock_site={:#x} pc={} (pc==0 at a held-lock release = the preempt bracket was consumed elsewhere — underflow producer)",
                 shape,
                 (&self.locked as *const _ as usize),
                 word_now,
                 crate::arch::cpu_id(),
-                rel_ra
+                rel_ra,
+                crate::interrupt::preempt::preempt_count()
             );
         }
         // RT-plan R1 completion: pair of the acquire-side bump (see lock).

@@ -131,12 +131,6 @@ fn build_child_inode(idx: usize) -> Arc<Inode> {
     Arc::new(inode)
 }
 
-/// First-touch-per-node trace mask: one bit per NODES entry, so a boot
-/// log shows WHICH selinuxfs nodes each component reaches (and by which
-/// pid) without spamming a line per poll. `context`/`access`/`status`
-/// touches are the diagnostic for "does libselinux consult the kernel
-/// selinuxfs at all" (samgr SA-gate forensics, boots b50+).
-static NODE_TOUCHED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 fn selinuxfs_lookup(dir: &Inode, name: &[u8]) -> Result<Ino, errno::Errno> {
     if dir.ino != ROOT_INO {
@@ -157,18 +151,7 @@ fn selinuxfs_lookup(dir: &Inode, name: &[u8]) -> Result<Ino, errno::Errno> {
         return Err(errno::Errno::NotADirectory); // child dirs are empty
     }
     match node_index(name) {
-        Some(idx) => {
-            use core::sync::atomic::Ordering::Relaxed;
-            let mask = 1u64 << idx;
-            if NODE_TOUCHED.fetch_or(mask, Relaxed) & mask == 0 {
-                crate::pr_info!(
-                    "selinuxfs: first lookup '{}' by pid {}",
-                    NODES[idx].0,
-                    crate::process::current_pid()
-                );
-            }
-            Ok(child_ino(idx))
-        }
+        Some(idx) => Ok(child_ino(idx)),
         None => Err(errno::Errno::NoSuchFileOrDirectory), // ENOENT
     }
 }

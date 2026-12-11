@@ -69,7 +69,6 @@ fn enable_pcid() -> bool {
                          let (_, ebx7, _, _) = crate::arch::x86_64::cpu::cpuid(7, 0);
                          if ecx1 & (1 << 17) == 0 || ebx7 & (1 << 10) == 0 {
                              if !pcid_enabled() {
-                                 crate::println!("mm: PCID off (no CPUID PCID/INVPCID)");
                              }
                              return false;
                          }
@@ -78,7 +77,6 @@ fn enable_pcid() -> bool {
                              // Precondition violated (should never happen from the two call
                              // sites): stay PCID-less rather than fault.
                              if !pcid_enabled() {
-                                 crate::println!("mm: PCID off (CR3 low bits set at enable)");
                              }
                              return false;
                          }

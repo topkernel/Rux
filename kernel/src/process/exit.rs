@@ -55,24 +55,6 @@ fn exit_robust_list(t: &Task) {
     if head == 0 || t.robust_list_len() != ROBUST_LIST_HEAD_SIZE {
         return; // not registered / legacy len — nothing to do
     }
-    // childhang lane: every nonzero exit walk — paired with the
-    // SET-ROBUST print to catch heads nobody registered (budget 8).
-    static ERL_N: core::sync::atomic::AtomicUsize =
-        core::sync::atomic::AtomicUsize::new(0);
-    if ERL_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
-        use crate::console::putchar_no_lock as erput;
-        let mut s = alloc::string::String::new();
-        use core::fmt::Write;
-        let _ = write!(
-            s,
-            "EXIT-ROBUST pid={} head={:#x}\n",
-            t.pid(),
-            head
-        );
-        for &c in s.as_bytes() {
-            erput(c);
-        }
-    }
     let my_tid = t.pid();
     let mm_id = crate::sync::futex::task_futex_mm_id(t);
 
@@ -1174,36 +1156,6 @@ pub fn do_exit(exit_code: i32) -> ! {
             }
         }
     };
-    // resume-hunt: bench task exit marker. The kill-time inference
-    // "SIGTERM kills the frozen child" was never positively verified —
-    // this line (bench pids only, budget 8) names every bench-pid
-    // exit so the campaign can separate "child died at kill" from
-    // "child orphaned, boot powered down around its corpse".
-    {
-        static BX_N: core::sync::atomic::AtomicU32 =
-            core::sync::atomic::AtomicU32::new(0);
-        let bpid = crate::process::current_pid();
-        if (306..320).contains(&bpid)
-            && BX_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8
-        {
-            use crate::console::putchar_no_lock as bxput;
-            let mut s = alloc::string::String::new();
-            use core::fmt::Write;
-            let _ = write!(
-                s,
-                "BENCH-EXIT pid={} j={} code={} arm={:#x} ppid_view={} parent_ptr=0x{:x}\n",
-                bpid,
-                crate::drivers::timer::get_jiffies(),
-                exit_code,
-                cur.resume_arm_word(),
-                cur.ppid(),
-                cur.parent_task_ptr() as usize
-            );
-            for &c in s.as_bytes() {
-                bxput(c);
-            }
-        }
-    }
 
     // Leg-52 item 0 (fleet s19/s24-r30, stress-lane A/B verdict):
     // release the direct-reclaim gate if THIS task dies while still
@@ -1218,38 +1170,6 @@ pub fn do_exit(exit_code: i32) -> ! {
     let dying_pid = cur.pid();
     crate::mm::page_alloc::reclaim_gate_exit_release(dying_pid);
 
-    // ub-gfx (greeter-chain forensics): name the death of every gdm
-    // ladder / accounts-daemon / Xorg process with its exit code, so the
-    // serial alone answers "what killed the greeter". Budgeted 120.
-    {
-        static XIT_N: core::sync::atomic::AtomicUsize =
-            core::sync::atomic::AtomicUsize::new(0);
-        let n = XIT_N.load(core::sync::atomic::Ordering::Relaxed);
-        if n < 120 {
-            // SAFETY: current is valid (we are it); comm() reads the
-            // task's own fixed comm buffer.
-            let comm = cur.comm();
-            let name: &[u8] = &comm[..comm.iter().position(|&b| b == 0).unwrap_or(comm.len())];
-            let interesting = name.starts_with(b"gdm")
-                || name.starts_with(b"Xorg")
-                || name.starts_with(b"gnome")
-                || name.starts_with(b"accounts")
-                || name.starts_with(b"(s-")  // systemd's pre-exec helpers
-                || name.starts_with(b"avahi-d");
-            if interesting {
-                if XIT_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 120 {
-                    crate::pr_info!(
-                        "GFXEXIT #{} pid={} comm={:?} code={} ({:#x})",
-                        XIT_N.load(core::sync::atomic::Ordering::Relaxed),
-                        dying_pid,
-                        core::str::from_utf8(name).unwrap_or("?"),
-                        exit_code,
-                        exit_code
-                    );
-                }
-            }
-        }
-    }
 
     // R127 wake-drop hunt: the exit-leak detector. A nonzero wq_regs at
     // exit means this task is going away with wait-queue entries still
@@ -1531,8 +1451,8 @@ pub fn do_exit(exit_code: i32) -> ! {
                     } else {
                         (0, 0)
                     };
-                    // The exit caller's user return address (see the
-                    // RWFRZ-THREADEXIT precedent above for the cfg split).
+                    // The exit caller's user return address (the same
+                    // cfg-split discipline the exit prints above use).
                     let exrip = match cur.pt_regs_ref() {
                         Some(pr) => crate::process::task::pt_user_pc(pr),
                         None => 0u64,
@@ -1608,60 +1528,6 @@ pub fn do_exit(exit_code: i32) -> ! {
                 comm,
                 exit_code
             );
-        }
-        // rwlock-livelock: thread-exit forensics — the ub2404 wedge's
-        // frozen word is GLib's GAsyncQueue mutex (pool-spawner parked
-        // in g_cond_wait's relock at word=2) and the mutex holder
-        // matches NO live task. If a thread EXITS while holding the
-        // queue mutex (glibc normal mutexes are not robust; GLib's
-        // spawn protocol has no ownership recovery), the wedge is a
-        // userspace death-while-holding. Gate on the tgid of the FIRST
-        // process that parks a waiter on a word the census later flags
-        // (learned dynamically — comm-gating missed GLib's
-        // "pool-udisksd" worker comms in boot J). NON-LEADER exits only
-        // (thread exits; whole-process death is not this shape).
-        {
-            use core::sync::atomic::Ordering::Relaxed;
-            static UDEXIT_N: core::sync::atomic::AtomicUsize =
-                core::sync::atomic::AtomicUsize::new(0);
-            let watch_tgid = crate::sync::futex::rwfz_exit_watch_tgid();
-            let is_leader = dying_pid == tgid;
-            if !is_leader
-                && watch_tgid != 0
-                && tgid == watch_tgid
-                && UDEXIT_N.fetch_add(1, Relaxed) < 128
-            {
-                let comm_b = cur.comm();
-                let comm = core::str::from_utf8(comm_b.as_slice())
-                    .unwrap_or("")
-                    .trim_end_matches('\0');
-                let lastsys = cur.last_syscall_nr.load(Relaxed);
-                let urip = match cur.pt_regs_ref() {
-                    Some(pr) => crate::process::task::pt_user_pc(pr),
-                    None => 0u64,
-                };
-                // HOTPATH-PRINT: thread exits of the watched tgid.
-                crate::pr_warn!(
-                    "RWFRZ-THREADEXIT tid={} comm='{}' code={} lastsys={} unrip={:#x}",
-                    dying_pid,
-                    comm,
-                    exit_code,
-                    lastsys as i64,
-                    urip
-                );
-                // rwlock-livelock: the dying thread's USER return chain —
-                // the exit rip is always libc's exit syscall site and
-                // cannot say WHERE the thread came from; the live frames
-                // below it name the GLib path (worker-proxy retirement vs
-                // a requester dying between g_async_queue_lock and
-                // g_cond_wait — the death-while-holding window).
-                if UDEXIT_N.load(Relaxed) <= 8 {
-                    // SAFETY: current is the calling task; read-only walk
-                    // of its own user stack (the frames are intact at
-                    // do_exit time).
-                    crate::process::edges::apppark_rets(cur);
-                }
-            }
         }
     }
     // 50th (crash-storm hunt): failed-spawn forensics — a process LEADER

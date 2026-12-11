@@ -2470,13 +2470,16 @@ impl Task {
             );
         }
 
-        // WP2 (wild-pointer guard): a wake entered here with task ==
+        // WP2 (wild-pointer check): a wake entered here with task ==
         // 0x00000000FFFFFFFF (u32::MAX zero-extended — GNOME panic at
         // guest+452s, epc=Task::pid offset 92, ra=Task::wake_up). Every
         // legitimate Task lives in the kernel linear map or the kernel
         // image; anything below the arch's floor is user range or an
-        // integer sentinel misread as a pointer. Dropping the wake loses
-        // one wakeup at worst; dereferencing panicked the kernel.
+        // integer sentinel misread as a pointer. The old code DROPPED
+        // such wakes ("loses one wakeup at worst" — one lost wakeup is a
+        // permanent freeze for the target). A wild wake pointer is a
+        // use-after-free in the caller's bookkeeping: panic and fix the
+        // producer (no-heal directive 2026-12-04).
         // (Per-arch floor: 0xFFFFFFC000000000 is the riscv64 layout — on
         // x86_64 every legitimate linear-map Task sits at 0xFFFF8880...,
         // below that constant, so the riscv floor dropped them all and
@@ -2505,14 +2508,14 @@ impl Task {
             );
         }
 
-        // R15-6 (S-R resurrection guard): refuse to touch a FREED Task.
+        // R15-6 (S-R resurrection check): refuse to touch a FREED Task.
         // free_task_slot poisons pid with 0xDEADBEEF; without this check a
-        // stale wake (unreliable RCU grace period) would first WRITE
-        // set_state/set_ti_cpu into the freed (possibly reused) page, then
-        // enqueue the dead pointer — the pick then context-switches onto
-        // foreign data (__switch_to rets through a reused thread.ra: the
-        // linear-map illegal-instruction signature). See also the guard in
-        // enqueue_task_locked.
+        // stale wake would first WRITE set_state/set_ti_cpu into the freed
+        // (possibly reused) page, then enqueue the dead pointer — the pick
+        // then context-switches onto foreign data. A poisoned wake target
+        // means the caller kept a task pointer past its free: that is a
+        // use-after-free, not a droppable wake. Panic (no-heal directive
+        // 2026-12-04).
         {
             let pid = crate::process::edges::borrow_task(task).pid();
             if pid == crate::sched::sched::TASK_POISON {
@@ -2706,6 +2709,39 @@ impl Task {
                         if rn < 12 {
                             crate::pr_warn!("WAKE-REFUSE-PT4 tid={} state={:#x}", t.pid(), t.state().bits());
                         }
+                        // Full anatomy: the R39/R41 design says a sleeping
+                        // SCHED_NORMAL target cannot be refused by insert+heal
+                        // (the refusal shapes are poison/dead/DL-throttle, all
+                        // handled upstream). This panic firing means one of the
+                        // "impossible" preconditions is real — the anatomy
+                        // names which one.
+                        let anat_policy = t.policy();
+                        let anat_onrq = t
+                            .sched_entity()
+                            .on_rq
+                            .load(core::sync::atomic::Ordering::Relaxed);
+                        let anat_claim = t
+                            .running_on_cpu
+                            .load(core::sync::atomic::Ordering::Acquire);
+                        let anat_oc = t.on_cpu();
+                        // Which guard of the enqueue funnel refused (see
+                        // ENQ_REFUSAL): site in the high word, payload low.
+                        let anat_refusal = crate::sched::sched::ENQ_REFUSAL
+                            [crate::arch::cpu_id() as usize]
+                            .load(core::sync::atomic::Ordering::Relaxed);
+                        panic!(
+                            "W2-WAKE-REFUSED-SLEEPING: target sleeping at the locked read pid={} {} state_now={:#x} policy={:?} se.on_rq={} claim={} on_cpu={} pk={} ti_flags={:#x} enq_refusal={:#x} (lost wake — a sleeping target left the enqueue funnel unlinked; enq_refusal site: 1=poison 2=dead 3=dl-throttled 4+policy=class-insert 0x10=unlinked; fix the guard whose precondition is real)",
+                            pid,
+                            &*t.comm_str(),
+                            t.state().bits(),
+                            anat_policy,
+                            anat_onrq,
+                            anat_claim,
+                            anat_oc,
+                            t.pick_state(),
+                            t.ti_flags(),
+                            anat_refusal
+                        );
                     }
                     return false;
                 }

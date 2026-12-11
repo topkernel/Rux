@@ -2025,28 +2025,6 @@ tracepoints! {
         format!("kind={} pid={} a={:#x} b={:#x}", kind, args[1] as i32, args[2], args[3])
     };
 
-    /// rux:exthunt — the ext4 extent-tree hunt (retired token `rux:exthunt (retired dfx=exthunt)`; the
-    /// event IS the gate — read-side walks that conclude hole/error on
-    /// a depth>=1 tree, and root promotions). One row per hit: a=ino,
-    /// b=iblock (HOLE) or new depth (PROMOTE). The header-byte dumps
-    /// stay serial echo.
-    EVENT_EXTHUNT / exthunt_fmt / trace_exthunt :
-        "rux", "exthunt", 79,
-    print: "\"kind=%s pid=%d a=%#lx b=%#lx\", __print_symbolic(REC->kind, { 0, \"HOLE\" }, { 1, \"PROMOTE\" }), REC->kind, REC->pid, REC->a, REC->b",
-    fields: "\tfield:__u32 kind;\toffset:8;\tsize:4;\tsigned:0;\n\
-             \tfield:pid_t pid;\toffset:12;\tsize:4;\tsigned:1;\n\
-             \tfield:unsigned long a;\toffset:16;\tsize:8;\tsigned:0;\n\
-             \tfield:unsigned long b;\toffset:24;\tsize:8;\tsigned:0;\n",
-    call (kind: u32, pid: u32, a: u64, b: u64),
-    render |args: &[u64; TRACE_ARGS]| {
-        let kind = match args[0] {
-            0 => "HOLE",
-            1 => "PROMOTE",
-            _ => "?",
-        };
-        format!("kind={} pid={} a={:#x} b={:#x}", kind, args[1] as i32, args[2], args[3])
-    };
-
     /// rux:sfddbg — the signalfd probes (retired token `rux:sfddbg (retired dfx=sfddbg)`; the event IS
     /// the gate — pid-1 signal delivery traces and the signalfd
     /// registry notify hook). Gate-only: the prints are the
