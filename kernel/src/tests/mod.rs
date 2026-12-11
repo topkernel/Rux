@@ -541,6 +541,7 @@ pub mod syscall_sched;
 #[cfg(feature = "unit-test")]
 pub mod syscall_signal;
 #[cfg(feature = "unit-test")]
+pub mod grq_layout;
 pub mod syscall_misc;
 #[cfg(feature = "unit-test")]
 pub mod trace_filter;
@@ -1052,6 +1053,8 @@ pub fn run_all_tests() {
     test_group_start("syscall_signal");
     syscall_signal::test_syscall_signal();
 
+    test_group_start("grq_layout");
+    grq_layout::test_grq_layout();
     test_group_start("syscall_misc");
     syscall_misc::test_syscall_misc();
 
