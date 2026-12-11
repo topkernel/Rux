@@ -5652,18 +5652,3 @@ where
 pub fn task_pid_of(task: *mut Task) -> u32 {
     borrow_task(task).pid()
 }
-
-/// Task layout audit (wedge forensics): the field offsets the pid-region
-/// write model depends on — (pid, tgid, pid_hash_next, children,
-/// sibling, rt_run_list, size).
-pub fn task_layout_offsets() -> (usize, usize, usize, usize, usize, usize, usize) {
-    (
-        core::mem::offset_of!(Task, pid),
-        core::mem::offset_of!(Task, tgid),
-        core::mem::offset_of!(Task, pid_hash_next),
-        core::mem::offset_of!(Task, children),
-        core::mem::offset_of!(Task, sibling),
-        core::mem::offset_of!(Task, rt_run_list),
-        core::mem::size_of::<Task>(),
-    )
-}
