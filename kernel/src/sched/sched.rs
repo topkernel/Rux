@@ -2285,15 +2285,11 @@ pub fn preempt_check_wake(task: *mut Task) {
     }
 }
 
-/// 63rd session (strand-wall hunt): gate for the persistent per-task
-/// pick/wake history. The OH boots carry rux:fuxstuck (retired dfx=fuxstuck) (the census burst)
-/// without schedtrace, and the 61st's burst-sampled RUNQ-STRAND missed
-/// the wheel thread's refusal input — so the history follows the census
-/// gate too. One relaxed switch-table load per event.
+/// Gate for the persistent per-task pick/wake history: the schedtrace
+/// diagnostic (the census burst gate it used to follow is gone).
 #[inline]
 pub fn sched_hist_armed() -> bool {
-    crate::trace::EVENT_FUXSTUCK.armed()
-        || crate::trace::EVENT_SCHEDTRACE.armed()
+    crate::trace::EVENT_SCHEDTRACE.armed()
 }
 
 /// Append one event to `task`'s persistent scheduler-history ring

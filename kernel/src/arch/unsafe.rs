@@ -14621,40 +14621,6 @@ irq_exit_maybe_preempt_kernel(regs_ref);
                                 crate::drivers::timer::get_jiffies(),
                                 core::sync::atomic::Ordering::Relaxed,
                             );
-                            // 118th param-stall conviction dump (one-shot once
-                            // jiffies >= 30 000 = 300 s, rux:schedtrace (retired dfx=schedtrace)-gated): the
-                            // OH ladder stall reduces to init handling zero
-                            // param-set messages — this dumps init's fd inventory +
-                            // socket queue depths + epoll interest sets + the trace
-                            // tail, naming which hypothesis owns it (ET edge loss /
-                            // always-ready fd / empty-queue sender wedge). Diagnostic
-                            // prints only; one per boot.
-                            {
-                                // Arm the LASTSYS latch from the first tick on
-                                // hunt boots (see dispatch.rs lastsys_latch_arm).
-                                crate::syscall::dispatch::lastsys_latch_arm();
-                                static PS_DONE: core::sync::atomic::AtomicBool =
-                                    core::sync::atomic::AtomicBool::new(false);
-                                static PS_DONE2: core::sync::atomic::AtomicBool =
-                                    core::sync::atomic::AtomicBool::new(false);
-                                if !PS_DONE2.load(core::sync::atomic::Ordering::Relaxed)
-                                    && crate::drivers::timer::get_jiffies() >= 24_000
-                                    && crate::trace::EVENT_SCHEDTRACE.armed()
-                                    && !PS_DONE2.swap(true, core::sync::atomic::Ordering::AcqRel)
-                                {
-                                    // HOTPATH-PRINT: one-shot at 240s
-                                    // (PS_DONE2 latch above).
-                                    crate::pr_warn!("=== SECOND DUMP (240s trend) ===");
-                                    crate::syscall::misc::param_stall_dump();
-                                }
-                                if !PS_DONE.load(core::sync::atomic::Ordering::Relaxed)
-                                    && crate::drivers::timer::get_jiffies() >= 18_000
-                                    && crate::trace::EVENT_SCHEDTRACE.armed()
-                                    && !PS_DONE.swap(true, core::sync::atomic::Ordering::AcqRel)
-                                {
-                                    crate::syscall::misc::param_stall_dump();
-                                }
-                            }
                             crate::drivers::input::input_debug_tick();
                             crate::interrupt::preempt::irq_enter();
                             // LAPIC EOI FIRST (same discipline as the PIC path):
