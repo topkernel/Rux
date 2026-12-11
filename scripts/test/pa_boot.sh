@@ -46,9 +46,25 @@ STAMPID="$RUN/pa-$TAG-stamp.pid"
 UD_DEFAULT="$IMGDIR/userdata.img"
 [ -f "$RUN/oh-userdata-tok109.img" ] && UD_DEFAULT="$RUN/oh-userdata-tok109.img"
 UD_SRC="${UD_SRC:-$UD_DEFAULT}"
+# The writable copy goes to tmpfs when the host offers it: the boot's
+# metadata writes are the guest's dominant I/O, and a host-disk
+# writeback stall (load 7-9, disk at 91%, several sessions' QEMUs at
+# once) surfaces inside the guest as a lost virtio completion — the
+# 10 s timeout abandons the request, the flush chain reports EIO, and
+# the boot's mkdir/param writes fail in a ~3 s storm (device-side
+# truth: QEMU popped the chains, inuse=2, used-idx frozen — captured
+# via x-query-virtio-queue-status, 2026-12-11). tmpfs decouples the
+# run from host writeback entirely; only touched pages materialize
+# (~1-3 GB of the 16 GB sparse volume). UD_TMPFS=0 restores the
+# disk-copy behavior.
 UD="$RUN/pa-$TAG-userdata.img"
+if [ "${UD_TMPFS:-1}" = 1 ] && [ -d /dev/shm ] && [ -w /dev/shm ]; then
+    UD="/dev/shm/pa-$TAG-userdata.img"
+fi
 if [ ! -f "$UD" ]; then
-    cp --reflink=auto "$UD_SRC" "$UD"
+    cp --sparse=always "$UD_SRC" "$UD" 2>/dev/null \
+        || cp --reflink=auto "$UD_SRC" "$UD" 2>/dev/null \
+        || cp "$UD_SRC" "$UD"
 fi
 
 rm -f "$SERIAL" "$STAMPED" "$MON" "$PIDFILE" "$SERIAL.done"
@@ -116,5 +132,10 @@ if [ -f "$STAMPID" ]; then
     sp=$(cat "$STAMPID")
     kill "$sp" 2>/dev/null || true
     wait "$sp" 2>/dev/null || true
+fi
+# The tmpfs copy is disposable (it dies with the host anyway) and 7 GB+
+# per boot; drop it unless the caller wants the post-mortem image.
+if [ "$UD" != "${UD#/dev/shm/}" ] && [ "${UD_KEEP:-0}" != 1 ]; then
+    rm -f "$UD"
 fi
 echo "pa-boot: qemu exited rc=$rc after ${SECS}s (raw: $SERIAL, stamped: $STAMPED)"

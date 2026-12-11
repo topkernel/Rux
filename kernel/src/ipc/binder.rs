@@ -1657,65 +1657,6 @@ impl BinderTxn {
     }
 }
 
-/// Per-thread transition history (sc74 wedge forensics): the observed death
-/// loop ends in a state — server thread parked in the blocking read owing a
-/// reply, own todo empty, no nested txn anywhere in the world — that no
-/// single-threaded execution of this driver plus OH libipc can produce. The
-/// ring records the last BHIST state transitions under WORLD so the next
-/// stall dump names the exact step that never happened (or shows a
-/// transition sequence only corruption can produce).
-#[derive(Clone, Copy)]
-pub struct BinderEv {
-    pub j: u32,
-    pub ev: u8,
-    pub a: u32,
-    pub b: u32,
-}
-
-pub const BHIST: usize = 24;
-
-pub const EV_TXN_SENT: u8 = 1;
-pub const EV_TXN_TQUEUED: u8 = 2;
-pub const EV_TXN_PQUEUED: u8 = 3;
-pub const EV_TXN_PARKED_ASYNC: u8 = 4;
-pub const EV_REPLY_POP: u8 = 5;
-pub const EV_REPLY_PUSHED: u8 = 6;
-pub const EV_REPLY_GONE: u8 = 7;
-pub const EV_TXN_RECV: u8 = 8;
-pub const EV_REPLY_RECV: u8 = 9;
-pub const EV_TC_RECV: u8 = 10;
-pub const EV_ERR_RECV: u8 = 11;
-pub const EV_PARK: u8 = 12;
-pub const EV_WAKE_RET: u8 = 13;
-pub const EV_BWR: u8 = 14;
-pub const EV_REAP: u8 = 15;
-pub const EV_DEAD_REPLY: u8 = 16;
-pub const EV_REKICK: u8 = 17;
-pub const EV_TXN_RECV_END: u8 = 18;
-
-pub fn ev_name(ev: u8) -> &'static str {
-    match ev {
-        EV_TXN_SENT => "TXN_SENT",
-        EV_TXN_TQUEUED => "TXN_TQUEUED",
-        EV_TXN_PQUEUED => "TXN_PQUEUED",
-        EV_TXN_PARKED_ASYNC => "PARKED_ASYNC",
-        EV_REPLY_POP => "REPLY_POP",
-        EV_REPLY_PUSHED => "REPLY_PUSHED",
-        EV_REPLY_GONE => "REPLY_GONE",
-        EV_TXN_RECV => "TXN_RECV",
-        EV_REPLY_RECV => "REPLY_RECV",
-        EV_TC_RECV => "TC_RECV",
-        EV_ERR_RECV => "ERR_RECV",
-        EV_PARK => "PARK",
-        EV_WAKE_RET => "WAKE_RET",
-        EV_BWR => "BWR",
-        EV_REAP => "REAP",
-        EV_DEAD_REPLY => "DEAD_REPLY",
-        EV_REKICK => "REKICK",
-        EV_TXN_RECV_END => "TXN_RECV_END",
-        _ => "?",
-    }
-}
 
 struct ThreadState {
     looper: u32,
@@ -1771,9 +1712,6 @@ struct ThreadState {
     /// loop condition).
     err_staged: bool,
     err_is_write: bool,
-    /// Transition ring (sc74 forensics); written under WORLD only.
-    hist: [BinderEv; BHIST],
-    hcur: usize,
     /// Live BWR ioctl shadow (r41v6): (write_size, write_consumed,
     /// read_size, first pending write cmd) of the binder_write_read this
     /// thread is currently executing — recorded at ioctl entry, consumed
@@ -1810,26 +1748,6 @@ pub(super) struct BinderThread {
     /// wait-return->staging (the read path itself — WORLD acquire and
     /// drain). Relaxed atomic; diagnostic only.
     read_wake_ns: core::sync::atomic::AtomicU64,
-    /// One stall report per wait episode (avoids per-scan spam).
-    stall_reported: core::sync::atomic::AtomicBool,
-    /// One REKICK hist record per wait episode (the re-kick itself still
-    /// runs every scan; only the ring entry is gated so the forensics
-    /// history is not flooded by heal noise).
-    rekicked: core::sync::atomic::AtomicBool,
-    /// Kicks issued in the current wait episode — >= 2 means the thread is
-    /// still parked in the SAME read wait one scan after a kick. That is
-    /// usually the benign idle-reader re-park (the kick ran it; no work was
-    /// readable, so the wait_event loop slept again — see wrl_last_exec_ns
-    /// for the discriminator), NOT by itself a wake→run leak; the scheduler
-    /// view is dumped then (WAKE-RUN-LEAK line) with the exec-delta shape.
-    rekick_count: core::sync::atomic::AtomicU32,
-    /// sc252/sc253 attribution (leg 19): outcome counters for this
-    /// thread's OWN wait-queue kicks, read by the WAKE-RUN-LEAK dump —
-    /// wok>=1 with the task still parked means the wake linked the task
-    /// and the PICK side never ran it; wno-only means every kick was
-    /// silently refused (the R82 DL-ENQ-DEFERRED / R80-phantom families).
-    kick_wake_ok: core::sync::atomic::AtomicU32,
-    kick_wake_refused: core::sync::atomic::AtomicU32,
     /// wrl-class lane: exec_ns the WAKE-RUN-LEAK print last sampled for
     /// this thread (per wait episode, reset with the kick counters). The
     /// census row's exec delta between scans separates the dominant
@@ -1850,11 +1768,6 @@ impl BinderThread {
             wait: WaitQueueHead::new(),
             read_wait_since: core::sync::atomic::AtomicU64::new(0),
             read_wake_ns: core::sync::atomic::AtomicU64::new(0),
-            stall_reported: core::sync::atomic::AtomicBool::new(false),
-            rekicked: core::sync::atomic::AtomicBool::new(false),
-            rekick_count: core::sync::atomic::AtomicU32::new(0),
-            kick_wake_ok: core::sync::atomic::AtomicU32::new(0),
-            kick_wake_refused: core::sync::atomic::AtomicU32::new(0),
             wrl_last_exec_ns: core::sync::atomic::AtomicU64::new(0),
             st: core::cell::UnsafeCell::new(ThreadState {
                 looper: 0,
@@ -1868,8 +1781,6 @@ impl BinderThread {
                 sender_pid_nr: 0,
                 err_staged: false,
                 err_is_write: false,
-                hist: [BinderEv { j: 0, ev: 0, a: 0, b: 0 }; BHIST],
-                hcur: 0,
                 live_bwr: None,
             }),
         }
@@ -1883,13 +1794,6 @@ impl BinderThread {
         crate::ipc::edges::cell_mut(&self.st)
     }
 
-    /// Append one transition to the ring. INV-BINDER-HELD: token proof.
-    fn hist(&self, _held: &World, ev: u8, a: u32, b: u32) {
-        let th = self.st(_held);
-        let j = crate::drivers::timer::get_jiffies() as u32;
-        th.hist[th.hcur] = BinderEv { j, ev, a, b };
-        th.hcur = (th.hcur + 1) % BHIST;
-    }
 }
 
 struct ProcInner {
@@ -2355,11 +2259,6 @@ fn wake_thread_hint(t: &BinderThread, sync: bool) {
     // clear-and-continue). 0 therefore means "no entry transitioned":
     // either the queue is empty (the thread parks elsewhere — a futex)
     // or every attempt was refused.
-    if n > 0 {
-        t.kick_wake_ok.fetch_add(n as u32, core::sync::atomic::Ordering::Relaxed);
-    } else {
-        t.kick_wake_refused.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    }
     // 118th kick forensics (rate-limited): the queue's TRUE state at the
 }
 
@@ -2404,7 +2303,6 @@ fn post_txn_to_child_thread(
     th.todo.push_back(Work::Transaction(txn.clone()));
     th.process_todo = true;
     let tid = t.tid;
-    t.hist(world, EV_TXN_TQUEUED, txn.id as u32, tid);
     Some(t)
 }
 
@@ -2628,7 +2526,6 @@ fn deliver_txn_to_selected_thread(
     th.todo.push_back(Work::Transaction(txn.clone()));
     th.process_todo = true;
     let tid = t.tid;
-    t.hist(world, EV_TXN_TQUEUED, txn.id as u32, tid);
     Some(t)
 }
 
@@ -2670,6 +2567,67 @@ fn proc_of_file(file: &crate::fs::File) -> Option<&'static BinderProc> {
     }
     Some(crate::ipc::edges::raw_ref(ptr))
 }
+
+/// Per-thread transition history (sc74 wedge forensics): the observed death
+/// loop ends in a state — server thread parked in the blocking read owing a
+/// reply, own todo empty, no nested txn anywhere in the world — that no
+/// single-threaded execution of this driver plus OH libipc can produce. The
+/// ring records the last BHIST state transitions under WORLD so the next
+/// stall dump names the exact step that never happened (or shows a
+/// transition sequence only corruption can produce).
+#[derive(Clone, Copy)]
+pub struct BinderEv {
+    pub j: u32,
+    pub ev: u8,
+    pub a: u32,
+    pub b: u32,
+}
+
+pub const BHIST: usize = 24;
+
+pub const EV_TXN_SENT: u8 = 1;
+pub const EV_TXN_TQUEUED: u8 = 2;
+pub const EV_TXN_PQUEUED: u8 = 3;
+pub const EV_TXN_PARKED_ASYNC: u8 = 4;
+pub const EV_REPLY_POP: u8 = 5;
+pub const EV_REPLY_PUSHED: u8 = 6;
+pub const EV_REPLY_GONE: u8 = 7;
+pub const EV_TXN_RECV: u8 = 8;
+pub const EV_REPLY_RECV: u8 = 9;
+pub const EV_TC_RECV: u8 = 10;
+pub const EV_ERR_RECV: u8 = 11;
+pub const EV_PARK: u8 = 12;
+pub const EV_WAKE_RET: u8 = 13;
+pub const EV_BWR: u8 = 14;
+pub const EV_REAP: u8 = 15;
+pub const EV_DEAD_REPLY: u8 = 16;
+pub const EV_REKICK: u8 = 17;
+pub const EV_TXN_RECV_END: u8 = 18;
+
+pub fn ev_name(ev: u8) -> &'static str {
+    match ev {
+        EV_TXN_SENT => "TXN_SENT",
+        EV_TXN_TQUEUED => "TXN_TQUEUED",
+        EV_TXN_PQUEUED => "TXN_PQUEUED",
+        EV_TXN_PARKED_ASYNC => "PARKED_ASYNC",
+        EV_REPLY_POP => "REPLY_POP",
+        EV_REPLY_PUSHED => "REPLY_PUSHED",
+        EV_REPLY_GONE => "REPLY_GONE",
+        EV_TXN_RECV => "TXN_RECV",
+        EV_REPLY_RECV => "REPLY_RECV",
+        EV_TC_RECV => "TC_RECV",
+        EV_ERR_RECV => "ERR_RECV",
+        EV_PARK => "PARK",
+        EV_WAKE_RET => "WAKE_RET",
+        EV_BWR => "BWR",
+        EV_REAP => "REAP",
+        EV_DEAD_REPLY => "DEAD_REPLY",
+        EV_REKICK => "REKICK",
+        EV_TXN_RECV_END => "TXN_RECV_END",
+        _ => "?",
+    }
+}
+
 
 /// Owned twin of [`proc_of_file`]: ioctl paths hold the proc across
 /// sleeps, so they take a proper Arc clone instead of a borrow.
@@ -3119,7 +3077,6 @@ fn dead_reply_to_sender(
             // the same (binder_send_failed_reply) and pops the stack
             // entry regardless, so the call resolves exactly once.
             stage_thread_error(world, &ft, BR_DEAD_REPLY, false, fp.pid);
-            ft.hist(world, EV_DEAD_REPLY, txn.id as u32, ftid);
             // Exact-thread wake, same as the BC_REPLY path: the proc-wide
             // pick-one wake (wake_proc_one) only selects threads with an
             // EMPTY todo, so a thread carrying this ReturnError would
@@ -3177,7 +3134,6 @@ fn send_failed_reply(
     let th = thread.st(world);
     th.todo.push_back(Work::TransactionComplete);
     th.process_todo = true;
-    thread.hist(world, EV_ERR_RECV, err, in_reply_to.id as u32);
     // Originator: pop + error + exact-thread wake.
     if let (Some(fp), Some(ftid)) = (in_reply_to.from_proc.clone(), in_reply_to.from_tid) {
         if let Some(ft) = pm(world, &fp).im(world).threads.iter().find(|x| x.tid == ftid).cloned() {
@@ -3186,7 +3142,6 @@ fn send_failed_reply(
             // Single-slot parity (see stage_thread_error): at most one
             // unconsumed error per thread; a second is dropped.
             stage_thread_error(world, &ft, err, false, fp.pid);
-            ft.hist(world, EV_DEAD_REPLY, in_reply_to.id as u32, ftid);
             // oh-launch round 4 (fh4): DEFERRED to the WORLD release
             // (wake_q discipline — under-WORLD direct wakes were the
             // 2 s+ holder's sampled site).
@@ -3952,2049 +3907,6 @@ pub fn binder_file_ioctl(file: &crate::fs::File, request: u32, arg: usize) -> Op
     Some(binder_ioctl(file, request, arg))
 }
 
-/// One-line summary of a thread for the stall dump (b85 follow-up: the
-/// wedge state was invisible — "1 txn(s) stacked" said nothing about
-/// what the txn was or why nobody took the proc todo).
-/// SAFETY: caller holds WORLD.
-fn stall_thread_line(
-    world: &World,
-    proc: &Arc<BinderProc>,
-    t: &Arc<BinderThread>,
-    out: &mut alloc::string::String,
-) {
-    use core::fmt::Write;
-    let th = t.st(world);
-    let looper = |l: u32| {
-        let mut s = [b'-'; 3];
-        if l & LOOPER_REGISTERED != 0 {
-            s[0] = b'R';
-        }
-        if l & LOOPER_ENTERED != 0 {
-            s[1] = b'E';
-        }
-        if l & LOOPER_EXITED != 0 {
-            s[2] = b'X';
-        }
-        s
-    };
-    let lstr = looper(th.looper);
-    let loop_str = core::str::from_utf8(&lstr).unwrap_or("-=-");
-    // sc89: formatting (this fn) stays under WORLD; the slow parts —
-    // console output and the holder-task page-table walks — run after
-    // the guard drops (see holder_forensics + the flush at the end of
-    // stall_report). sc82: the whole dump under the IRQ-saving guard
-    // ran ~500 ms with irqs off and killed khungtaskd.
-    match th.txn_stack.last() {
-        Some(txn) => {
-            let shape = if txn.to_tid(world) == Some(t.tid) {
-                "SERVER-OWING"
-            } else if txn.from_tid == Some(t.tid) {
-                "CLIENT-WAIT"
-            } else {
-                "AMBIGUOUS"
-            };
-            let _ = writeln!(
-                out,
-                "  pid {} tid {} loop={} wait={} todo={} stack={} [{}] top=txn{} code {} oneway={} from pid {} tid {} to_tid {}",
-                proc.pid,
-                t.tid,
-                loop_str,
-                th.waiting_for_proc_work,
-                th.todo.len(),
-                th.txn_stack.len(),
-                shape,
-                txn.id,
-                txn.code,
-                txn.flags & TF_ONE_WAY != 0,
-                txn.from_proc.as_ref().map(|p| p.pid).unwrap_or(0),
-                txn.from_tid.unwrap_or(0),
-                txn.to_tid(world).unwrap_or(0),
-            );
-        }
-        None => {
-            let _ = writeln!(
-                out,
-                "  pid {} tid {} loop={} wait={} todo={} stack=0",
-                proc.pid,
-                t.tid,
-                loop_str,
-                th.waiting_for_proc_work,
-                th.todo.len(),
-            );
-        }
-    }
-}
-
-/// Holder-task forensics (b128-b135: a samgr thread parks 120s+ INSIDE
-/// a txn and every display-chain client queues behind it). The binder
-/// view can't say where the thread actually is, so read its Task:
-/// scheduling state plus the user entry frame at kernel_stack_top -
-/// PT_REGS_SIZE (both arches place the user entry frame at that fixed
-/// offset — see the pt_regs module docs). Reads ONLY scheduler/futex
-/// state and the holder's own page tables — sc89: safe (and required)
-/// to run OUTSIDE the WORLD guard; `t.tid` is immutable.
-/// (unsafe-slim r3) un-signed: `t` is an Arc pin (no raw contract left).
-// ============================================================================
-// INV-BINDER-ENTRYFRAME (unsafe-slim r3): the ONE audited entry-frame read
-// span in this file. Diagnostic decoders (sleep_snapshot / stall_report /
-// txn_hang_audit / bwr_park_audit / holder_forensics /
-// user_task_park_stack_w) used to repeat a per-arch unsafe pt_regs deref
-// each; the precondition is discharged once here instead (INV-SAFECALL-1).
-// The frame slot is written by the arch entry path on every syscall entry;
-// these helpers only READ it, and top == 0 (stack-freed guard, sc261 —
-// the kernel stack is freed at thread exit while the Task struct survives
-// until its last pin) returns zeros instead of touching the frame.
-// ============================================================================
-
-// The diagnostic read helpers (entry_frame / entry_frame_sp /
-// entry_frame_futex_x86 / probe_u32 / probe_u64 / stack_word and the
-// probe_leaf walk they build on) moved wholesale into the audited ipc
-// edges file (ipc/unsafe.rs) by the 2026-11-27 consolidation;
-// INV-BINDER-ENTRYFRAME / -PROBE / -STACKWIN contracts live there now.
-use crate::ipc::edges::{entry_frame, entry_frame_sp, probe_u32, probe_u64, stack_word};
-#[cfg(feature = "x86_64")]
-use crate::ipc::edges::entry_frame_futex_x86;
-
-fn holder_forensics(t: &Arc<BinderThread>, out: &mut alloc::string::String) {
-    use core::fmt::Write;
-    // Safe task lookup (INV: process::find_task_by_pid pins under the
-    // pid-hash bucket; the &'static mut lives for this diagnostic).
-    let Some(tk) = crate::process::find_task_by_pid(t.tid) else {
-        return;
-    };
-    let comm = {
-        let c = tk.comm();
-        core::str::from_utf8(&c[..])
-            .unwrap_or("")
-            .trim_end_matches('\0')
-    };
-    // sc261: an exited thread's kernel stack is back in the cache and
-    // kernel_stack_top() reports KERNEL_STACK_SIZE — an entry-frame
-    // read then page-faults the kernel (sc261, the kill_dump path
-    // died exactly so). The old SAFETY claim "the kernel stack stays
-    // mapped while the Task lives" was wrong: the stack is freed at
-    // thread exit while the Task struct survives until its last pin.
-    // entry_frame() keeps the top == 0 zero-guard for this.
-    let top = if tk.owns_kernel_stack() {
-        tk.kernel_stack_top()
-    } else {
-        0
-    };
-    // (pc, sys, a0, a1, a2) — sub-tuple used below.
-    let (rip, sys, a0, a1, _) = entry_frame(top);
-    let _ = writeln!(
-        out,
-        "   holder task comm='{}' state={:#x} rip={:#x} sys={:#x} a0={:#x} a1={:#x}",
-        comm,
-        tk.state().bits(),
-        rip,
-        sys,
-        a0,
-        a1
-    );
-    // If the holder is parked in futex_wait, correlate its
-    // waiter entry: woken=true-but-still-asleep indicts the
-    // wake→run path; woken=false indicts the key match (key_mm
-    // vs the task's own current identity) or the releaser.
-    if let Some((uaddr, key_mm, woken)) =
-        crate::sync::futex::waiter_of(tk as *mut crate::process::task::Task)
-    {
-        let _ = writeln!(
-            out,
-            "   futex waiter uaddr={:#x} key_mm={:#x} own_mm={:#x} woken={}",
-            uaddr,
-            key_mm,
-            crate::sync::futex::task_futex_mm_id(tk as *mut crate::process::task::Task),
-            woken
-        );
-        // sc75: read the futex WORD through the HOLDER's own
-        // page tables (khungtaskd's get_user would use the
-        // wrong mm). The word says whether the lock is still
-        // owned (pthread mutexes store the owner tid) or
-        // already released — a released word plus a sleeping
-        // waiter is a lost futex wake; an owned word names the
-        // owner to chase.
-        let word = tk
-            .address_space_arc()
-            .and_then(|aspace| probe_u32(aspace.root_ppn(), uaddr as u64));
-        match word {
-            Some(v) => {
-                // Dump the neighbor words too (libc lock structs
-                // pack owner/counts beside the futex word — musl
-                // recursive/rwlock layouts need them to decode).
-                let mut nb = [0u32; 4];
-                let mut got = 0;
-                for (k, slot) in nb.iter_mut().enumerate() {
-                    let addr = uaddr + 4 + 4 * k;
-                    if let Some(x) = tk
-                        .address_space_arc()
-                        .and_then(|aspace| probe_u32(aspace.root_ppn(), addr as u64))
-                    {
-                        *slot = x;
-                        got += 1;
-                    }
-                }
-                let _ = writeln!(
-                    out,
-                    "   futex word = {:#x} (owner tid {}) next[{}]={:08x?}",
-                    v, v, got, nb
-                );
-                // Chase a plausible owner tid (glibc stores the
-                // owner TID in the mutex word for
-                // error-checking/recursive mutexes).
-                if v > 0 && v < 0x00ff_ffff {
-                    if let Some(ot) = crate::process::find_task_by_pid(v) {
-                        // Stack-freed guard (KILLDUMP census race class):
-                        // the owner may have exited and freed its stack
-                        // before this lookup — skip, never fault.
-                        if let Some(otop) = ot.kernel_stack_top_checked() {
-                            // (sys, pc) — entry_frame gives (pc, sys, ..).
-                            let (pc, osys, _, _, _) = entry_frame(otop);
-                            let orip = pc;
-                            let _ = writeln!(
-                                out,
-                                "   owner tid {} state={:#x} sys={:#x} rip={:#x}",
-                                v,
-                                ot.state().bits(),
-                                osys,
-                                orip
-                            );
-                        } else {
-                            let _ = writeln!(
-                                out,
-                                "   owner tid {} stack-freed (dump skipped)",
-                                v
-                            );
-                        }
-                    } else {
-                        let _ = writeln!(
-                            out,
-                            "   owner tid {} NOT FOUND (exited while holding?)",
-                            v
-                        );
-                    }
-                }
-            }
-            None => {
-                let _ = writeln!(out, "   futex word unreadable (page absent)");
-            }
-        }
-    }
-}
-
-/// Binder stall scan, called from khungtaskd (process context) alongside
-/// the D-state scan. A thread parked in the blocking binder read for
-/// longer than the threshold is almost always an IPC chain stall —
-/// typically a service that never answered a synchronous transaction.
-/// S-state tasks are invisible to the D-state detector, so report these
-/// here: pid/tid, wait duration, and — when the thread is waiting for a
-/// REPLY — the pid of the process that owes it (txn_stack top's owner).
-/// One report per wait episode. The first owing process gets a full
-/// per-thread dump (proc todo depth, looper/wait/stack state of every
-/// worker) so the next wedge names the exact thread that ate the wake.
-/// rux:sleepsnap (retired dfx=sleepsnap) (b11 appspawn wedge hunt): one line per S-state task —
-/// comm/tid/state, the syscall number the thread is parked in, its rip
-/// and first two args, read from the fixed user entry frame at
-/// kernel_stack_top - PT_REGS_SIZE (same contract as the holder-task
-/// forensics in stall_thread_line). The appspawn server swallows client
-/// requests (write OK, reply never comes, no fork) while its kickdog
-/// thread lives: this names the exact syscall the server main thread is
-/// sleeping in, at khungtaskd cadence. Purely diagnostic; OFF unless
-/// rux:sleepsnap (retired dfx=sleepsnap) is on the cmdline.
-/// Park-walk latch ring (54th hunt): tgids whose threads get the
-/// ufw/uss user-frame walk in sleep_snapshot. Latched directly on
-/// main-stack futex waits, and from the txn-hang audit for hung-txn
-/// SERVER processes (their handler parks userspace-side before
-/// replying — e.g. the device_manager InitDeviceManager reply the
-/// distributeddata store's OnStart waits on).
-static VMA_DUMPED_TGID: [core::sync::atomic::AtomicU32; 16] =
-    [const { core::sync::atomic::AtomicU32::new(0) }; 16];
-
-/// 55th: STICKY latch ring — written ONLY by the sleep_snapshot
-/// main-stack-untimed rule (the forever class: a thread parked on its
-/// own main stack with NO timeout is the wedge signature). The churned
-/// 16-slot ring above is shared with the 1 Hz txn-hang audit (~60
-/// wedged tgids at the cascade's peak); a fresh latch could be evicted
-/// between insert and the walk-gate scan (ohc45/49: samgr's main-stack
-/// park observed at three consecutive snapshots, zero walks). Sticky
-/// slots never evict — at most 8 distinct wedged-leader tgids.
-static VMA_STICKY_TGID: [core::sync::atomic::AtomicU32; 8] =
-    [const { core::sync::atomic::AtomicU32::new(0) }; 8];
-
-/// Dump-once ring shared by the softirq snapshot dumper and the
-/// censusd task-context dumper (see dump_latched_maps_taskctx).
-/// 97th (hp97 toxicity, round 2): hard per-boot budget on "uvma:" map
-/// lines across BOTH emit sites (the softirq inline dump and
-/// dump_latched_maps_taskctx). The DONE ring is 16 slots; a wedge that
-/// latches more tgids than that thrashes the marks (evict-insert cycle)
-/// and the taskctx dumper re-dumped the evicted maps every 250ms round —
-/// hp97i/j printed 15.5k uvma lines (~2 MB) and the guest HARD-FROZE
-/// mid-flood (serial silent from 281s, drivers blocked on read1). The
-/// dump gates now latch only wedge-shaped parks, but any future gate
-/// regression must hit this wall, not the machine.
-static UVMA_LINE_BUDGET: core::sync::atomic::AtomicUsize =
-    core::sync::atomic::AtomicUsize::new(600);
-static VMA_DUMPED_DONE: [core::sync::atomic::AtomicU32; 16] =
-    [const { core::sync::atomic::AtomicU32::new(0) }; 16];
-
-/// 56th: task-context map dump for latched tgids. The softirq
-/// sleep_snapshot's vma_try_read NEVER succeeded for samgr in ohc53
-/// (24 latched walks at t=254s, zero uvma lines, 250+ s of retries —
-/// the non-blocking read loses whenever the target's vma lock is
-/// held, and the wedged boot holds it often). censusd runs in kthread
-/// context where the sleepable rwsem can be taken for read WITHOUT
-/// spinning; this walks both latch rings, and for every latched tgid
-/// lacking a done-mark emits its exec-only vma map through the focus
-/// lane (the same uvma lines the softirq path produces) and marks it
-/// done. No locks are held across the vma_read (the pid lookup is a
-/// brief bucket-lock visit); safe to call from any task context.
-pub fn dump_latched_maps_taskctx() {
-    use core::fmt::Write as _;
-    if !crate::trace::EVENT_SLEEPSNAP.armed() {
-        return;
-    }
-    // Collect candidates first (cheap atomic scans); the blocking vma
-    // read happens with no latch/bucket locks held.
-    let mut want = [0u32; 24];
-    let mut nwant = 0usize;
-    let mut push_want = |tgid: u32, want: &mut [u32; 24], nwant: &mut usize| {
-        if tgid == 0 || *nwant == want.len() {
-            return;
-        }
-        if VMA_DUMPED_DONE
-            .iter()
-            .any(|d| d.load(core::sync::atomic::Ordering::Relaxed) == tgid)
-        {
-            return;
-        }
-        if want.iter().take(*nwant).any(|&w| w == tgid) {
-            return;
-        }
-        want[*nwant] = tgid;
-        *nwant += 1;
-    };
-    for v in VMA_DUMPED_TGID.iter() {
-        push_want(
-            v.load(core::sync::atomic::Ordering::Relaxed),
-            &mut want,
-            &mut nwant,
-        );
-    }
-    for v in VMA_STICKY_TGID.iter() {
-        push_want(
-            v.load(core::sync::atomic::Ordering::Relaxed),
-            &mut want,
-            &mut nwant,
-        );
-    }
-    for &tgid in want.iter().take(nwant) {
-        // 97th: respect the global uvma line budget (see its decl).
-        if UVMA_LINE_BUDGET.load(core::sync::atomic::Ordering::Relaxed) == 0 {
-            return;
-        }
-        // The latch stores thread-group ids; the leader's pid == tgid.
-        let Some(tk) = crate::process::find_task_by_pid(tgid) else {
-            continue;
-        };
-        let aspace = match tk.address_space_arc() {
-            Some(a) => a,
-            None => continue,
-        };
-        // Blocking read: kthread context, no spinlocks held.
-        let vm = aspace.vma_read();
-        let mut dumped_ok = false;
-        let mut outf = alloc::string::String::new();
-        for v in vm.iter() {
-            // sc57 (57th): the exec-only filter named code segments but
-            // left the wedge's lock objects anonymous — an FFRT
-            // mutexPrivate/SharedMutexPrivate found by the FUX-CHAIN
-            // walk lives in a WRITABLE file-backed VMA (samgr .data/
-            // .bss of the binary or a lib) or the brk heap. Emit
-            // writable file-backed VMAs too (marked "W"); the heap
-            // range prints as one line.
-            let exec = v.flags().is_executable();
-            let writable_file = !exec
-                && matches!(v.vma_type(), crate::mm::vma::VmaType::FileBacked)
-                && v.flags().is_writable();
-            if !exec && !writable_file {
-                continue;
-            }
-            // 97th: the taskctx dumper's per-line budget tick (see
-            // UVMA_LINE_BUDGET's decl). Load-then-store, never
-            // fetch_sub: at zero a fetch_sub wraps to usize::MAX and
-            // the budget would never fire again. (No drop(vm) here —
-            // the guard is borrowed by the iterator; returning drops
-            // it at function exit.)
-            let left = UVMA_LINE_BUDGET.load(core::sync::atomic::Ordering::Relaxed);
-            if left == 0 {
-                return;
-            }
-            UVMA_LINE_BUDGET.store(left - 1, core::sync::atomic::Ordering::Relaxed);
-            let path = aspace
-                .try_get_vma_file(v.start().as_usize())
-                .map(|f| f.path())
-                .unwrap_or_default();
-            let _ = writeln!(
-                outf,
-                "uvma: tgid {} {:x}-{:x} off={:#x}{} {}",
-                tgid,
-                v.start().as_usize(),
-                v.end().as_usize(),
-                v.offset(),
-                if writable_file { " W" } else { "" },
-                if path.is_empty() {
-                    alloc::string::String::from("-")
-                } else {
-                    path.chars().take(60).collect::<alloc::string::String>()
-                }
-            );
-            dumped_ok = true;
-        }
-        drop(vm);
-        if dumped_ok {
-            crate::debug::taskdump::defer_emit_line(outf);
-            // Same insert-by-value discipline as the softirq path.
-            let mut dslot = (tgid as usize) % VMA_DUMPED_DONE.len();
-            for (i, d) in VMA_DUMPED_DONE.iter().enumerate() {
-                let cur = d.load(core::sync::atomic::Ordering::Relaxed);
-                if cur == 0 || cur == tgid {
-                    dslot = i;
-                    break;
-                }
-            }
-            VMA_DUMPED_DONE[dslot].store(tgid, core::sync::atomic::Ordering::Relaxed);
-        }
-    }
-}
-
-/// Latch a tgid for the park-chain walk (idempotent). `sticky` writes
-/// the dedicated never-evicted ring (the walk gate ORs both rings).
-pub fn latch_park_walk_tgid_sticky(tgid: u32) {
-    if tgid == 0 {
-        return;
-    }
-    for v in VMA_STICKY_TGID.iter() {
-        if v.load(core::sync::atomic::Ordering::Relaxed) == tgid {
-            return;
-        }
-    }
-    for v in VMA_STICKY_TGID.iter() {
-        if v
-            .compare_exchange(
-                0,
-                tgid,
-                core::sync::atomic::Ordering::AcqRel,
-                core::sync::atomic::Ordering::Acquire,
-            )
-            .is_ok()
-        {
-            return;
-        }
-    }
-    // Full: leave it — 8 wedged leaders already walked; the churned ring
-    // still covers the rest.
-}
-
-/// Latch a tgid for the park-chain walk (idempotent).
-pub fn latch_park_walk_tgid(tgid: u32) {
-    if tgid == 0 {
-        return;
-    }
-    if VMA_STICKY_TGID
-        .iter()
-        .any(|v| v.load(core::sync::atomic::Ordering::Relaxed) == tgid)
-    {
-        return;
-    }
-    for v in VMA_DUMPED_TGID.iter() {
-        if v.load(core::sync::atomic::Ordering::Relaxed) == tgid {
-            return;
-        }
-    }
-    let mut slot = usize::MAX;
-    for (i, v) in VMA_DUMPED_TGID.iter().enumerate() {
-        if v.load(core::sync::atomic::Ordering::Relaxed) == 0 {
-            slot = i;
-            break;
-        }
-    }
-    if slot == usize::MAX {
-        static VMA_VICTIM: core::sync::atomic::AtomicUsize =
-            core::sync::atomic::AtomicUsize::new(0);
-        slot = VMA_VICTIM.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
-            % VMA_DUMPED_TGID.len();
-    }
-    VMA_DUMPED_TGID[slot].store(tgid, core::sync::atomic::Ordering::Relaxed);
-}
-
-pub fn sleep_snapshot() {
-    if !crate::trace::EVENT_SLEEPSNAP.armed() {
-        return;
-    }
-    crate::trace::trace_sleepsnap(0, crate::process::current_pid(), 0, 0);
-    // sc207 (launcher leg 13): NEVER print inside the for_each_task
-    // callback - it runs under the pid-hash bucket lock, and one printk
-    // per S-state task held each bucket across console port-IO for ~a
-    // second in total. A timer tick landing on that CPU mid-walk runs
-    // stallwatch_tick's own for_each_task at irq-exit softirq time,
-    // which then spins on the very bucket the interrupted walker holds
-    // (self-deadlock: the releaser is the interrupted task); the other
-    // CPU's scan spins on the same bucket and the machine hard-freezes
-    // with the serial cut mid-line (sc207: both vCPUs 100%, RIP in
-    // pid_hash::lock_bucket from stallwatch_tick). Collect lines here,
-    // print ONCE after the walk with every bucket released.
-    let mut out = alloc::string::String::new();
-    // 54th: high-value focus lines (ufw/uss/uvma) collect separately and
-    // emit through the deferred task-context lane — the bulk census can
-    // be lossy under the flood, the park-chain data cannot.
-    let mut outf = alloc::string::String::new();
-    // 54th ufw hunt: snapshot generation for the focus-latch persistence
-    // rule (a main-stack futex wait observed in TWO DISTINCT snapshots
-    // is a persistent wedge, not a startup transient).
-    static UFW_GEN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-    let ufw_gen = UFW_GEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed) & 0xff;
-    use core::fmt::Write as _;
-    crate::sched::for_each_task(|task| {
-        // Callback runs under the pid-hash bucket lock (same contract
-        // as hung_task's check_tasks); reads are confined to the task's
-        // own fields and its mapped kernel stack. oh67_poll_decode
-        // still takes the raw pointer identity.
-        let task_raw = task as *const crate::process::task::Task
-            as *mut crate::process::task::Task;
-        {
-            let tk = task;
-            if tk.pid() == 0 {
-                return;
-            }
-            let state = tk.state();
-            if !state.contains(crate::process::task::TaskState::INTERRUPTIBLE) {
-                return;
-            }
-            // Stack-freed guard (KILLDUMP census race class): the walk
-            // can visit a task whose exit already freed its stack.
-            let Some(top) = tk.kernel_stack_top_checked() else {
-                return;
-            };
-            // (pc, sys, a0, a1, a2) via the INV-BINDER-ENTRYFRAME helper.
-            let (rip, sys, a0, a1, a2) = entry_frame(top);
-            let comm = tk.comm();
-            let name = core::str::from_utf8(&comm[..])
-                .unwrap_or("")
-                .trim_end_matches('\0');
-            // 97th (hp97 toxicity): the BINDER-IDLE looper park — ioctl
-            // on the binder fd with the BWR arg shape — is the resting
-            // posture of every binder server thread (hundreds per
-            // census round, ~1500 of hp97d's 3625 lines) and carries no
-            // wedge signal: an ANOMALOUS BWR park (work pending, write
-            // consumed, age) is TXN-HANG-BWR's job, not the census's.
-            // Skipping the idle shape keeps the census on the
-            // futex/epoll/poll parks where the notify-never-fires
-            // verdict lives, at a fraction of the UART cost.
-            if !(sys == 16 && a1 == 0xffffffff_c030_6201) {
-                let _ = writeln!(
-                    out,
-                    "sleepsnap: {} tid {} state={:#x} sys={} rip={:#x} a0={:#x} a1={:#x} a2={:#x}",
-                    name,
-                    tk.pid(),
-                    state.bits(),
-                    sys,
-                    rip,
-                    a0,
-                    a1,
-                    a2
-                );
-            }
-            // oh67: infinite-timeout poll parks are the invisible-holder
-            // class (hdf_devmgr/audio_server single-fd -1 polls) — decode
-            // their pollfd head + fd path into the focus (lossless) lane.
-            // Budget 4 per snapshot round; reads only, print deferred.
-            if sys == 7 && a2 == u64::MAX && a1 >= 1 && a0 != 0 {
-                static SNAP_PFD_N: core::sync::atomic::AtomicU32 =
-                    core::sync::atomic::AtomicU32::new(0);
-                if SNAP_PFD_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 4 {
-                    let t =
-                        crate::sync::futex::oh67_poll_decode(task_raw, a0, a1, a2);
-                    if !t.is_empty() {
-                        let _ = writeln!(outf, "SNAPPFD tid {} ({}){}", tk.pid(), name, t);
-                    }
-                }
-            }
-            // 54th (coordinator redirect — SA:1301 stuck-init hunt): the
-            // futex-census blind spot. A retry-loop futex wait (5ms
-            // timeout, ETIMEDOUT, immediate re-issue) never ages into
-            // FUX-STUCK's 10s threshold, and sys=202 parks skip parkstk
-            // below — so a wedged handshake on a STACK mutex (the
-            // distributeddata main-thread shape: futex on 0x7fffffffd004,
-            // val=2, forever) prints nothing beyond uaddr. Latch up to 4
-            // "focus" thread groups — any S-state task futex-parked in
-            // the MAIN-STACK window — and for focus threads print the
-            // USER side of the park: rbp-chain return addresses plus a
-            // stack scan for code words (which image region the waiter
-            // lives in), and once per latch the process's VMA map with
-            // file paths, so the raw addresses symbolize offline.
-            // Read contract: same as the pollfd decode below (bounded
-            // page-table walks of the parker's own memory under the
-            // bucket lock; hunting boots only, rux:sleepsnap (retired dfx=sleepsnap)-gated).
-            #[cfg(feature = "x86_64")]
-            if top != 0 {
-                // r10, not rcx: at syscall entry the kernel ABI moves the
-                // 4th argument to r10 (syscall clobbers rcx with the
-                // return address) — for futex this is the timeout ptr.
-                let (urbp, ursp, ua3) = entry_frame_futex_x86(top);
-                let main_stack_futex =
-                    sys == 202 && a0 >= 0x7fff_ff00_0000 && a0 < 0x8000_0000_0000;
-                // 61st (ohw12 tid 344): the OTHER musl-cv park class — the
-                // waiter node on the thread's OWN mmap'd stack (musl
-                // pthread_cond_timedwait parks on node.state inside its
-                // frame, within a few KB of the entry rsp). The FFRT
-                // mutexPrivate::wait BLOCK_THREAD arm parks exactly here
-                // (ctx->wn.cv.wait), and the wedge's owner-of-record sat
-                // in this class for 280 s without EVER getting a frame
-                // walk: the park word is outside the main-stack window and
-                // the tgid latch fired too late. Own-stack test: the park
-                // word within 64 KB of the entry rsp (same frame region;
-                // heap/condvar words and other threads' stacks are far
-                // away or grow the other way).
-                let own_stack_futex = sys == 202
-                    && a0 >= 0x1000
-                    && ursp >= 0x10000
-                    && (a0.abs_diff(ursp) < 0x1_0000);
-                let my_tgid = tk.tgid();
-                // Direct rule (ohc35-39 lessons: first-come latch burned
-                // on transients; promotion lottery lost the real gate to
-                // the stuck SA pile's candidate churn). A main-stack
-                // futex waiter IS the interesting event — walk its user
-                // frames immediately (deduped per (tid,rip)), and dump
-                // its process's EXEC-ONLY vma map ONCE per tgid (the
-                // symbolization table; exec-only keeps the dump ~40-60
-                // lines instead of ~160).
-                // (VMA_DUMPED_TGID hoisted to module scope — see
-                // latch_park_walk_tgid below.)
-                // Dump-once flag ring, SEPARATE from the latch ring:
-                // the txn-hang server latch inserts tgids whose threads
-                // wait on THREAD stacks (samgr) — those must still get
-                // their one-time map dump (ohc42 walked them mapless).
-                // (56th: hoisted to module scope — the censusd task-
-                // context dumper below shares the done ring.)
-                {
-                    let latched = VMA_DUMPED_TGID.iter().any(|v| {
-                        v.load(core::sync::atomic::Ordering::Relaxed) == my_tgid
-                    }) || VMA_STICKY_TGID.iter().any(|v| {
-                        v.load(core::sync::atomic::Ordering::Relaxed) == my_tgid
-                    });
-                    let done = VMA_DUMPED_DONE.iter().any(|v| {
-                        v.load(core::sync::atomic::Ordering::Relaxed) == my_tgid
-                    });
-                    // 97th (hp97 toxicity, round 2): the VMA map dump
-                    // fired for TIMED own-stack parks too (the alive cv
-                    // pools latch their tgid just by cycling) — hp97i/j
-                    // printed 15.5k uvma lines (~2 MB) for hundreds of
-                    // SA tgids whose maps carry no wedge evidence. Same
-                    // wedge shape as the walk gate below: main-stack any
-                    // timeout; own-stack/latched only when UNTIMED.
-                    if my_tgid != 0
-                        && (main_stack_futex || ((own_stack_futex || latched) && ua3 == 0))
-                        && !done
-                    {
-                        // 55th: a main-stack UNTIMED park is the wedge
-                        // signature — sticky-latch it so the audit churn
-                        // cannot evict it before the walk-gate scan.
-                        // 61st: an own-stack UNTIMED park (the musl cv
-                        // waiter node class, mutexPrivate::wait's
-                        // BLOCK_THREAD arm) is the same forever signature.
-                        if (main_stack_futex || own_stack_futex) && ua3 == 0 {
-                            latch_park_walk_tgid_sticky(my_tgid);
-                        }
-                        latch_park_walk_tgid(my_tgid);
-                        // 61st (ohw13): cap map dumps at 2 tgids per 5 s
-                        // window — the wedge mass-latch enqueued ~50
-                        // dumps in one burst and flooded the deferred
-                        // lane (2811 focus drops/burst), evicting the
-                        // walk lines. The dump is deferred to a later
-                        // burst (the done-mark stays unset); the walk
-                        // below is NOT gated on this.
-                        static DUMP_BURST: core::sync::atomic::AtomicU32 =
-                            core::sync::atomic::AtomicU32::new(0);
-                        static DUMP_N: core::sync::atomic::AtomicU32 =
-                            core::sync::atomic::AtomicU32::new(0);
-                        let now_j = crate::drivers::timer::get_jiffies() as u32;
-                        let bid = now_j / 500;
-                        if DUMP_BURST.load(core::sync::atomic::Ordering::Relaxed) != bid {
-                            DUMP_BURST.store(bid, core::sync::atomic::Ordering::Relaxed);
-                            DUMP_N.store(0, core::sync::atomic::Ordering::Relaxed);
-                        }
-                        let dump_budget = DUMP_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 2;
-                        // 55th: mark done ONLY after a successful dump —
-                        // ohc44 latched samgr but the first visiting thread
-                        // lost the vma read (non-blocking under contention),
-                        // the done mark suppressed every retry, and the
-                        // whole boot walked mapless.
-                        let mut dumped_ok = false;
-                        if dump_budget {
-                            if let Some(aspace) = tk.address_space_arc() {
-                                if let Some(vm) = aspace.vma_try_read() {
-                                    for v in vm.iter() {
-                                        if !v.flags().is_executable() {
-                                            continue;
-                                        }
-                                        // 97th: global uvma line budget
-                                        // (see UVMA_LINE_BUDGET's decl).
-                                        let left = UVMA_LINE_BUDGET
-                                            .load(core::sync::atomic::Ordering::Relaxed);
-                                        if left == 0 {
-                                            break;
-                                        }
-                                        UVMA_LINE_BUDGET.store(
-                                            left - 1,
-                                            core::sync::atomic::Ordering::Relaxed,
-                                        );
-                                        let path = aspace
-                                            .try_get_vma_file(v.start().as_usize())
-                                            .map(|f| f.path())
-                                            .unwrap_or_default();
-                                        let _ = writeln!(
-                                            outf,
-                                            "uvma: tgid {} {:x}-{:x} off={:#x} {}",
-                                            my_tgid,
-                                            v.start().as_usize(),
-                                            v.end().as_usize(),
-                                            v.offset(),
-                                            if path.is_empty() {
-                                                alloc::string::String::from("-")
-                                            } else {
-                                                path.chars().take(60).collect::<alloc::string::String>()
-                                            }
-                                        );
-                                    }
-                                    dumped_ok = true;
-                                }
-                            }
-                        }
-                        if dumped_ok {
-                            // 55th: insert by value (first free slot, else
-                            // probe). The old tgid%16 direct store let any
-                            // other tgid congruent mod 16 clobber the mark
-                            // (ohc45: tgid 500's map dumped 187 times in
-                            // one pass, flooding the focus lane and evicting
-                            // the very walk lines the lane exists for).
-                            let mut dslot = (my_tgid as usize) % VMA_DUMPED_DONE.len();
-                            for (i, v) in VMA_DUMPED_DONE.iter().enumerate() {
-                                let cur = v.load(core::sync::atomic::Ordering::Relaxed);
-                                if cur == 0 || cur == my_tgid {
-                                    dslot = i;
-                                    break;
-                                }
-                            }
-                            VMA_DUMPED_DONE[dslot].store(my_tgid, core::sync::atomic::Ordering::Relaxed);
-                        }
-                    }
-                }
-                // The user frame chain, deduped per (tid, rip): a
-                // parked thread re-prints only when its innermost site
-                // moves (retry loops otherwise repeat the same chain
-                // every 5s snapshot). Walks run for main-stack futex
-                // waiters AND every thread of an already-latched tgid
-                // (the ring above doubles as the latch — the full park
-                // chain of the wedged process, not just its leader).
-                let tgid_latched = VMA_DUMPED_TGID.iter().any(|v| {
-                    v.load(core::sync::atomic::Ordering::Relaxed) == my_tgid
-                }) || VMA_STICKY_TGID.iter().any(|v| {
-                    v.load(core::sync::atomic::Ordering::Relaxed) == my_tgid
-                });
-                // 55th: auto-latch FOREVER-class futex words (untimed
-                // parks, a3==0) of latch-ring tgids into the FXRS
-                // word-watch. The walks name the waiter side
-                // (mutexPrivate::wait on its own condvar barrier); the
-                // wake side decides the verdict: a WAKE on this word
-                // that the waiter never consumes = kernel wake loss;
-                // NO WAKE ever = userspace never signaled (dead holder
-                // / broken notify chain). Timed parks (a3 != 0) are the
-                // idle/retry classes — excluded so the 16-word ring
-                // stays on the forever set.
-                if tgid_latched && sys == 202 && ua3 == 0 && a0 != 0 {
-                    crate::sync::futex::fxrs_word_add(a0 as usize);
-                }
-                // 97th (hp97 toxicity): the walks re-firing for TIMED
-                // own-stack parks (the alive cv-poll pools — hundreds of
-                // FFRT workers, re-walked every round) put hp97c/d/e at
-                // 10-13 MB of serial (~+5 MB over the proven hp95 arm)
-                // and the UART drag alone stalled 6/6 boots — the sc37/
-                // sc108 lesson replayed on the census. Walk now only the
-                // wedge-shaped parks: main-stack futex of ANY timeout
-                // (rare, historically decisive — the 54th's chain was a
-                // main-stack TIMED clockwait), and own-stack/latched
-                // parks only when UNTIMED (a3==0 — the forever set; a
-                // timed park that cycles is alive by construction).
-                if main_stack_futex || ((own_stack_futex || tgid_latched) && ua3 == 0) {
-                    // 61st (ohw12 starvation): the old 64-slot table keyed
-                    // ((tid<<44)|rip&0xfff_ffff_fff) mapped EVERY thread
-                    // parking at the same musl futex rip (0x3fbf116dea —
-                    // the pandemic's shared park rip) to the SAME slot
-                    // (tid<<44 mod 64 == 0 for all tid): the first insert
-                    // won, the other hundreds were "seen_recent" forever,
-                    // and the wedge owner (tid 344) never got ONE frame
-                    // walk in 340 s. Direct-map one slot per TID instead
-                    // (tid is system-unique; 1024 slots cover every
-                    // thread a boot spawns concurrently) — the time-based
-                    // rewalk then works per-thread exactly as designed.
-                    static UFW_SEEN: [core::sync::atomic::AtomicU64; 1024] =
-                        [const { core::sync::atomic::AtomicU64::new(0) }; 1024];
-                    // 55th: time-aware dedup. ohc43/44's forever-parked
-                    // threads (samgr's FFRT workers and early handlers)
-                    // parked/unparked at the same rip during the healthy
-                    // 0-15s window and consumed their (tid,rip) keys, so
-                    // the FOREVER park at 20s+ never re-walked — the
-                    // holder chain stayed invisible. Re-walk a seen key if
-                    // its last walk is older than UFW_REWALK_100MS (in
-                    // 100ms jiffies units, HZ=100 → ~90 s): transients do
-                    // not spam, forever parks re-print every ~90 s.
-                    static UFW_SEEN_T: [core::sync::atomic::AtomicU32; 1024] =
-                        [const { core::sync::atomic::AtomicU32::new(0) }; 1024];
-                    const UFW_REWALK_100MS: u32 = u32::MAX / 2;
-                    // 97th (hp97 toxicity): effectively once per
-                    // (tid,rip) per BOOT. The 55th's 90 s re-walk was
-                    // for parks that START after a first walk — a new
-                    // park at a different rip is a new key and walks
-                    // anyway; identical keys re-printed identical frozen
-                    // stacks, pure UART volume (hp97d: 2238 walk lines,
-                    // ~4x the distinct-thread count).
-                    let key = ((tk.pid() as u64) << 44) | (rip & 0xfff_ffff_fff);
-                    let idx = (tk.pid() as usize) % UFW_SEEN.len();
-                    let now100 = (crate::drivers::timer::get_jiffies() / 10) as u32;
-                    let seen_idx = if UFW_SEEN[idx].load(core::sync::atomic::Ordering::Relaxed)
-                        == key
-                    {
-                        idx
-                    } else {
-                        usize::MAX
-                    };
-                    let seen_recent = seen_idx != usize::MAX && now100
-                        .wrapping_sub(UFW_SEEN_T[seen_idx].load(core::sync::atomic::Ordering::Relaxed))
-                        < UFW_REWALK_100MS;
-                    if !seen_recent {
-                        UFW_SEEN[idx].store(key, core::sync::atomic::Ordering::Relaxed);
-                        UFW_SEEN_T[idx].store(now100, core::sync::atomic::Ordering::Relaxed);
-                        if let Some(aspace) = tk.address_space_arc() {
-                            let root = aspace.root_ppn();
-                            // INV-BINDER-PROBE: the walk+volatile-read
-                            // lives in probe_u64; this adds only the
-                            // page-crossing guard (a word may not span
-                            // two pages — decode is best-effort).
-                            let read_u64_at = |va: u64| -> Option<u64> {
-                                if va & 0xfff > 0xff8 {
-                                    return None;
-                                }
-                                probe_u64(root, va & !0xfff)
-                            };
-                            let mut chain = alloc::string::String::new();
-                            use core::fmt::Write as _;
-                            let _ = write!(chain, "{:#x}", rip);
-                            let mut rbp = urbp;
-                            for _ in 0..10 {
-                                if rbp < 0x1000 || rbp > 0x8000_0000_0000 || rbp & 7 != 0 {
-                                    break;
-                                }
-                                let Some(ret) = read_u64_at(rbp + 8) else { break };
-                                let Some(next) = read_u64_at(rbp) else { break };
-                                if ret >= 0x1000 {
-                                    let _ = write!(chain, " {:#x}", ret);
-                                }
-                                if next <= rbp || next - rbp > 0x20_0000 {
-                                    break;
-                                }
-                                rbp = next;
-                            }
-                            let _ = writeln!(
-                                outf,
-                                "ufw: tgid {} tid {} sys={} a0={:#x} a3={:#x} rbp={:#x} rsp={:#x}: {}",
-                                my_tgid, tk.pid(), sys, a0, ua3, urbp, ursp, chain
-                            );
-                            // Stack scan fallback (frame-pointer-less
-                            // builds): the first code-looking words above
-                            // rsp, classified against exec vmas so anon
-                            // arena words do not flood the line. The vma
-                            // read guard is taken ONCE (no locking per
-                            // word under the bucket lock).
-                            let mut scan = alloc::string::String::new();
-                            let mut sp = ursp & !7;
-                            let mut shown = 0;
-                            let vm = aspace.vma_try_read();
-                            for _ in 0..640 {
-                                if shown >= 12 || sp > 0x8000_0000_0000 {
-                                    break;
-                                }
-                                if let Some(w) = read_u64_at(sp) {
-                                    let looks_code = (0x5555_0000_0000..=0x5556_0000_0000)
-                                        .contains(&w)
-                                        || (0x7ff0_0000_0000..=0x7ffa_0000_0000).contains(&w)
-                                        || (0x3f00_0000_0000..=0x4000_0000_0000).contains(&w);
-                                    if looks_code {
-                                        if let Some(vm) = vm.as_ref() {
-                                            if let Some(v) =
-                                                vm.find(crate::mm::page::VirtAddr::new(w as usize))
-                                            {
-                                                if v.flags().is_executable() {
-                                                    let _ = write!(scan, " {:#x}", w);
-                                                    shown += 1;
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                sp += 8;
-                            }
-                            if !scan.is_empty() {
-                                let _ = writeln!(
-                                    outf,
-                                    "uss: tgid {} tid {} :{}",
-                                    my_tgid,
-                                    tk.pid(),
-                                    scan
-                                );
-                            }
-                            // 55th: HEAP-word locals dump for futex-parked
-                            // threads. mutexPrivate::lock spills the lock
-                            // object pointer (`this`, a heap/arena address)
-                            // near rsp; grouping waiters by these words
-                            // reconstructs the userspace lock graph — the
-                            // word stuck at 2 (WAIT) with no live holder
-                            // names the orphaned lock. Only for the
-                            // forever class (untimed futex park).
-                            if sys == 202 && ua3 == 0 {
-                                let mut heap = alloc::string::String::new();
-                                let mut hshown = 0;
-                                let mut hsp = ursp & !7;
-                                for _ in 0..48 {
-                                    if hshown >= 6 || hsp > 0x8000_0000_0000 {
-                                        break;
-                                    }
-                                    if let Some(w) = read_u64_at(hsp) {
-                                        let looks_heap = (0x7ff0_0000_0000..=0x7ffb_0000_0000)
-                                            .contains(&w)
-                                            && w & 7 == 4; // futex words are 4-aligned
-                                        if looks_heap {
-                                            let _ = write!(heap, " {:#x}", w);
-                                            hshown += 1;
-                                        }
-                                    }
-                                    hsp += 8;
-                                }
-                                if !heap.is_empty() {
-                                    let _ = writeln!(
-                                        outf,
-                                        "uhp: tgid {} tid {} :{}",
-                                        my_tgid,
-                                        tk.pid(),
-                                        heap
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            // 53rd (52nd §6a): the inner wait-object naming — walk this
-            // S-state task's kernel stack from its saved switch sp and
-            // symbolize the frames; this names the innermost wait (wait
-            // queue, completion, SleepMutex, bio page wait) the syscall
-            // number alone cannot. Internally deduped: a parked task
-            // prints its parkstk line once per distinct park. Futex
-            // parks (202) are skipped: the FUX census already decodes
-            // them (uaddr/word/owner) in more detail than a stack walk.
-            if sys != 202 {
-                // poll(7): nfds<=4 — decode the pollfd array from user
-                // memory (fd + events per entry) plus the timeout. A
-                // parked poll's fd IS the wait object; without it the
-                // park names nothing (hilogd main polls ONE fd forever).
-                if sys == 7 && a1 >= 1 && a1 <= 4 {
-                    if let Some(aspace) = tk.address_space_arc() {
-                        let root = aspace.root_ppn();
-                        let read_u64_at = |va: u64| -> Option<u64> {
-                            // INV-BINDER-PROBE (walk+volatile-read) plus
-                            // the page-crossing guard; read-only decode.
-                            if va & 0xfff > 0xff8 {
-                                return None;
-                            }
-                            probe_u64(root, va)
-                        };
-                        let mut pfl = alloc::string::String::new();
-                        use core::fmt::Write as _;
-                        for i in 0..a1.min(4) {
-                            let base = a0 + i * 8;
-                            if let Some(w) = read_u64_at(base) {
-                                let fd = (w & 0xffff_ffff) as i64;
-                                let ev = (w >> 32) & 0xffff;
-                                let _ = write!(pfl, " fd{}={} ev={:#x}", i, fd, ev);
-                            }
-                        }
-                        if !pfl.is_empty() {
-                            let _ = writeln!(out, "pollfd: tid {}{} to={}", tk.pid(), pfl, a2 as i64);
-                        }
-                    }
-                }
-                let stk = crate::debug::taskdump::parked_kstack_syms(tk);
-                if !stk.is_empty() {
-                    out.push_str(&stk);
-                }
-            }
-        }
-    });
-    // Emit with every pid-hash bucket released (see the sc207 note
-    // above). One printk per chunk: ring records have a length cap
-    // (LOG_LINE_MAX-class), so every chunk must stay UNDER it AND end on
-    // a line boundary. The old cut extended 1024 FORWARD to the next
-    // newline, so a chunk holding a sleepsnap line plus the head of its
-    // 53rd parkstk line exceeded the record cap and printk truncated the
-    // parkstk tail silently (ohc25: every parkstk line stopped at
-    // __schedule). Cut at the LAST newline at-or-before the cap instead;
-    // a single line longer than the cap still hard-splits (none is).
-    if !out.is_empty() {
-        // One printk per LINE, and every line under the 256-byte record
-        // cap: printk's ring record is a fixed 256-byte text buffer and a
-        // longer format string is silently truncated there (ohc25/ohc26:
-        // every multi-line 1000-byte chunk died mid-parkstk, and other
-        // CPUs' records spliced into the hole). Individual parkstk
-        // segments are built <=230 bytes; the pollfd/sleepsnap lines are
-        // far shorter. A pathological >240-byte line still hard-splits.
-        let mut rest = out.as_str();
-        while !rest.is_empty() {
-            let mut cut = rest.len().min(240);
-            if cut < rest.len() {
-                // Back off to a char boundary BEFORE slicing for rfind —
-                // `rest[..cut]` with a multi-byte char straddling cut
-                // panics before the ohc28 backoff below ever ran (ohc47:
-                // census line + unicode comm, panic in the softirq).
-                while cut > 0 && !rest.is_char_boundary(cut) {
-                    cut -= 1;
-                }
-                if let Some(nl) = rest[..cut].rfind('\n') {
-                    if nl + 1 > 0 {
-                        cut = nl + 1;
-                    }
-                }
-            }
-            let (chunk, tail) = rest.split_at(cut);
-            // 97th (hp97): pr_warn, not pr_info — the hunt rigs run
-            // LOGLEVEL=4 (rig default; the LL7 tax is +55s) and printk
-            // drops level>console BEFORE the ring, so the whole census
-            // was invisible on the boots that arm rux:sleepsnap (retired dfx=sleepsnap). Switch-
-            // gated path; standard boots never reach here.
-            // HOTPATH-PRINT: protocol-error path only (malformed/failing transaction), not the happy path
-            crate::pr_warn!("{}", chunk);
-            rest = tail;
-        }
-    }
-    // Focus lines go through the deferred task-context lane (censusd):
-    // a softirq printk emitter carries a 100us console-emit budget and
-    // the OH flood loses these lines (ohc36: ~30% of the uvma map never
-    // reached the serial; ohc37: the queue flooded before focus lines
-    // were separated from the bulk).
-    {
-        let mut rest = outf.as_str();
-        while !rest.is_empty() {
-            let mut cut = rest.len().min(240);
-            if cut < rest.len() {
-                // ohc47: boundary backoff BEFORE the rfind slice (same
-                // panic class as the bulk chunker above).
-                while cut > 0 && !rest.is_char_boundary(cut) {
-                    cut -= 1;
-                }
-                if let Some(nl) = rest[..cut].rfind('\n') {
-                    if nl + 1 > 0 {
-                        cut = nl + 1;
-                    }
-                }
-            }
-            let (chunk, tail) = rest.split_at(cut);
-            crate::debug::taskdump::defer_emit_line(alloc::string::String::from(chunk));
-            rest = tail;
-        }
-    }
-}
-
-/// huks-wedge Edge B (114th): the audit's LIVE OWING set — the lock-free
-/// POD snapshot the audit publishes every pass for exit.rs. The
-/// HW-EXIT-OF-HOLDER print's frozen-word arm is blind before the 60 s
-/// freeze-table latch, so a worker that dies while owing a sync reply
-/// (the silent no-fault wedge face) vanished unprinted. exit.rs reads
-/// this without any binder lock: entries are (spid, stid, txn)
-/// triples updated under WORLD by the audit; a reader may see a torn
-/// generation (a slot mid-update) — acceptable for a decode print
-/// (worst case one stale/false-negative row between 5 s passes).
-pub static TXN_OWING_SPID: [core::sync::atomic::AtomicU32; 16] =
-    [const { core::sync::atomic::AtomicU32::new(0) }; 16];
-pub static TXN_OWING_STID: [core::sync::atomic::AtomicU32; 16] =
-    [const { core::sync::atomic::AtomicU32::new(0) }; 16];
-pub static TXN_OWING_TXN: [core::sync::atomic::AtomicU64; 16] =
-    [const { core::sync::atomic::AtomicU64::new(0) }; 16];
-
-/// exit.rs arm: is this (tgid, tid) — or any thread of this tgid — in
-/// the live OWING set? Returns (entries for this tgid, first txn id of
-/// an exact-tid match, first owing stid). Lock-free; snapshot-consistent
-/// enough for a decode print.
-pub fn txn_owing_of(tgid: u32, tid: u32) -> (usize, u64, u32) {
-    use core::sync::atomic::Ordering::Relaxed;
-    let mut n = 0usize;
-    let mut own_txn = 0u64;
-    let mut own_tid = 0u32;
-    let mut any_txn = 0u64;
-    for i in 0..16 {
-        let sp = TXN_OWING_SPID[i].load(Relaxed);
-        if sp == 0 || sp != tgid {
-            continue;
-        }
-        n += 1;
-        let st = TXN_OWING_STID[i].load(Relaxed);
-        let tx = TXN_OWING_TXN[i].load(Relaxed);
-        if any_txn == 0 {
-            any_txn = tx;
-        }
-        if st == tid && own_txn == 0 {
-            own_txn = tx;
-            own_tid = st;
-        }
-    }
-    if own_txn == 0 {
-        own_txn = any_txn;
-        own_tid = 0;
-    }
-    (n, own_txn, own_tid)
-}
-
-/// POOL CENSUS (leg-33B, rux:poolcensus (retired dfx=poolcensus)): every ~5 s, one line per
-/// binder proc that has queued todo work — the reader-exhaustion
-/// adjudication backdrop (sc329B: foundation proc todo grew while every
-/// OS_IPC reader was parked as a client and the pool never grew).
-/// Line shape (compact, one printk record):
-///   POOL pid={} todo={} max={} req={} st={} thr={} w={} wwait={} wstk={} clients={}"
-/// plus, for the proc with the deepest todo, one detail line naming each
-/// worker thread's state (waiting / stacked / loitering without flags).
-pub fn pool_census_audit() {
-    if !pool_census_on() {
-        return;
-    }
-    let now = crate::drivers::timer::get_jiffies() as u32;
-    static LAST: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-    use core::sync::atomic::Ordering::Relaxed;
-    let last = LAST.load(Relaxed);
-    if last != 0 && now.wrapping_sub(last) < 500 {
-        return;
-    }
-    if LAST.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
-        return;
-    }
-
-    // Snapshot under WORLD: (pid, todo, max, req, thr, workers, waiting,
-    // stacked, clients, worst-thread detail for the deepest-todo proc).
-    struct Snap {
-        pid: u32,
-        todo: usize,
-        max_t: i32,
-        req: i32,
-        started: i32,
-        thr: usize,
-        workers: usize,
-        wwait: usize,
-        wstk: usize,
-        clients: usize,
-    }
-    let mut snaps: alloc::vec::Vec<Snap> = alloc::vec::Vec::new();
-    // Deepest-todo proc's per-thread states: (tid, waiting, stacked).
-    let mut detail: alloc::vec::Vec<(u32, bool, bool)> = alloc::vec::Vec::new();
-    let mut detail_pid = 0u32;
-    // Deepest-todo proc's first queued items (the strand victims):
-    // (txn id, code, oneway, reg_tgid, sender pid, enqueue age jiffies).
-    let mut todo_items: alloc::vec::Vec<(u64, u32, bool, u32, u32, u32)> =
-        alloc::vec::Vec::new();
-    {
-        let w = world_lock();
-        // SAFETY: read-only POD snapshot under WORLD (sc89 discipline —
-        // no prints or task walks under the lock).
-        {
-            let Some(world) = w.as_ref() else { return };
-            let mut deepest_pid = 0u32;
-            let mut deepest_todo = 0usize;
-            for p in &world.procs {
-                let pim = p.im(world);
-                let todo = pim.todo.len();
-                if todo == 0 {
-                    continue;
-                }
-                if todo > deepest_todo {
-                    deepest_todo = todo;
-                    deepest_pid = p.pid;
-                }
-                let mut workers = 0usize;
-                let mut wwait = 0usize;
-                let mut wstk = 0usize;
-                let mut clients = 0usize;
-                for t in pim.threads.iter() {
-                    let st = t.st(world);
-                    let is_worker = (st.looper & (LOOPER_ENTERED | LOOPER_REGISTERED)) != 0;
-                    if is_worker {
-                        workers += 1;
-                        if st.waiting_for_proc_work {
-                            wwait += 1;
-                        }
-                        if !st.txn_stack.is_empty() {
-                            wstk += 1;
-                        }
-                    } else if !st.txn_stack.is_empty() || !st.todo.is_empty() {
-                        clients += 1;
-                    }
-                }
-                if snaps.len() < 12 {
-                    snaps.push(Snap {
-                        pid: p.pid,
-                        todo,
-                        max_t: pim.max_threads,
-                        req: pim.requested_threads,
-                        started: pim.requested_threads_started,
-                        thr: pim.threads.len(),
-                        workers,
-                        wwait,
-                        wstk,
-                        clients,
-                    });
-                }
-            }
-            if deepest_pid != 0 {
-                if let Some(p) = world.procs.iter().find(|p| p.pid == deepest_pid) {
-                    let pim = p.im(world);
-                    for t in pim.threads.iter().take(16) {
-                        let st = t.st(world);
-                        detail.push((t.tid, st.waiting_for_proc_work, !st.txn_stack.is_empty()));
-                    }
-                    // First queued items, with the reg_tgid read-gate
-                    // verdict: a waiting daemon worker takes this item
-                    // only when daemon_readable (reg 0 / daemon-owned).
-                    for w in pim.todo.iter().take(3) {
-                        if let Work::Transaction(t) = w {
-                            let reg = t.target_node.as_ref().map_or(0, |n| n.reg_tgid);
-                            todo_items.push((
-                                t.id,
-                                t.code,
-                                t.flags & TF_ONE_WAY != 0,
-                                reg,
-                                t.from_proc.as_ref().map_or(0, |fp| fp.pid),
-                                now.wrapping_sub(t.enq_j),
-                            ));
-                        }
-                    }
-                    detail_pid = deepest_pid;
-                }
-            }
-        }
-    }
-    snaps.sort_by(|a, b| b.todo.cmp(&a.todo));
-    for s in snaps.iter().take(6) {
-        crate::trace::trace_poolcensus(0, s.pid, s.todo as u64, s.max_t as u64);
-        crate::pr_debug!(
-            "POOL pid={} todo={} max={} req={} st={} thr={} w={} wwait={} wstk={} clients={}",
-            s.pid,
-            s.todo,
-            s.max_t,
-            s.req,
-            s.started,
-            s.thr,
-            s.workers,
-            s.wwait,
-            s.wstk,
-            s.clients
-        );
-    }
-    if !detail.is_empty() {
-        let mut line = alloc::string::String::new();
-        use core::fmt::Write as _;
-        for (tid, waiting, stacked) in detail.iter() {
-            let _ = write!(
-                line,
-                " {}{}",
-                tid,
-                if *waiting {
-                    "W"
-                } else if *stacked {
-                    "S"
-                } else {
-                    "L"
-                }
-            );
-        }
-        crate::pr_debug!("POOL-THR pid={}{}", detail_pid, line);
-    }
-    for (id, code, oneway, reg, from, age) in todo_items.iter() {
-        // daemon_readable: would THIS proc's own waiting worker take the
-        // item (work_readable_by with the daemon tgid)? False = gated to
-        // a child (reg_tgid) — only the child's threads may consume it.
-        let daemon_readable = *reg == 0 || *reg == detail_pid;
-        crate::pr_debug!(
-            "POOL-TODO pid={} txn{} code{} {} reg={} from={} age={}j{}",
-            detail_pid,
-            id,
-            code,
-            if *oneway { "oneway" } else { "sync" },
-            reg,
-            from,
-            age,
-            if daemon_readable { "" } else { " CHILD-GATED" }
-        );
-    }
-}
-
-
-/// World-wide search for queued/stacked transactions SENT by (pid, tid) —
-/// the sc74 discriminator: a SERVER-OWING thread (parked owing a reply,
-/// top txn to_tid == self) either has a nested sync txn outstanding
-/// somewhere (legitimate wait) or has nothing (kernel lost it / userspace
-/// never sent it / state corruption). Returns a short human-readable
-/// location list, empty when nothing is outstanding.
-/// INV-BINDER-HELD (unsafe-slim r3): un-signed; token-checked accessors.
-fn outstanding_from_tid(world: &World, pid: u32, tid: u32) -> alloc::string::String {
-    let mut found = alloc::string::String::new();
-    // Flood cap (lb310 lesson): a 60-1900-deep legal-interleave stack
-    // turned each census line into a 100-230KB console write that
-    // drowned the boot. Print the first 8 entries verbatim, then a
-    // count summary of the rest.
-    let mut shown = 0usize;
-    for p in &world.procs {
-        let pim = p.im(world);
-        for (i, wk) in pim.todo.iter().enumerate() {
-            if let Work::Transaction(t) = wk {
-                if t.from_tid == Some(tid) && t.from_proc.as_ref().map(|f| f.pid) == Some(pid) {
-                    use core::fmt::Write;
-                    let _ = write!(
-                        found,
-                        " [p{}todo{} txn{} code{}]",
-                        p.pid, i, t.id, t.code
-                    );
-                }
-            }
-        }
-        for ct in &pim.threads {
-            let cth = ct.st(world);
-            for (i, wk) in cth.todo.iter().enumerate() {
-                if let Work::Transaction(t) = wk {
-                    if t.from_tid == Some(tid) && t.from_proc.as_ref().map(|f| f.pid) == Some(pid) {
-                        use core::fmt::Write;
-                        shown += 1;
-                        if shown <= 8 {
-                            let _ = write!(
-                                found,
-                                " [p{}t{}todo{} txn{} code{}]",
-                                p.pid, ct.tid, i, t.id, t.code
-                            );
-                        }
-                    }
-                }
-            }
-            for (i, st) in cth.txn_stack.iter().enumerate() {
-                if st.from_tid == Some(tid) && st.from_proc.as_ref().map(|f| f.pid) == Some(pid) {
-                    use core::fmt::Write;
-                    shown += 1;
-                    if shown <= 8 {
-                        // SAFETY: to_tid read under WORLD (same contract
-                        // as the rest of this walk).
-                        let tt = { st.to_tid(world) };
-                        let _ = write!(
-                            found,
-                            " [p{}t{}stack{} txn{} code{}>{}.{}]",
-                            p.pid, ct.tid, i, st.id, st.code,
-                            st.to_proc.pid,
-                            tt.unwrap_or(0)
-                        );
-                    }
-                }
-            }
-        }
-        for node in &pim.nodes {
-            for t in node.st(world).async_todo.iter() {
-                if t.from_tid == Some(tid) && t.from_proc.as_ref().map(|f| f.pid) == Some(pid) {
-                    use core::fmt::Write;
-                    shown += 1;
-                    if shown <= 8 {
-                        let _ = write!(found, " [p{}node{} async txn{}]", p.pid, node.id, t.id);
-                    }
-                }
-            }
-        }
-    }
-    if shown > 8 {
-        use core::fmt::Write;
-        let _ = write!(found, " +{}more", shown - 8);
-    }
-    found
-}
-
-/// One line of the transition ring (sc74 forensics). sc89: the ring is
-/// SNAPSHOTTED under WORLD into a fixed array; formatting + printing
-/// happen after the guard drops.
-/// INV-BINDER-HELD (unsafe-slim r3): un-signed; token-checked accessors.
-fn hist_snapshot(
-    world: &World,
-    t: &Arc<BinderThread>,
-) -> [(u8, u32, u32, u32); BHIST] {
-    let th = t.st(world);
-    let mut ring = [(0u8, 0u32, 0u32, 0u32); BHIST];
-    for k in 0..BHIST {
-        let idx = (th.hcur + k) % BHIST;
-        let e = &th.hist[idx];
-        ring[k] = (e.ev, e.a, e.b, e.j);
-    }
-    ring
-}
-
-/// Format a snapshot taken by hist_snapshot. No binder state touched.
-fn hist_line_of(tid: u32, ring: &[(u8, u32, u32, u32); BHIST]) -> alloc::string::String {
-    use core::fmt::Write;
-    // ONE printk call with embedded newlines every 4 entries — separate
-    // continuation prints were spliced by concurrent console traffic at
-    // exactly the decisive ring tail (sc77: "REPLY_P|binder-stall:").
-    let mut s = alloc::string::String::new();
-    let _ = write!(s, "  hist tid {} ({} events):", tid, ring.iter().filter(|e| e.0 != 0).count());
-    let mut n = 0;
-    for &(ev, a, b, j) in ring.iter() {
-        if ev == 0 {
-            continue;
-        }
-        let _ = write!(s, " {}({},{})@{}", ev_name(ev), a, b, j);
-        n += 1;
-        if n % 4 == 0 {
-            let _ = writeln!(s);
-        }
-    }
-    s
-}
-
-/// sc77: for a SERVER-OWING holder parked in the binder read with NO
-/// outstanding nested txn (the "impossible shape" — OH libipc cannot
-/// legally park there), snapshot the USER stack at the park: the entry
-/// frame's rsp/rip plus candidate return addresses, each resolved to its
-/// covering VMA (fd + file offset) so the frames symbolize offline
-/// against the image's libraries.
-/// SAFETY: sc89 — reads only the holder TASK's own page tables (found
-/// by t.tid, which is immutable; the Arc pins the BinderThread). Safe
-/// OUTSIDE the WORLD guard and must run there: this is one of the slow
-/// page-walk dumps that made the old WORLD-held stall_report a ~500 ms
-/// IRQ-off window (sc82, khungtaskd death).
-fn user_park_stack_dump(t: &Arc<BinderThread>) {
-    let task = crate::process::find_task_by_pid(t.tid);
-    let Some(task) = task else { return };
-    user_task_park_stack(task as *mut crate::process::task::Task);
-}
-
-/// 81st: the task-level half of the park-stack dump, callable from the
-/// FUTEX-park census rows directly (the tid-852/1188-class parks are
-/// futex parks, not BWR parks — the BinderThread variant never ran for
-/// them). Frames above the waiter's rsp name the FFRT wait call site
-/// and the handler that parked (module+fileoff, offline-symbolized).
-/// Writes through the caller's ConsoleWriter — pr_warn from the censusd
-/// audit context is dropped (the missing FUXPARK-ARM prints class).
-fn user_task_park_stack(task: *mut crate::process::Task) {
-    let mut w = crate::debug::backtrace::ConsoleWriter::new();
-    user_task_park_stack_w(task, &mut w);
-}
-
-// hw1 (huks-wedge lane): per-tgid rate gate for the census deep-dives
-// (OH68-PARK / park-stack / OH68-BWR / BWR park-stack). The 81st used
-// ONE global last-jiffy static per gate, so with several stalled tgids
-// the first row of each window monopolized the decode (hw1w1: OH68-PARK
-// ran 73x for huks, 0x for foundation/distributeddata — the tgids whose
-// words were actually frozen). 8 tgid slots per gate; the interval is
-// jiffies. Gates: 0=OH68-PARK, 1=park-stack (futex), 2=OH68-BWR,
-// 3=park-stack (BWR).
-
-fn user_task_park_stack_w(
-    task: *mut crate::process::Task,
-    w: &mut crate::debug::backtrace::ConsoleWriter,
-) {
-    use core::fmt::Write as _;
-    if task.is_null() {
-        return;
-    }
-    // INV-BINDER-DIAG-COMM — non-null live task from the caller's pid
-    // lookup (contract named at the call sites); the fn is the
-    // park-stack capsule (audited borrow edge).
-    let tk = crate::process::edges::borrow_task(task);
-    let Some(aspace) = tk.address_space_arc() else { return };
-    let root = aspace.root_ppn();
-    let read_u64_at = |va: u64| -> Option<u64> {
-        // INV-BINDER-PROBE (walk+volatile-read) plus the page-crossing
-        // guard; read-only decode of the holder's own user memory.
-        if va & 0xfff > 0xff8 {
-            return None; // crosses a page — skip rather than split
-        }
-        probe_u64(root, va)
-    };
-    // Stack-freed guard (KILLDUMP census race class): the holder may
-    // have exited and freed its stack — skip, never fault.
-    let Some(top) = tk.kernel_stack_top_checked() else {
-        return;
-    };
-    // INV-BINDER-ENTRYFRAME: (sp, pc) arm.
-    let (rsp, rip) = entry_frame_sp(top);
-    let _ = writeln!(
-        w,
-        "binder-stall:   PARK-STACK tid {} rip={:#x} rsp={:#x}",
-        tk.pid(),
-        rip,
-        rsp
-    );
-    // 16 candidate frame words above rsp; each that lands in a mapped
-    // exec-looking VMA prints with the file offset for offline symbolize.
-    let vmas = aspace.vma_read();
-    for i in 0..16u64 {
-        let Some(v) = read_u64_at(rsp + 8 * i) else { continue };
-        // Skip obvious non-pointers (small ints, non-canonical).
-        if v < 0x1000 || v > 0x7fff_ffff_ffff {
-            continue;
-        }
-        if let Some(vm) = vmas.find(crate::mm::page::VirtAddr::new(v as usize)) {
-            let off = vm.offset() + (v as usize - vm.start().as_usize());
-            // Instruction bytes at the frame (Session F's byte-match method:
-            // search these bytes at fileoff in the debugfs-extracted .so).
-            let bytes = read_u64_at(v).unwrap_or(0);
-            // 81st: the module BASENAME inline — per-boot module bases
-            // shift and offline VA mapping across boots fails (ohw135's
-            // tid-1583 frame sat in a vma no decode table covered).
-            let name: alloc::string::String = tk
-                .address_space_arc()
-                .and_then(|a| a.try_get_vma_file(vm.start().as_usize()))
-                .map(|f| f.path())
-                .unwrap_or_default()
-                .rsplit('/')
-                .next()
-                .unwrap_or("-")
-                .chars()
-                .take(28)
-                .collect();
-            let _ = writeln!(
-                w,
-                "binder-stall:   ustack[{}]={:#x} vma={:#x}-{:#x} fd={} fileoff={:#x} mod={} bytes={:#018x}",
-                i,
-                v,
-                vm.start().as_usize(),
-                vm.end().as_usize(),
-                vm.file_fd(),
-                off,
-                name,
-                bytes
-            );
-        }
-    }
-}
-
-/// Wait-queue census + task state for a stalled reader — the live-wake
-/// discriminator: an entry flagged woken while its task still sleeps is the
-/// sticky-skip lost wake (W1); woken=0 means nobody ever issued the wake.
-/// sc89: pure wait-queue + scheduler reads (no binder state) — safe
-/// outside the WORLD guard; returns the formatted line.
-fn thread_census_of(t: &Arc<BinderThread>) -> alloc::string::String {
-    use core::fmt::Write;
-    let (total, woken) = t.wait.vw_queue_census();
-    let task = crate::process::find_task_by_pid(t.tid);
-    let state = task
-        .as_deref()
-        .map(|tk| tk.state().bits())
-        .unwrap_or(0xFF);
-    let verdict = if task.is_none() {
-        "TASK-GONE"
-    } else if woken > 0 && (state & 0x3) != 0 {
-        // sleeping (INTERRUPTIBLE=1/UNINTERRUPTIBLE=2) with a woken entry
-        "LOST-WAKE-SHAPE"
-    } else if woken > 0 {
-        "woken+runnable"
-    } else {
-        "never-woken"
-    };
-    let mut s = alloc::string::String::new();
-    let _ = write!(
-        s,
-        "  census tid {} q={} woken={} task_state={:#x} {}",
-        t.tid, total, woken, state, verdict
-    );
-    s
-}
-
-pub fn stall_report() {
-    const STALL_SECS: u64 = 120;
-    /// Re-kick threshold (heal): any binder reader parked longer than this
-    /// gets an idempotent wake — if the wedge is a lost wake anywhere in
-    /// the chain, the re-kick unwedges it; a legitimately-parked thread
-    /// just re-checks its condition and re-parks. OH's own retry ladder
-    /// runs 40 s timeouts, so a 15 s re-kick keeps chains alive without
-    /// spamming healthy 1-3 s waits.
-    const REKICK_SECS: u64 = 15;
-    let now = crate::drivers::timer::get_jiffies();
-    let hz = crate::config::KERNEL_HZ as u64;
-    if hz == 0 {
-        return;
-    }
-    let mut dump_owners: Vec<Arc<BinderProc>> = Vec::new();
-    // Threads to re-kick after WORLD is released (heal + forensics event).
-    let mut rekick: Vec<Arc<BinderThread>> = Vec::new();
-    // Procs with pending todo: re-run the pick-one wake (heals a txn that
-    // sits on a proc todo because its wake was consumed in vain).
-    let mut retodo: Vec<Arc<BinderProc>> = Vec::new();
-    // sc89: EVERYTHING slow — console output, page-table walks (user park
-    // stacks, holder forensics), futex-graph walks — moved OUT of the
-    // WORLD guard. sc82 measured the old WORLD-held dump at ~500 ms with
-    // irqs off (SpinlockIrqGuard<World> drop); khungtaskd died to the
-    // watchdog/softlockup side effects and the freeze scanner stopped
-    // scanning. Under the guard we now only FORMAT text (fast, no I/O)
-    // and snapshot POD; the one pr_warn at the end flushes it all with
-    // interrupts on.
-    let mut out = alloc::string::String::new();
-    // Impossible-shape threads: user-stack dumps AFTER the guard.
-    let mut late_parkdumps: Vec<Arc<BinderThread>> = Vec::new();
-    // Owner pids for the deferred futex-waiter graph walk.
-    let mut late_futex_graph: Vec<u32> = Vec::new();
-    // Per-owner thread list with pre-formatted lines + hist snapshots,
-    // built under the guard, printed after.
-    struct OwnerDump {
-        pid: u32,
-        name: alloc::string::String,
-        todo_depth: usize,
-        lines: Vec<(alloc::string::String, bool)>, // (stall line, stack non-empty)
-        hists: Vec<Option<[(u8, u32, u32, u32); BHIST]>>,
-        threads: Vec<Arc<BinderThread>>, // for deferred holder forensics
-    }
-    let mut owner_dumps: Vec<OwnerDump> = Vec::new();
-    let mut retire_wakes: Vec<Arc<BinderProc>> = Vec::new();
-    // leg-32B: child threads that received a retired-slot handoff txn —
-    // woken in the heal block below, outside WORLD.
-    let mut retire_wake_ths: Vec<Arc<BinderThread>> = Vec::new();
-    {
-        let w = world_lock();
-        // (unsafe-slim r3) un-signed: the traversal is pure safe code now —
-        // every raw deref rides the token-checked accessors (pm/im/st/hist,
-        // INV-BINDER-HELD), the task lookups are process::find_task_by_pid,
-        // and the phase-2 census cells carry their own audited spans.
-        {
-            let world = match w.as_ref() {
-                Some(world) => world,
-                None => return,
-            };
-            // Leg-19: the enq_j silence rule (leg-17's banked design) —
-            // retire undelivered transactions whose receivers have been
-            // silent past any plausible retry ladder. Frees the dominant
-            // floor population (parked oneways, pick_j==0) and unstacks
-            // the senders of parked sync calls.
-            let (retired, mut rw, mut rth) = sweep_silent_txns(world);
-            retire_wakes.append(&mut rw);
-            retire_wake_ths.append(&mut rth);
-            if retired > 0 {
-                let _ = writeln!(
-                    out,
-                    "binder-stall: SILENT-TXN-RETIRE retired {} txn(s) this scan",
-                    retired
-                );
-            }
-            for p in &world.procs {
-                let proc = pm(world, p);
-                if !proc.im(world).todo.is_empty() {
-                    retodo.push(p.clone());
-                }
-                for t in &proc.im(world).threads {
-                    let since = t.read_wait_since.load(core::sync::atomic::Ordering::Acquire);
-                    if since == 0 {
-                        continue;
-                    }
-                    let age = now.saturating_sub(since);
-                    if age >= REKICK_SECS * hz {
-                        if !t.rekicked.swap(true, core::sync::atomic::Ordering::AcqRel) {
-                            t.hist(world, EV_REKICK, (age / hz) as u32, 0);
-                        }
-                        let kicks = t.rekick_count.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
-                        if kicks >= 1 {
-                            // A previous kick failed to run this task within
-                            // a full scan interval — wake→run leak (sc76:
-                            // REKICK@6007 ignored for 230 s on a healthy
-                            // idle worker; the WAKE-STRANDED family). Dump
-                            // the task's scheduler view: linked? on_cpu?
-                            // pick_state? — names which stage ate the wake.
-                            let task = crate::process::find_task_by_pid(t.tid);
-                            let task_raw = task
-                                .as_deref()
-                                .map(|tk| {
-                                    tk as *const crate::process::task::Task
-                                        as *mut crate::process::task::Task
-                                })
-                                .unwrap_or(core::ptr::null_mut());
-                            if !task_raw.is_null() {
-                                let tk = task.as_deref().expect("task_raw non-null");
-                                let linked = match crate::sched::sched::grq_diag_cfs_linked(task_raw) {
-                                    Some(b) => {
-                                        if b { "1" } else { "0" }
-                                    }
-                                    None => "n/a",
-                                };
-                                use core::fmt::Write;
-                                // sc99: the leak persists through kicks —
-                                // name WHICH cpu slot (if any) still owns the
-                                // task (the wake_up_enqueue curr_on scan) and
-                                // each CPU's idle bit: a LYING BUSY slot
-                                // refuses every wake silently (R56c heals
-                                // only idle-marked slots) and only the idle
-                                // loop's harvester could steal it — a CPU
-                                // that never idles strands the task forever.
-                                let mut slots = alloc::string::String::from(" slots=");
-                                for (pid, idle, cur) in
-                                    crate::sched::sched::grq_diag_cpu_currents().iter()
-                                {
-                                    if *pid == u32::MAX {
-                                        continue;
-                                    }
-                                    let _ = write!(
-                                        slots,
-                                        "[pid{}{}{}]",
-                                        pid,
-                                        if *idle { "/idle" } else { "" },
-                                        if *cur == task_raw { "/OWNER" } else { "" },
-                                    );
-                                }
-                                // Leg-19 attribution: policy/on_rq/dl + the
-                                // kick outcome counters — decider between
-                                // "wake linked it, pick never ran it"
-                                // (wok>=1, on_rq=1) and "wake silently
-                                // refused" (wno-only — R82 DL defer or an
-                                // empty queue: the thread parks on a
-                                // futex, not on the binder waitqueue).
-                                let pol = tk.policy() as u8;
-                                let onrq = match tk.policy() {
-                                    crate::process::task::SchedPolicy::Fifo
-                                    | crate::process::task::SchedPolicy::Rr => {
-                                        tk.rt_entity().is_on_rq()
-                                    }
-                                    crate::process::task::SchedPolicy::Deadline => {
-                                        tk.dl_entity().is_on_rq()
-                                    }
-                                    _ => tk.sched_entity().is_on_rq(),
-                                };
-                                let dlthr = tk
-                                    .dl_entity()
-                                    .dl_throttled
-                                    .load(core::sync::atomic::Ordering::Acquire);
-                                // 118th: name the victim (the census lines
-                                // were anonymous tids — the pk=1 monopolist
-                                // and the stranded readers both need comms).
-                                let comm_bytes = tk.comm();
-                                let comm_len = comm_bytes.iter().position(|&b| b == 0).unwrap_or(16);
-                                let comm = core::str::from_utf8(&comm_bytes[..comm_len]).unwrap_or("?");
-                                // wrl-class: adjudicate the row against the
-                                // previous census sample of the SAME wait
-                                // episode. exec advanced => every kick ran
-                                // the task (benign re-park of an idle
-                                // reader); exec frozen with kicks >= 2 =>
-                                // the true wake->run leak this line was
-                                // built for. Caveats: (a) find_task_by_pid
-                                // may return a RECYCLED task after the
-                                // original exited mid-episode (exec jumps
-                                // wildly, dx saturates to 0) — treat wild
-                                // drops as re-park-class noise, follow-up
-                                // rows self-correct; (b) RT policies keep
-                                // no CFS exec accounting (SchedRtEntity has
-                                // no runtime field), so exec_ns reads 0
-                                // forever — no adjudication possible.
-                                let rt_policy = matches!(
-                                    tk.policy(),
-                                    crate::process::task::SchedPolicy::Fifo
-                                        | crate::process::task::SchedPolicy::Rr
-                                        | crate::process::task::SchedPolicy::Deadline
-                                );
-                                let exec_now = tk
-                                    .sched_entity()
-                                    .sum_exec_runtime
-                                    .load(core::sync::atomic::Ordering::Relaxed);
-                                let exec_prev = t
-                                    .wrl_last_exec_ns
-                                    .swap(exec_now, core::sync::atomic::Ordering::Relaxed);
-                                let exec_dx = exec_now.saturating_sub(exec_prev);
-                                let shape = if rt_policy {
-                                    "rt-n/a"
-                                } else if exec_prev != 0 && exec_dx == 0 {
-                                    "never-ran"
-                                } else {
-                                    "re-park"
-                                };
-                                let _ = writeln!(
-                                    out,
-                                    "binder-stall: WAKE-RUN-LEAK tid {} ({}) kicked {}x age {}s state={:#x} cfs_linked={} on_cpu={} pick_state={} cpu={} pol={} on_rq={} dl_thr={} wok={} wno={} exec_ns={} exec_dx_ns={} shape={}",
-                                    t.tid,
-                                    comm,
-                                    kicks + 1,
-                                    age / hz,
-                                    tk.state().bits(),
-                                    linked,
-                                    tk.on_cpu(),
-                                    tk.pick_state(),
-                                    tk.ti_cpu(),
-                                    pol,
-                                    onrq,
-                                    if dlthr { 1 } else { 0 },
-                                    t.kick_wake_ok.load(core::sync::atomic::Ordering::Relaxed),
-                                    t.kick_wake_refused.load(core::sync::atomic::Ordering::Relaxed),
-                                    exec_now,
-                                    exec_dx,
-                                    shape,
-                                );
-                                let _ = writeln!(out, "binder-stall:{}", slots);
-                                // Watch this victim from now on — the ring
-                                // retains its events between censuses.
-                                // Wakewatch tail: which scheduler stage last
-                                // touched the victim and when (W wake-ok,
-                                // L link, P unlink-pick, S unlink-sched,
-                                // D unlink-deq, K pick-publish, A affirm,
-                                // R refused; @jiffies-ago).
-                                // WW-PROBE: re-issue the wake RIGHT HERE and
-                                // read back linkage+state in the same breath.
-                                // If wake_up_process returns true while
-                                // linked stays 0, the enqueue lied; if it
-                                // links and the NEXT census still shows
-                                // unlinked+never-run, something unlinked a
-                                // parked task without running it.
-                                let pre_linked = crate::sched::sched::grq_diag_cfs_linked(task_raw);
-                                let probe_ret = crate::sched::wake_up_process(task_raw);
-                                let post_linked = crate::sched::sched::grq_diag_cfs_linked(task_raw);
-                                let post_state = tk.state();
-                                let _ = writeln!(
-                                    out,
-                                    "binder-stall:  WW-PROBE ret={} linked {}->{} state={:#x}",
-                                    probe_ret,
-                                    match pre_linked {
-                                        Some(true) => "1",
-                                        Some(false) => "0",
-                                        None => "?",
-                                    },
-                                    match post_linked {
-                                        Some(true) => "1",
-                                        Some(false) => "0",
-                                        None => "?",
-                                    },
-                                    post_state.bits(),
-                                );
-                            }
-                        }
-                        rekick.push(t.clone());
-                    }
-                    if age < STALL_SECS * hz {
-                        continue;
-                    }
-                    if t.stall_reported.swap(true, core::sync::atomic::Ordering::AcqRel) {
-                        continue;
-                    }
-                    let secs = (age / hz).max(1);
-                    let th = t.st(world);
-                    let pending = th.txn_stack.len();
-                    let owed_by = th.txn_stack.last().map(|txn| txn.to_proc.clone());
-                    let top_txn = th.txn_stack.last().cloned();
-                    use core::fmt::Write;
-                    match (pending, &owed_by) {
-                        (0, _) => {
-                            let _ = writeln!(
-                                out,
-                                "binder-stall: pid {} tid {} waiting {}s for work (no pending txn)",
-                                proc.pid, t.tid, secs
-                            );
-                        }
-                        (n, Some(owner)) => {
-                            // sc74 discriminator: the top txn is either one
-                            // this thread SENT (from_tid == self — classic
-                            // client waiting for its reply) or one it is
-                            // SERVICING (to_tid == self — a server parked in
-                            // read owing a reply, the death-loop terminal
-                            // shape; to_proc == own pid is NOT sufficient to
-                            // tell them apart with same-process IPC).
-                            let shape = match &top_txn {
-                                Some(txn) if txn.to_tid(world) == Some(t.tid) => "SERVER-OWING",
-                                Some(txn) if txn.from_tid == Some(t.tid) => "CLIENT-WAIT",
-                                _ => "CLIENT-WAIT?",
-                            };
-                            let _ = writeln!(
-                                out,
-                                "binder-stall: pid {} tid {} waiting {}s for reply from pid {} ({} txn(s) stacked) {}",
-                                proc.pid, t.tid, secs, owner.pid, n, shape
-                            );
-                            if let Some(txn) = top_txn {
-                                let _ = writeln!(
-                                    out,
-                                    "binder-stall:   top txn{} code {} oneway={} from pid {} tid {} to_tid {}",
-                                    txn.id,
-                                    txn.code,
-                                    txn.flags & TF_ONE_WAY != 0,
-                                    txn.from_proc.as_ref().map(|p| p.pid).unwrap_or(0),
-                                    txn.from_tid.unwrap_or(0),
-                                    txn.to_tid(world).unwrap_or(0)
-                                );
-                            }
-                            // SERVER-OWING: does a nested txn from this
-                            // thread exist anywhere in the world?
-                            if shape == "SERVER-OWING" {
-                                let from = outstanding_from_tid(world, proc.pid, t.tid);
-                                if from.is_empty() {
-                                    let _ = writeln!(
-                                        out,
-                                        "binder-stall:   NO outstanding txn from tid {} — nested call vanished or never sent",
-                                        t.tid
-                                    );
-                                    // sc77: the impossible shape gets a user-stack
-                                    // snapshot — names the OH path that parked.
-                                    // sc89: deferred past the guard (page-walk).
-                                    late_parkdumps.push(t.clone());
-                                } else {
-                                    let _ = writeln!(
-                                        out,
-                                        "binder-stall:   outstanding from tid {}:{}",
-                                        t.tid,
-                                        from
-                                    );
-                                }
-                            }
-                            let _ = writeln!(out, "binder-stall:{}", thread_census_of(t));
-                            let _ = writeln!(out, "binder-stall:{}", hist_line_of(t.tid, &hist_snapshot(world, t)));
-                            if dump_owners.len() < 2 && !dump_owners.iter().any(|o| Arc::ptr_eq(o, owner)) {
-                                dump_owners.push(owner.clone());
-                            }
-                        }
-                        (n, None) => {
-                            let _ = writeln!(
-                                out,
-                                "binder-stall: pid {} tid {} waiting {}s for reply ({} txn(s) stacked)",
-                                proc.pid, t.tid, secs, n
-                            );
-                        }
-                    }
-                }
-            }
-            // Full dump of up to two owing procs: proc todo depth + every
-            // thread's looper/wait/stack/todo state. sc89: lines formatted
-            // and hist rings snapshotted under the guard; census lines,
-            // holder forensics, futex graphs and all printing are deferred.
-            for owner in &dump_owners {
-                if let Some(op) = world.procs.iter().find(|p| Arc::ptr_eq(p, owner)) {
-                    let opm = pm(world, op);
-                    // Name the owing process via its main thread's comm.
-                    let pname = crate::process::find_task_by_pid(op.pid)
-                        .map(|mt| {
-                            let c = mt.comm();
-                            core::str::from_utf8(&c[..])
-                                .unwrap_or("?")
-                                .trim_end_matches('\0')
-                        })
-                        .unwrap_or("?");
-                    let mut od = OwnerDump {
-                        pid: op.pid,
-                        name: alloc::string::String::from(pname),
-                        todo_depth: opm.im(world).todo.len(),
-                        lines: Vec::new(),
-                        hists: Vec::new(),
-                        threads: Vec::new(),
-                    };
-                    for t in &opm.im(world).threads {
-                        let mut line = alloc::string::String::new();
-                        // (unsafe-slim r3) token-checked accessors.
-                        stall_thread_line(world, op, t, &mut line);
-                        let has_stack = !t.st(world).txn_stack.is_empty();
-                        od.hists.push(if has_stack {
-                            Some(hist_snapshot(world, t))
-                        } else {
-                            None
-                        });
-                        od.threads.push(t.clone());
-                        od.lines.push((line, has_stack));
-                    }
-                    late_futex_graph.push(op.pid);
-                    owner_dumps.push(od);
-                }
-            }
-        }
-    }
-    // Heals, outside WORLD (wake_proc_one takes the world lock itself).
-    for t in rekick {
-        wake_thread(&t);
-    }
-    // leg-32B: retired-slot handoff txns delivered to child threads.
-    for t in retire_wake_ths.drain(..) {
-        wake_thread(&t);
-    }
-    for p in retodo {
-        wake_proc_one(&p, 0);
-    }
-    for p in retire_wakes.drain(..) {
-        wake_proc_one(&p, 0);
-    }
-    // ---- sc89: slow forensics + output, all with irqs on, WORLD free ----
-    use core::fmt::Write;
-    for od in &owner_dumps {
-        let _ = writeln!(
-            out,
-            "binder-stall: owing pid {} ('{}') proc todo depth {} threads {}",
-            od.pid,
-            od.name,
-            od.todo_depth,
-            od.lines.len()
-        );
-        for (((line, has_stack), hist), thr) in od
-            .lines
-            .iter()
-            .zip(od.hists.iter())
-            .zip(od.threads.iter())
-        {
-            let _ = writeln!(out, "binder-stall:{}", line);
-            if *has_stack {
-                let _ = writeln!(out, "binder-stall:{}", thread_census_of(thr));
-                if let Some(ring) = hist {
-                    let _ = writeln!(out, "binder-stall:{}", hist_line_of(thr.tid, ring));
-                }
-                { holder_forensics(thr, &mut out) };
-            }
-        }
-    }
-    // sc75: the owing proc's full futex-waiter graph — the
-    // intra-process contention set (each entry: waiting tid,
-    // uaddr, woken). The wedge terminal so far is handlers
-    // blocked on per-thread-stack condvar/mutex words.
-    for pid in late_futex_graph {
-        let fw = crate::sync::futex::waiters_of_tgid(pid);
-        if !fw.is_empty() {
-            let mut s = alloc::string::String::new();
-            for (wpid, uaddr, woken) in fw {
-                let _ = write!(s, " [{}:{:#x} w={}]", wpid, uaddr, woken);
-            }
-            let _ = writeln!(out, "binder-stall: futex waiters of pid {}:", pid);
-            let _ = writeln!(out, "binder-stall:{}", s);
-        }
-    }
-    // Impossible-shape user-stack snapshots: the page-table walks.
-    for t in &late_parkdumps {
-        // SAFETY: no binder state touched (task lookup + mm walk).
-        user_park_stack_dump(t);
-    }
-    // One flush, interrupts on. Chunked: split on the last newline below
-    // ~950 bytes so no single console write stalls the console lock.
-    if !out.is_empty() {
-        let bytes = out.as_bytes();
-        let mut start = 0usize;
-        while start < bytes.len() {
-            let mut end = (start + 950).min(bytes.len());
-            if end < bytes.len() {
-                // extend/cut to a line boundary
-                match bytes[start..end].iter().rposition(|&b| b == b'\n') {
-                    Some(rel) if rel > 200 => end = start + rel + 1,
-                    _ => {
-                        match bytes[start..].iter().position(|&b| b == b'\n') {
-                            Some(rel) if rel < 1600 => end = start + rel + 1,
-                            _ => {}
-                        }
-                    }
-                }
-            }
-            let chunk = core::str::from_utf8(&bytes[start..end]).unwrap_or("");
-            crate::pr_debug!("binder-stall:{}", chunk);
-            start = end;
-        }
-    }
-}
-
 /// BINDER_SET_CONTEXT_MGR / _EXT body (binder_ioctl_set_ctx_mgr). The EXT
 /// variant passes the flat_binder_object's ptr/cookie/flags; the plain one
 /// passes zeros. Linux creates the node with local refs held and has_*_ref
@@ -6306,7 +4218,6 @@ fn binder_ioctl_write_read(
             let w = world_lock();
             let world = w.as_ref().unwrap();
             // (unsafe-slim r3) token-checked accessor.
-            thread.hist(world, EV_BWR, first, bwr.write_size as u32);
         }
         let ret = binder_thread_write(
             proc,
@@ -7294,7 +5205,6 @@ fn binder_transaction(
                 };
                 // sc74 forensics: the pop is the point of no return — after
                 // it, a failed reply leaves the original sender unwakeable.
-                thread.hist(world, EV_REPLY_POP, t.id as u32, from_proc.pid);
                 if from_proc.im(world).is_dead {
                     // goes to the originator, the replier gets
                     // SAFETY: under WORLD.
@@ -8426,7 +6336,6 @@ fn binder_transaction(
                     // re-check runs under WORLD, so the deferral cannot
                     // lose the wake: process_todo is already set above.
                     reply_exact_wakes.push(rthread.clone());
-                    rthread.hist(world, EV_REPLY_PUSHED, txn.id as u32, *rtid);
                     // The original transaction is finished: unpin its node.
                     if let Some(orig) = &in_reply_to {
                         unpin_txn_node(world, orig);
@@ -8458,11 +6367,6 @@ fn binder_transaction(
                     wakes.push(proc.clone());
                 } else {
                     reply_target_gone = true;
-                    thread.hist(world, 
-                        EV_REPLY_GONE,
-                        in_reply_to.as_ref().map(|x| x.id as u32).unwrap_or(0),
-                        *rtid,
-                    );
                     // The original transaction's node pin is dropped inside
                     // send_failed_reply (exactly once, on every path); the
                     // buffer and any installed fds are freed after the lock.
@@ -8531,7 +6435,6 @@ fn binder_transaction(
                         }
                         ns.async_todo.push_back(txn.clone());
                         parked = true;
-                        thread.hist(world, EV_TXN_PARKED_ASYNC, txn.id as u32, ns.async_todo.len() as u32);
                         // HOTPATH-PRINT: protocol-error path only (malformed/failing transaction), not the happy path
                         crate::pr_info!(
                             "binder: oneway txn {} parked on node {} (queue len {})",
@@ -8602,7 +6505,6 @@ fn binder_transaction(
                                 }
                                 None => {
                                     pm(world, &target).im(world).todo.push_back(Work::Transaction(txn.clone()));
-                                    thread.hist(world, EV_TXN_PQUEUED, txn.id as u32, target.pid);
                                     if pref != 0 {
                                         wakes_child.push((target.clone(), pref));
                                     } else {
@@ -8701,7 +6603,6 @@ fn binder_transaction(
                     }
                 }
                 th.txn_stack.push(txn.clone());
-                thread.hist(world, EV_TXN_SENT, txn.id as u32, target.pid);
                 // POSTING FIRST (sc166): the tracer below names the route
                 // this transaction actually took.
                 let via_origin_thread = t_thread.is_some();
@@ -8710,7 +6611,6 @@ fn binder_transaction(
                     let tth = tt.st(world);
                     tth.todo.push_back(Work::Transaction(txn.clone()));
                     tth.process_todo = true;
-                    tt.hist(world, EV_TXN_TQUEUED, txn.id as u32, tt.tid);
                     wake_ths_sync.push(tt);
                     txn_route_label = "origin-thread";
                 } else {
@@ -8769,7 +6669,6 @@ fn binder_transaction(
                                 }
                                 None => {
                                     pm(world, &target).im(world).todo.push_back(Work::Transaction(txn.clone()));
-                                    thread.hist(world, EV_TXN_PQUEUED, txn.id as u32, target.pid);
                                     if pref != 0 {
                                         wakes_child.push((target.clone(), pref));
                                         txn_route_label = "child-proctodo";
@@ -9318,9 +7217,8 @@ fn thread_has_work(world: &World, proc: &Arc<BinderProc>, thread: &Arc<BinderThr
     // is a samgr SUBSCRIBE_SYSTEM_ABILITY and the caller thread is the
     // FindSystemAbilityNotify coroutine holding listenerMapLock_, the
     // stub's SubscribeSystemAbility re-locks the same non-recursive
-    // mutexPrivate — the boot wedge of ohw63-ohw72 (holder decoded via
-    // the oh68 coroutine-stack instrument: task
-    // sq_workHandler_3_PostTask_NNN suspended in mutexPrivate::lock
+    // mutexPrivate — a historical boot wedge (the holder was a
+    // sq_workHandler_3_PostTask_NNN task suspended in mutexPrivate::lock
     // under FindSystemAbilityNotify:592, the re-entrant lock from
     // SubsSystemAbilityInner on its own stack). Own-thread work
     // (process_todo / own todo) stays flag-unconditional, exactly like
@@ -9439,8 +7337,8 @@ fn binder_thread_read(
                     // list_add(waiting_thread_node)` with do_proc_work =
                     // binder_available_for_proc_work_ilocked — INCLUDING
                     // the ENTERED/REGISTERED looper term; see
-                    // thread_has_work's comment for the oh68 wedge this
-                    // term prevents on the read side).
+                    // thread_has_work's comment for the re-entrant-lock
+                    // wedge this term prevents on the read side).
                     let th = thread.st(world);
                     th.waiting_for_proc_work = th.todo.is_empty()
                         && th.txn_stack.is_empty()
@@ -9457,7 +7355,6 @@ fn binder_thread_read(
                         t_txn_stack = !th.txn_stack.is_empty();
                         t_thread_todo = !th.todo.is_empty();
                     }
-                    thread.hist(world, EV_PARK, th.txn_stack.len() as u32, 0);
                 }
                 drop(_w);
                 // Recorded outside WORLD (the ring takes its own locks);
@@ -9484,11 +7381,6 @@ fn binder_thread_read(
             thread
                 .read_wait_since
                 .store(crate::drivers::timer::get_jiffies(), core::sync::atomic::Ordering::Release);
-            thread.stall_reported.store(false, core::sync::atomic::Ordering::Release);
-            thread.rekicked.store(false, core::sync::atomic::Ordering::Release);
-            thread.rekick_count.store(0, core::sync::atomic::Ordering::Release);
-            thread.kick_wake_ok.store(0, core::sync::atomic::Ordering::Release);
-            thread.kick_wake_refused.store(0, core::sync::atomic::Ordering::Release);
             thread.wrl_last_exec_ns.store(0, core::sync::atomic::Ordering::Release);
             let r = crate::wait_event_interruptible!(&thread.wait, {
                 let w = world_lock();
@@ -9506,7 +7398,6 @@ fn binder_thread_read(
                 let world = _w.as_ref().unwrap();
                 // (unsafe-slim r3) token-checked accessors.
                 thread.st(world).waiting_for_proc_work = false;
-                thread.hist(world, EV_WAKE_RET, r as u32, 0);
             }
             if r != 0 {
                 // Reference parity (binder_thread_read's
@@ -9582,12 +7473,13 @@ fn binder_thread_read(
                     // Reference parity: list choice is own-todo first,
                     // else proc todo — but ONLY for pool threads and only
                     // when the ENTRY latch allowed proc work. The
-                    // flagless version was the oh68 wedge's actual steal
-                    // (an FFRT worker inside WaitForCompletion of its own
-                    // oneway send pulled an incoming samgr SUBSCRIBE off
-                    // the proc todo and dispatched it on its own stack,
-                    // under the listenerMapLock_ the worker's notify
-                    // coroutine held; ohw63-74).
+                    // flagless version caused the actual steal behind the
+                    // historical wedge (an FFRT worker inside
+                    // WaitForCompletion of its own oneway send pulled an
+                    // incoming samgr SUBSCRIBE off the proc todo and
+                    // dispatched it on its own stack, under the
+                    // listenerMapLock_ the worker's notify coroutine
+                    // held).
                     let work = if from_thread {
                         thread.st(world).todo.pop_front()
                     } else if avail_for_proc && !pm(world, proc).im(world).todo.is_empty() {
@@ -9616,14 +7508,12 @@ fn binder_thread_read(
                     match work {
                         Work::TransactionComplete => {
                             stage_cmd!(BR_TRANSACTION_COMPLETE);
-                            thread.hist(world, EV_TC_RECV, 0, 0);
                         }
                         Work::ReturnError(cmd, param) => {
                             stage_cmd!(cmd);
                             if cmd == BR_ERROR {
                                 staged.extend_from_slice(&(param as u32).to_ne_bytes());
                             }
-                            thread.hist(world, EV_ERR_RECV, cmd, param as u32);
                             // Single-slot parity: consuming the staged
                             // error frees the slot (reference: e->cmd =
                             // BR_OK in the BINDER_WORK_RETURN_ERROR
@@ -9714,13 +7604,7 @@ fn binder_thread_read(
                         Work::Transaction(t) => {
                             let is_reply = t.target_node.is_none();
                             if is_reply {
-                                thread.hist(world, EV_REPLY_RECV, t.id as u32, 0);
                             } else {
-                                thread.hist(world, 
-                                    EV_TXN_RECV,
-                                    t.id as u32,
-                                    t.from_proc.as_ref().map(|p| p.pid).unwrap_or(0),
-                                );
                             }
                             // binder:binder_transaction_received — the
                             // transaction is being read out to its
@@ -9963,7 +7847,6 @@ fn binder_thread_read(
                                 // binder-stall wedge family). Linux
                                 // binder_thread_read returns after one
                                 // transaction delivery — mirror it.
-                                thread.hist(world, EV_TXN_RECV_END, recv_id, 1);
                                 break;
                             }
                         }

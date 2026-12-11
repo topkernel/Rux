@@ -208,6 +208,8 @@ pub mod kernel_misc;
 #[cfg(feature = "unit-test")]
 pub mod printk_format;
 #[cfg(feature = "unit-test")]
+pub mod dentry_drop;
+#[cfg(feature = "unit-test")]
 pub mod ext4_parse;
 #[cfg(feature = "unit-test")]
 pub mod vfs_edges;
@@ -1082,6 +1084,9 @@ pub fn run_all_tests() {
     // The kernel log's line format (tests/printk_format.rs): the prefix
     // before every line, the line split of a record, the parameter values.
     printk_format::test_printk_format();
+
+    // The iterative dentry parent-drop teardown (tests/dentry_drop.rs).
+    dentry_drop::test_dentry_drop();
 
     // The ext4 on-disk structure parsers (tests/ext4_parse.rs): the
     // group descriptor decode for both on-disk layouts.

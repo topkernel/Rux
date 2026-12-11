@@ -140,12 +140,6 @@ pub struct SleepMutex {
 }
 
 impl SleepMutex {
-    /// R84 fairness: a waiter older than this may take a FREE lock at
-    /// the registration re-check even with other waiters queued — the
-    /// self-heal that bounds any residual gate pathology at a few
-    /// seconds of extra wait instead of an unbounded wedge.
-    const ANTI_STARVE_JIFFIES: u64 = crate::config::KERNEL_HZ as u64 * 5;
-
     /// A waiter parked longer than this may take a free lock at the
     /// registration re-check even with other waiters queued: bounded-
     /// latency self-heal so the gate itself can never strand a free
@@ -354,9 +348,10 @@ impl SleepMutex {
     /// pending aborts the wait and returns None instead of parking
     /// forever. The abort is SAFE by construction: the waiter never
     /// held the mutex, so there is no critical section to unwind; the
-    /// waiter count is left in the registration critical section and a
-    /// dropped wake token is recovered by the existing R85 self-heals
-    /// (handoff epoch + ANTI_STARVE override). Normal signals do NOT
+    /// waiter count is left in the registration critical section; a
+    /// dropped wake token is recovered by the remaining waiters'
+    /// registration re-checks (waiters == 1 / handoff epoch, on their
+    /// own wake iterations). Normal signals do NOT
     /// abort (the park only re-checks on a wake); only SIGKILL does —
     /// matching signal_pending_state(TASK_KILLABLE).
     ///
@@ -450,21 +445,8 @@ impl SleepMutex {
         //                   in the same critical section as a take.
         //  woken_retry  <=> schedule() just returned: the release() that
         //                   woke us spent its one handoff token on us.
-        //  first_park   <=> jiffies of our FIRST registration; re-parks
-        //                   keep it so the anti-starvation override below
-        //                   measures true queue age.
-        //  timer_id     <=> R85: anti-starve deadline wake armed for the
-        //                   CURRENT park (0 = none). A parked waiter has
-        //                   no waker of its own when a handoff is dropped
-        //                   (empty-queue release) or its token is lost —
-        //                   without this timer the ANTI_STARVE override
-        //                   below can never fire, because it is only
-        //                   evaluated on a loop iteration and iterating
-        //                   requires a wake.
         let mut counted = false;
         let mut woken_retry = false;
-        let mut first_park = 0u64;
-        let mut timer_id = 0u64;
         // R6 rt mode: our PI waiter entry (kernel-keyed state index +
         // waiter index) once the first park commits; cleared by
         // rt_leave on every acquire exit below.
@@ -476,13 +458,12 @@ impl SleepMutex {
             // the reference's signal_pending_state(TASK_KILLABLE) arm in
             // __mutex_lock_common's wait loop. Cleanup mirrors the take
             // paths: leave the waiter count under the state lock (when
-            // counted), finish_wait removes the entry; the anti-starve
-            // timer is already deleted by the post-schedule code above
-            // every arrival at this arm. A wake token we held is dropped
-            // on exit — the R85 handoff-epoch / ANTI_STARVE self-heals
-            // recover the free lock for the remaining waiters (that is
-            // their design purpose). Runs BEFORE the handoff spend so an
-            // aborting waiter never takes a lock it will immediately
+            // counted), finish_wait removes the entry. A wake token we
+            // held is dropped on exit — the remaining waiters'
+            // registration re-checks recover the free lock (a waiter
+            // alone in the queue takes it; several waiters re-derive the
+            // dropped-handoff epoch). Runs BEFORE the handoff spend so
+            // an aborting waiter never takes a lock it will immediately
             // drop.
             if killable && crate::signal::fatal_signal_pending() {
                 if counted {
@@ -539,27 +520,24 @@ impl SleepMutex {
                 let st = self.state.lock();
                 st.handoff_epoch
             };
-            // R7-B6b re-check, fairness-aware (R84): count ourselves under
-            // the state lock — once; re-parks keep the count — then take
-            // the free lock ONLY when no OTHER waiter/token exists
+            // R7-B6b re-check (fairness-aware, R85): count ourselves
+            // under the state lock — once; re-parks keep the count — then
+            // take the free lock ONLY when no OTHER waiter/token exists
             // (`waiters == 1`: us). That covers the release that raced
             // our registration (its wake found an empty queue — nobody
-            // else can ever hand the lock out, so we must). With older
-            // waiters queued the pending handoff belongs to them and we
-            // sleep like everyone else. The anti-starvation override
-            // (parked > ANTI_STARVE_JIFFIES and the lock is free) is the
-            // self-heal that guarantees the gate can never strand a free
-            // lock behind a stuck count. R85 adds the epoch term: a
-            // handoff that was DROPPED (empty-queue release bumped the
-            // epoch after we registered) belongs to nobody — take the
-            // free lock now.
+            // else can ever hand the lock out, so we must). R85 adds the
+            // epoch term: a handoff that was DROPPED (empty-queue release
+            // bumped the epoch after we registered) belongs to nobody —
+            // take the free lock now. Both arms run on loop iterations,
+            // i.e. on real wakes; there is no timer probing the lock
+            // behind the waiter's back (the reference's wait loop has the
+            // same shape: iterate on wakes, no periodic re-check).
             {
                 let now = crate::drivers::timer::get_jiffies();
                 let mut st = self.state.lock();
                 if !counted {
                     st.waiters += 1;
                     counted = true;
-                    first_park = now;
                 }
                 // The recursion arm requires `locked` (owner == 0 also
                 // names the free state; see try_acquire_or_recurse).
@@ -571,12 +549,7 @@ impl SleepMutex {
                     counted = false;
                     st.depth += 1;
                     true
-                } else if !st.locked
-                    && (st.waiters == 1
-                        || st.handoff_epoch != my_epoch
-                        || now.wrapping_sub(first_park)
-                            > Self::ANTI_STARVE_JIFFIES)
-                {
+                } else if !st.locked && (st.waiters == 1 || st.handoff_epoch != my_epoch) {
                     st.waiters -= 1;
                     counted = false;
                     st.locked = true;
@@ -596,9 +569,6 @@ impl SleepMutex {
                     // per-class on_rq guards make it a no-op when we
                     // were not actually enqueued). Mirrors Semaphore::down.
                     crate::sched::dequeue_task(&*cur);
-                    if timer_id != 0 && crate::timer::timer_pending(timer_id) {
-                        crate::timer::del_timer(timer_id);
-                    }
                     if self.rt {
                         self.rt_leave(&mut pi_q);
                     }
@@ -633,30 +603,8 @@ impl SleepMutex {
             // critical section; lock_killable() parks TASK_KILLABLE — see
             // the prepare_to_wait note above).
             //
-            // R85: arm the anti-starve self-wake. schedule() below blocks
-            // until SOMETHING wakes us; when the handoff was dropped (the
-            // empty-queue release) or our token is stolen, that someone
-            // does not exist — without this timer the override above can
-            // never evaluate and a stranded waiter sleeps indefinitely
-            // (re-armed on every re-park so a held lock is polled at
-            // ANTI_STARVE granularity, not hot-looped). Timer-table full
-            // (id 0) degrades to the old wake-dependent behavior.
-            if timer_id != 0 {
-                crate::timer::del_timer(timer_id);
-                timer_id = 0;
-            }
-            timer_id = crate::timer::add_timer_wakeup(
-                crate::drivers::timer::get_jiffies() + Self::ANTI_STARVE_JIFFIES,
-                pid,
-            );
             crate::arch::cpu::restore_irq(true);
             crate::sched::schedule();
-            if timer_id != 0 {
-                if crate::timer::timer_pending(timer_id) {
-                    crate::timer::del_timer(timer_id);
-                }
-                timer_id = 0;
-            }
             self.wait.finish_wait(cur);
             // Woken: the release() that issued this wake spent its handoff
             // token on us — spend it at the top of the loop. (R85: a timer
