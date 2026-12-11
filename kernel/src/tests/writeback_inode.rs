@@ -17,7 +17,6 @@
 
 use alloc::format;
 use alloc::sync::Arc;
-use crate::fs::inode::IArc;
 use alloc::vec;
 use crate::fs::{file_close, file_mkdir, file_open, file_rmdir, file_unlink, FileFlags};
 use crate::fs::vfs::{file_read, file_write};
@@ -95,7 +94,7 @@ pub fn test_writeback_after_icache_eviction() {
     let mode = crate::fs::inode::InodeMode::new(crate::fs::inode::InodeMode::S_IFREG | 0o600);
     let dummies = crate::fs::inode::icache_capacity() + 1100;
     for k in 0..dummies {
-        crate::fs::inode::icache_add(IArc::new(crate::fs::inode::Inode::new(
+        crate::fs::inode::icache_add(Arc::new(crate::fs::inode::Inode::new(
             DUMMY_BASE + k as u64,
             mode,
         )));

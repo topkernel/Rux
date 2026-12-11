@@ -1262,7 +1262,7 @@ pub fn get_rootfs() -> *const RootFSSuperBlock {
 
 /// Create a VFS inode for the rootfs root directory.
 /// Called during mount to set up the root dentry's inode.
-pub fn create_root_inode() -> IArc {
+pub fn create_root_inode() -> alloc::sync::Arc<Inode> {
     let sb_ptr = GLOBAL_ROOTFS_SB.load(Ordering::Acquire);
     let root_node = if !sb_ptr.is_null() {
         // INV-FS-GLOBALSB-1
@@ -1275,14 +1275,14 @@ pub fn create_root_inode() -> IArc {
     inode.fs_id = crate::fs::inode::FS_ID_ROOTFS;
     inode.ops = Some(&ROOTFS_INODE_OPS);
     inode.private_data = Some(alloc::sync::Arc::into_raw(alloc::sync::Arc::clone(&root_node)) as *mut u8);
-    IArc::new(inode)
+    alloc::sync::Arc::new(inode)
 }
 
 // ============================================================================
 // RootFS Inode Operations
 // ============================================================================
 
-use crate::fs::inode::{Inode, InodeMode, INodeOps, Ino, IArc};
+use crate::fs::inode::{Inode, InodeMode, INodeOps, Ino};
 
 /// RootFS inode lookup operation
 // SAFETY: VFS callback contract; pointers are valid for the scope of this block
@@ -1303,7 +1303,7 @@ fn rootfs_lookup(dir: &Inode, name: &[u8]) -> Result<Ino, errno::Errno> {
 
 /// RootFS mkdir operation
 // SAFETY: VFS callback contract; pointers are valid for the scope of this block
-fn rootfs_mkdir(dir: &Inode, name: &[u8], mode: InodeMode) -> Result<IArc, errno::Errno> {
+fn rootfs_mkdir(dir: &Inode, name: &[u8], mode: InodeMode) -> Result<alloc::sync::Arc<Inode>, errno::Errno> {
     let _ = mode; // Mode not used in RootFS
 
     // Get RootFSNode from inode's private_data
@@ -1337,7 +1337,7 @@ fn rootfs_mkdir(dir: &Inode, name: &[u8], mode: InodeMode) -> Result<IArc, errno
     inode.private_data = Some(alloc::sync::Arc::into_raw(alloc::sync::Arc::clone(&new_dir)) as *mut u8);
     inode.ops = Some(&ROOTFS_INODE_OPS);
 
-    Ok(IArc::new(inode))
+    Ok(alloc::sync::Arc::new(inode))
 }
 
 /// RootFS unlink operation
@@ -1428,7 +1428,7 @@ fn rootfs_rmdir(dir: &Inode, name: &[u8]) -> i32 {
 
 /// RootFS create operation
 // SAFETY: VFS callback contract; pointers are valid for the scope of this block
-fn rootfs_create(dir: &Inode, name: &[u8], mode: InodeMode) -> Result<IArc, errno::Errno> {
+fn rootfs_create(dir: &Inode, name: &[u8], mode: InodeMode) -> Result<alloc::sync::Arc<Inode>, errno::Errno> {
     let _ = mode; // Mode not used in RootFS
 
     // Get RootFSNode from inode's private_data
@@ -1461,12 +1461,12 @@ fn rootfs_create(dir: &Inode, name: &[u8], mode: InodeMode) -> Result<IArc, errn
     inode.private_data = Some(alloc::sync::Arc::into_raw(alloc::sync::Arc::clone(&new_file)) as *mut u8);
     inode.ops = Some(&ROOTFS_INODE_OPS);
 
-    Ok(IArc::new(inode))
+    Ok(alloc::sync::Arc::new(inode))
 }
 
 /// RootFS symlink operation
 // SAFETY: VFS callback contract; pointers are valid for the scope of this block
-fn rootfs_symlink(dir: &Inode, name: &[u8], target: &[u8]) -> Result<IArc, errno::Errno> {
+fn rootfs_symlink(dir: &Inode, name: &[u8], target: &[u8]) -> Result<alloc::sync::Arc<Inode>, errno::Errno> {
     // Get RootFSNode from inode's private_data
     let node = crate::fs::edges::privdata_ref::<RootFSNode>(dir).ok_or(errno::Errno::NotADirectory.as_neg_i32())?;
 
@@ -1497,7 +1497,7 @@ fn rootfs_symlink(dir: &Inode, name: &[u8], target: &[u8]) -> Result<IArc, errno
     inode.private_data = Some(alloc::sync::Arc::into_raw(alloc::sync::Arc::clone(&new_link)) as *mut u8);
     inode.ops = Some(&ROOTFS_INODE_OPS);
 
-    Ok(IArc::new(inode))
+    Ok(alloc::sync::Arc::new(inode))
 }
 
 /// RootFS link operation
@@ -1909,7 +1909,7 @@ pub static ROOTFS_INODE_OPS: INodeOps = INodeOps {
 /// The parent inode's private_data points to a RootFSNode.
 /// We find the child by name and create a VFS Inode.
 // SAFETY: VFS callback contract; pointers are valid for the scope of this block
-fn rootfs_iget(parent: &Inode, name: &[u8], ino: Ino) -> Result<IArc, errno::Errno> {
+fn rootfs_iget(parent: &Inode, name: &[u8], ino: Ino) -> Result<alloc::sync::Arc<Inode>, errno::Errno> {
     let node = crate::fs::edges::privdata_ref::<RootFSNode>(parent).ok_or(errno::Errno::NotADirectory.as_neg_i32())?;
 
     // Find child by name
@@ -1931,7 +1931,7 @@ fn rootfs_iget(parent: &Inode, name: &[u8], ino: Ino) -> Result<IArc, errno::Err
     // libc.so page touch (m3 frontier "ld.so can't find libsec_shared").
     inode.set_size(rootfs_node_size(&child) as u64);
 
-    Ok(IArc::new(inode))
+    Ok(alloc::sync::Arc::new(inode))
 }
 
 /// Authoritative byte size of a rootfs node (single definition so lookup,

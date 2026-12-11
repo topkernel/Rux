@@ -52,7 +52,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
 use crate::errno::{self, Errno};
-use crate::fs::inode::{file_type, setattr_attr, Ino, Inode, InodeMode, INodeOps, VfsDirEntry, IArc};
+use crate::fs::inode::{file_type, setattr_attr, Ino, Inode, InodeMode, INodeOps, VfsDirEntry};
 use crate::fs::Stat;
 use crate::sync::spinlock::Spinlock;
 
@@ -99,9 +99,9 @@ struct HmdfsSuper {
     /// Option `merge`: the root lists the two merge views.
     merge: bool,
     /// The lower directory (the mount source).
-    lower: IArc,
+    lower: Arc<Inode>,
     /// The instance's view directories: one Inode object per node.
-    nodes: Spinlock<BTreeMap<u64, IArc>>,
+    nodes: Spinlock<BTreeMap<u64, Arc<Inode>>>,
 }
 
 /// The options the namespace layout depends on.
@@ -157,14 +157,14 @@ fn parse_options(data: &str) -> Result<Options, i32> {
 
 /// Get or create the instance's Inode for a view directory. Two callers
 /// racing on the same node adopt one object (the table is the authority).
-fn node(sb: &Arc<HmdfsSuper>, ino: u64, kind: Kind) -> IArc {
+fn node(sb: &Arc<HmdfsSuper>, ino: u64, kind: Kind) -> Arc<Inode> {
     {
         let table = sb.nodes.lock();
         if let Some(existing) = table.get(&ino) {
             return existing.clone();
         }
     }
-    let fresh = IArc::new(build_node(sb, ino, kind));
+    let fresh = Arc::new(build_node(sb, ino, kind));
     let mut table = sb.nodes.lock();
     if let Some(existing) = table.get(&ino) {
         return existing.clone();
@@ -208,7 +208,7 @@ fn build_node(sb: &Arc<HmdfsSuper>, ino: u64, kind: Kind) -> Inode {
 }
 
 /// Build a mount instance and return its root inode for vfs_mount().
-pub fn mount_instance(source: &str, data: Option<&str>) -> Result<IArc, i32> {
+pub fn mount_instance(source: &str, data: Option<&str>) -> Result<Arc<Inode>, i32> {
     let data = data.ok_or(errno::Errno::InvalidArgument.as_neg_i32())?;
     let opts = parse_options(data)?;
     // path_lookup follows a final symlink; the directory test is ours
@@ -233,7 +233,7 @@ pub fn mount_instance(source: &str, data: Option<&str>) -> Result<IArc, i32> {
 }
 
 /// The lower directory behind a view inode (statfs and tests read it).
-pub fn lower_of(inode: &Inode) -> Option<IArc> {
+pub fn lower_of(inode: &Inode) -> Option<Arc<Inode>> {
     entry_of(inode).map(|e| e.sb.lower.clone())
 }
 
@@ -263,7 +263,7 @@ fn hmdfs_lookup(dir: &Inode, name: &[u8]) -> Result<Ino, Errno> {
 
 /// hmdfs iget: the child's Inode, by name. The lower directory comes
 /// back as its own inode.
-fn hmdfs_iget(parent: &Inode, name: &[u8], _ino: Ino) -> Result<IArc, Errno> {
+fn hmdfs_iget(parent: &Inode, name: &[u8], _ino: Ino) -> Result<Arc<Inode>, Errno> {
     let entry = entry_of(parent).ok_or(Errno::NotADirectory)?;
     let sb = entry.sb.clone();
     match (entry.kind, name) {

@@ -39,7 +39,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::errno;
-use crate::fs::inode::{file_type, Ino, Inode, InodeMode, INodeOps, VfsDirEntry, IArc};
+use crate::fs::inode::{file_type, Ino, Inode, InodeMode, INodeOps, VfsDirEntry};
 use crate::fs::mount::{MntFlags, VfsMount};
 use crate::fs::superblock::{FileSystemType, SuperBlock};
 use crate::sync::spinlock::Spinlock;
@@ -318,14 +318,14 @@ pub fn mount_debugfs() -> Result<(), i32> {
 /// every mount shares ONE inode set (see tracefs::create_root_inode for
 /// the full alias-split rationale; debugfs mounts through the same
 /// vfs_mount path and would instantiate a fresh root per mount).
-pub fn create_root_inode() -> IArc {
+pub fn create_root_inode() -> Arc<Inode> {
     let root = match debugfs_root() {
         Some(r) => r,
         None => {
             let mut inode = Inode::new(1, InodeMode::new(InodeMode::S_IFDIR | 0o755));
             inode.fs_id = FS_ID_DEBUGFS;
             inode.ops = Some(&DEBUGFS_INODE_OPS);
-            return IArc::new(inode);
+            return Arc::new(inode);
         }
     };
     inode_singleton(1, || {
@@ -339,22 +339,22 @@ pub fn create_root_inode() -> IArc {
 }
 
 /// (vfs-alias lane) The per-instance inode singleton table: (ino ->
-/// IArc), ONE Inode object per debugfs node for ALL mounts —
+/// Arc<Inode>), ONE Inode object per debugfs node for ALL mounts —
 /// same shape and rationale as tracefs::INODE_TABLE (see its comment;
 /// debugfs has no iattr overrides, but the dual-object window and the
 /// (ino, fs_id) icache collision are identical).
-static INODE_TABLE: Spinlock<BTreeMap<u64, IArc>> = Spinlock::new(BTreeMap::new());
+static INODE_TABLE: Spinlock<BTreeMap<u64, Arc<Inode>>> = Spinlock::new(BTreeMap::new());
 
 /// Get or create the singleton Inode for `ino` (see
 /// tracefs::inode_singleton for the race-adopt contract).
-fn inode_singleton<F: FnOnce() -> Inode>(ino: u64, build: F) -> IArc {
+fn inode_singleton<F: FnOnce() -> Inode>(ino: u64, build: F) -> Arc<Inode> {
     {
         let table = INODE_TABLE.lock();
         if let Some(existing) = table.get(&ino) {
             return existing.clone();
         }
     }
-    let fresh = IArc::new(build());
+    let fresh = Arc::new(build());
     let mut table = INODE_TABLE.lock();
     if let Some(existing) = table.get(&ino) {
         return existing.clone();
@@ -405,7 +405,7 @@ fn debugfs_lookup(dir: &Inode, name: &[u8]) -> Result<Ino, errno::Errno> {
 /// in INODE_TABLE for all mounts (see tracefs_iget; key = the NODE's
 /// ino, authoritative).
 /// SAFETY: VFS callback contract.
-fn debugfs_iget(parent: &Inode, name: &[u8], _ino: Ino) -> Result<IArc, errno::Errno> {
+fn debugfs_iget(parent: &Inode, name: &[u8], _ino: Ino) -> Result<Arc<Inode>, errno::Errno> {
     let parent_entry = entry_of(parent).ok_or(errno::Errno::NotADirectory)?;
     let node = resolve_child(&parent_entry.node, name)
         .ok_or(errno::Errno::NoSuchFileOrDirectory)?;

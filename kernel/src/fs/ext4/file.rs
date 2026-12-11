@@ -7,7 +7,6 @@
 //! ext4 file operations
 
 use crate::errno;
-use crate::fs::inode::IArc;
 use crate::fs::bio;
 use crate::fs::ext4::indirect;
 use crate::fs::file::{File, FileOps};
@@ -3550,11 +3549,11 @@ fn ext4_sync_file_inner(
 fn file_ext4(
     file: &File,
 ) -> Option<(
-    &IArc,
+    &alloc::sync::Arc<Inode>,
     &crate::fs::ext4::Ext4FileSystem,
     &super::inode::Ext4Inode,
 )> {
-    // file.inode.get() points at the file's Option<IArc>
+    // file.inode.get() points at the file's Option<Arc<Inode>>
     // slot, valid for the `file` borrow (INV-EXT4-FILERES above).
     let inode = crate::fs::edges::cell_ref(&file.inode).as_ref()?;
     // private_data/sb are installed at open and never cleared
@@ -6145,7 +6144,7 @@ pub static EXT4_FILE_OPS: FileOps = FileOps::builder()
 /// take io_lock only to serialize internal state (readahead window) with
 /// plain reads; the file position is never read or written.
 ///
-/// SAFETY: file.inode.get() returns a valid pointer to Option<IArc>;
+/// SAFETY: file.inode.get() returns a valid pointer to Option<Arc<Inode>>;
 /// when Some, the Arc and its contents (private_data, sb) are valid for
 /// the lifetime of the file — identical setup to ext4_file_read_vfs.
 fn ext4_file_read_at_vfs(file: &File, offset: u64, buf: &mut [u8]) -> isize {
@@ -6248,7 +6247,7 @@ fn ext4_file_read_at_vfs_inner(file: &File, offset: u64, buf: &mut [u8]) -> isiz
 /// Default regular file lseek implementation
 fn reg_file_lseek(file: &File, offset: isize, whence: i32) -> isize {
     // file.inode.get() returns a valid pointer set during file open;
-    // the Option<IArc> it points to remains valid for the file's lifetime.
+    // the Option<Arc<Inode>> it points to remains valid for the file's lifetime.
     let inode_opt = crate::fs::edges::cell_ref(&file.inode);
     let inode = match inode_opt {
         Some(i) => i,

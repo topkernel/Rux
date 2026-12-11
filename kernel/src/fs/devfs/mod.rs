@@ -21,7 +21,6 @@ use alloc::vec::Vec;
 use alloc::format;
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
-use crate::fs::inode::IArc;
 use core::sync::atomic::{AtomicU32, Ordering};
 use crate::sync::spinlock::Spinlock;
 use crate::fs::file::FileOps;
@@ -1387,7 +1386,7 @@ fn devfs_lookup(dir: &Inode, name: &[u8]) -> Result<Ino, errno::Errno> {
 
 /// Devfs iget: instantiate a VFS Inode from (parent_inode, name, child_ino).
 // SAFETY: VFS callback contract; pointers are valid for the scope of this block
-fn devfs_iget(parent: &Inode, name: &[u8], _ino: Ino) -> Result<IArc, errno::Errno> {
+fn devfs_iget(parent: &Inode, name: &[u8], _ino: Ino) -> Result<alloc::sync::Arc<Inode>, errno::Errno> {
     let parent_entry = crate::fs::edges::privdata_ref::<DevfsEntry>(parent).ok_or(errno::Errno::NotADirectory.as_neg_i32())?;
 
     let name_str = core::str::from_utf8(name)
@@ -1439,7 +1438,7 @@ fn devfs_iget(parent: &Inode, name: &[u8], _ino: Ino) -> Result<IArc, errno::Err
     }
     let child_arc = Arc::clone(&child);
     inode.private_data = Some(Arc::into_raw(child_arc) as *mut u8);
-    Ok(IArc::new(inode))
+    Ok(alloc::sync::Arc::new(inode))
 }
 
 /// Devfs getattr: fill stat for a devfs entry.
@@ -1684,7 +1683,7 @@ fn devfs_rel_path(target: &DevfsEntry) -> Option<String> {
 /// bb_make_directory() needs at least EEXIST semantics for existing
 /// directories ("/dev/input" already exists when event nodes are created).
 /// SAFETY: VFS callback contract; private_data is a leaked Arc<DevfsEntry>.
-fn devfs_mkdir(dir: &Inode, name: &[u8], mode: InodeMode) -> Result<IArc, errno::Errno> {
+fn devfs_mkdir(dir: &Inode, name: &[u8], mode: InodeMode) -> Result<Arc<Inode>, errno::Errno> {
     let entry = crate::fs::edges::privdata_ref::<DevfsEntry>(dir).ok_or(errno::Errno::NotADirectory)?;
     if !entry.is_dir() {
         return Err(errno::Errno::NotADirectory);
@@ -1713,7 +1712,7 @@ fn devfs_mkdir(dir: &Inode, name: &[u8], mode: InodeMode) -> Result<IArc, errno:
     inode.fs_id = crate::fs::inode::FS_ID_DEVFS;
     inode.ops = Some(&DEVFS_INODE_OPS);
     inode.private_data = Some(Arc::into_raw(new_dir) as *mut u8);
-    Ok(IArc::new(inode))
+    Ok(Arc::new(inode))
 }
 
 /// create on devfs (devtmpfs semantics): userspace may create REGULAR
@@ -1721,7 +1720,7 @@ fn devfs_mkdir(dir: &Inode, name: &[u8], mode: InodeMode) -> Result<IArc, errno:
 /// at /dev/__parameters__ (param_watcher/workspaces are plain files the
 /// service ftruncates and mmaps). Device nodes still need mknod.
 /// SAFETY: VFS callback contract; private_data is a leaked Arc<DevfsEntry>.
-fn devfs_create(dir: &Inode, name: &[u8], mode: InodeMode) -> Result<IArc, errno::Errno> {
+fn devfs_create(dir: &Inode, name: &[u8], mode: InodeMode) -> Result<Arc<Inode>, errno::Errno> {
     let entry = crate::fs::edges::privdata_ref::<DevfsEntry>(dir).ok_or(errno::Errno::NotADirectory)?;
     if !entry.is_dir() {
         return Err(errno::Errno::NotADirectory);
@@ -1745,7 +1744,7 @@ fn devfs_create(dir: &Inode, name: &[u8], mode: InodeMode) -> Result<IArc, errno
     inode.fs_id = crate::fs::inode::FS_ID_DEVFS;
     inode.ops = Some(&DEVFS_INODE_OPS);
     inode.private_data = Some(Arc::into_raw(file_entry) as *mut u8);
-    Ok(IArc::new(inode))
+    Ok(Arc::new(inode))
 }
 
 /// symlink on devfs (devtmpfs semantics): udev maintains device alias
@@ -1755,7 +1754,7 @@ fn devfs_create(dir: &Inode, name: &[u8], mode: InodeMode) -> Result<IArc, errno
 /// whole card0 event ("Failed to process device, ignoring") — no udev
 /// db entry, no master-of-seat tag, CanGraphical never flipped.
 /// SAFETY: VFS callback contract; private_data is a leaked Arc<DevfsEntry>.
-fn devfs_symlink(dir: &Inode, name: &[u8], target: &[u8]) -> Result<IArc, errno::Errno> {
+fn devfs_symlink(dir: &Inode, name: &[u8], target: &[u8]) -> Result<Arc<Inode>, errno::Errno> {
     let entry = crate::fs::edges::privdata_ref::<DevfsEntry>(dir).ok_or(errno::Errno::NotADirectory)?;
     if !entry.is_dir() {
         return Err(errno::Errno::NotADirectory);
@@ -1785,7 +1784,7 @@ fn devfs_symlink(dir: &Inode, name: &[u8], target: &[u8]) -> Result<IArc, errno:
     inode.ops = Some(&DEVFS_INODE_OPS);
     inode.set_size(link_entry.size.load(Ordering::Acquire));
     inode.private_data = Some(Arc::into_raw(link_entry) as *mut u8);
-    Ok(IArc::new(inode))
+    Ok(Arc::new(inode))
 }
 
 /// readlink on devfs: copy the stored target bytes (new_symlink keeps
@@ -2568,10 +2567,10 @@ pub static DEVFS_INODE_OPS: INodeOps = INodeOps {
 
 /// Create a VFS inode for the devfs root entry.
 /// Called during mount to set up the root dentry's inode.
-pub fn create_root_inode(root_entry: &Arc<DevfsEntry>) -> IArc {
+pub fn create_root_inode(root_entry: &Arc<DevfsEntry>) -> alloc::sync::Arc<Inode> {
     let mut inode = Inode::new(1, InodeMode::new(InodeMode::S_IFDIR | 0o755));
     inode.fs_id = crate::fs::inode::FS_ID_DEVFS;
     inode.ops = Some(&DEVFS_INODE_OPS);
     inode.private_data = Some(Arc::into_raw(Arc::clone(root_entry)) as *mut u8);
-    IArc::new(inode)
+    alloc::sync::Arc::new(inode)
 }

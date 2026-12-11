@@ -36,8 +36,6 @@
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::sync::Arc;
-use crate::fs::dentry::DArc;
-use crate::fs::inode::IArc;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, Ordering};
 
 use crate::fs::dev_t::DevNo;
@@ -234,9 +232,9 @@ pub struct PtyPair {
 /// The devpts instance of a pair: the dentry of its root, for the
 /// cached names under it, and the slave's inode in it.
 struct DevptsName {
-    root: DArc,
-    root_inode: IArc,
-    slave: IArc,
+    root: Arc<crate::fs::dentry::Dentry>,
+    root_inode: Arc<crate::fs::inode::Inode>,
+    slave: Arc<crate::fs::inode::Inode>,
 }
 
 impl PtyPair {
@@ -417,8 +415,8 @@ static NEXT_PTY_INDEX: AtomicU32 = AtomicU32::new(0);
 /// and the slave's node is made in the instance under its index
 /// (devpts_pty_new). None leaves nothing behind.
 pub(crate) fn alloc_pty_of(
-    root: &DArc,
-    root_inode: &IArc,
+    root: &Arc<crate::fs::dentry::Dentry>,
+    root_inode: &Arc<crate::fs::inode::Inode>,
 ) -> Option<Arc<PtyPair>> {
     let index = NEXT_PTY_INDEX.fetch_add(1, Ordering::Relaxed);
     // Leave headroom: minor numbers are u32; 0xFFF_FFFF is effectively
@@ -430,7 +428,7 @@ pub(crate) fn alloc_pty_of(
 
     let pair = Arc::new(PtyPair::new(index));
     // Back-pointer for the tty output sink (before publication).
-    pair.tty.set_output_ctx(alloc::sync::Arc::as_ptr(&pair) as usize);
+    pair.tty.set_output_ctx(Arc::as_ptr(&pair) as usize);
 
     // The slave's device operations, by its device number: the node of
     // the slave is a character node like any other (tmpfs_get_file_ops).

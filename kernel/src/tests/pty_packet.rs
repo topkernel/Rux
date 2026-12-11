@@ -14,7 +14,6 @@
 
 use alloc::format;
 use alloc::sync::Arc;
-use crate::fs::dentry::DArc;
 use alloc::vec::Vec;
 use crate::fs::event_notify::poll_events::{POLLIN, POLLOUT, POLLWRNORM, POLLRDNORM};
 use crate::fs::file::{File, FileFlags};
@@ -34,7 +33,7 @@ const EAGAIN: isize = -(crate::errno::constants::EAGAIN as isize);
 /// one the same way (pty_open_of below).
 fn new_pair() -> Option<Arc<PtyPair>> {
     let root = crate::fs::tmpfs::create_devpts_instance(None).ok()?;
-    let dentry = DArc::new(Dentry::new("/".into()));
+    let dentry = Arc::new(Dentry::new("/".into()));
     dentry.set_inode(root.clone());
     crate::fs::pty::alloc_pty_of(&dentry, &root)
 }

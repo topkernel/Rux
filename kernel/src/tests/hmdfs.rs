@@ -19,8 +19,6 @@
 
 use alloc::string::String;
 use alloc::sync::Arc;
-use crate::fs::dentry::DArc;
-use crate::fs::inode::IArc;
 use alloc::vec::Vec;
 
 use super::{test_fail, test_group_start, test_pass};
@@ -118,7 +116,7 @@ fn names_str(dir: &str) -> Option<String> {
     )
 }
 
-fn inode_of(path: &str) -> Option<IArc> {
+fn inode_of(path: &str) -> Option<Arc<crate::fs::inode::Inode>> {
     crate::fs::vfs::path_lookup(path, 0).ok()?.inode
 }
 
@@ -232,7 +230,7 @@ pub fn test_hmdfs() {
     ];
     for (path, what) in views_alias.iter() {
         let same_inode = match (inode_of(path), lower_inode.as_ref()) {
-            (Some(a), Some(b)) => IArc::ptr_eq(&a, b),
+            (Some(a), Some(b)) => Arc::ptr_eq(&a, b),
             _ => false,
         };
         if same_inode {
@@ -250,7 +248,7 @@ pub fn test_hmdfs() {
         errno(lookup_err(&path), ENOENT, &alloc::format!("hmdfs: unknown name under {what} is ENOENT"));
     }
     let dv_twice = match (inode_of(&view), inode_of(&view)) {
-        (Some(a), Some(b)) => IArc::ptr_eq(&a, &b),
+        (Some(a), Some(b)) => Arc::ptr_eq(&a, &b),
         _ => false,
     };
     if dv_twice {
@@ -343,7 +341,7 @@ pub fn test_hmdfs() {
         Ok(()) => {
             test_pass("hmdfs: mount with cloud_disk");
             let same_inode = match (inode_of(&mp3), lower_inode.as_ref()) {
-                (Some(a), Some(b)) => IArc::ptr_eq(&a, b),
+                (Some(a), Some(b)) => Arc::ptr_eq(&a, b),
                 _ => false,
             };
             if same_inode {

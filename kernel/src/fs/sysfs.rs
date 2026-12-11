@@ -64,7 +64,7 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::errno;
 use crate::fs::superblock::{FileSystemType, SuperBlock};
-use crate::fs::inode::{file_type, Ino, Inode, InodeMode, INodeOps, VfsDirEntry, IArc};
+use crate::fs::inode::{file_type, Ino, Inode, InodeMode, INodeOps, VfsDirEntry};
 use crate::fs::mount::{MntFlags, VfsMount};
 use crate::sync::spinlock::Spinlock;
 
@@ -2144,7 +2144,7 @@ pub fn is_mounted() -> bool {
 }
 
 /// Create the sysfs root directory VFS inode (mount-time).
-pub fn create_root_inode() -> IArc {
+pub fn create_root_inode() -> Arc<Inode> {
     let root = match sysfs_root() {
         Some(r) => r,
         None => {
@@ -2152,7 +2152,7 @@ pub fn create_root_inode() -> IArc {
             let mut inode = Inode::new(1, InodeMode::new(InodeMode::S_IFDIR | 0o555));
             inode.fs_id = FS_ID_SYSFS;
             inode.ops = Some(&SYSFS_INODE_OPS);
-            return IArc::new(inode);
+            return Arc::new(inode);
         }
     };
     let entry = Box::new(SysfsEntryData {
@@ -2167,7 +2167,7 @@ pub fn create_root_inode() -> IArc {
     inode.fs_id = FS_ID_SYSFS;
     inode.ops = Some(&SYSFS_INODE_OPS);
     inode.private_data = Some(Box::into_raw(entry) as *mut u8);
-    IArc::new(inode)
+    Arc::new(inode)
 }
 
 // ============================================================================
@@ -2243,7 +2243,7 @@ fn sysfs_lookup(dir: &Inode, name: &[u8]) -> Result<Ino, errno::Errno> {
 
 /// sysfs iget: instantiate the VFS Inode for a resolved child.
 /// SAFETY: VFS callback contract.
-fn sysfs_iget(parent: &Inode, name: &[u8], ino: Ino) -> Result<IArc, errno::Errno> {
+fn sysfs_iget(parent: &Inode, name: &[u8], ino: Ino) -> Result<Arc<Inode>, errno::Errno> {
     let parent_entry = entry_of(parent).ok_or(errno::Errno::NotADirectory)?;
     let (kobj, attr, link) = resolve_child(parent_entry, name)
         .ok_or(errno::Errno::NoSuchFileOrDirectory)?;
@@ -2269,7 +2269,7 @@ fn sysfs_iget(parent: &Inode, name: &[u8], ino: Ino) -> Result<IArc, errno::Errn
     inode.fs_id = FS_ID_SYSFS;
     inode.ops = Some(&SYSFS_INODE_OPS);
     inode.private_data = Some(Box::into_raw(entry) as *mut u8);
-    Ok(IArc::new(inode))
+    Ok(Arc::new(inode))
 }
 
 /// sysfs getattr.
@@ -2467,7 +2467,7 @@ fn sysfs_mkdir(
     _parent: &Inode,
     name: &[u8],
     mode: crate::fs::inode::InodeMode,
-) -> Result<IArc, errno::Errno> {
+) -> Result<alloc::sync::Arc<Inode>, errno::Errno> {
     // systemd needs mkdir to succeed on /sys/fs/cgroup/{systemd,unified,...}
     // so it can mount cgroup2 there. The mount that follows replaces the
     // subtree entirely, so a phantom directory node is sufficient.
@@ -2479,7 +2479,7 @@ fn sysfs_mkdir(
     );
     inode.ops = Some(&SYSFS_INODE_OPS);
     let _ = name;
-    Ok(IArc::new(inode))
+    Ok(alloc::sync::Arc::new(inode))
 }
 
 pub static SYSFS_INODE_OPS: INodeOps = INodeOps {

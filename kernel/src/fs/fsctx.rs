@@ -43,8 +43,7 @@
 // Box<FsContext> installed by sys_fsopen; every typed view is
 // OPS-IDENTITY-checked (FSCTX_OPS) before adoption, and the close
 // path is the single Box reclaim (INV-FS-FILEPRIV-1's cell twin).)
-use crate::fs::dentry::{Dentry, VfsMountInternal, DArc};
-use crate::fs::inode::IArc;
+use crate::fs::dentry::{Dentry, VfsMountInternal};
 use crate::fs::file::{FileFlags, FileOps};
 use crate::fs::inode::Inode;
 use crate::fs::mount::MntFlags;
@@ -210,7 +209,7 @@ pub struct FsContext {
     /// sb_flags spellings ("ro" flag) recorded before CREATE.
     pub sb_readonly: bool,
     /// Root instance after FSCONFIG_CMD_CREATE (fc->root).
-    pub root: Option<IArc>,
+    pub root: Option<Arc<Inode>>,
     /// Effective read-only after CREATE (ext4 metadata_csum downgrades).
     pub effective_ro: bool,
     /// fspick() product: reconfigure-purpose context.
@@ -235,7 +234,7 @@ impl FsContext {
     }
 
     /// fspick() product: context over an existing mount.
-    pub fn new_reconfigure(fs_type: &str, source: &str, root: IArc) -> Self {
+    pub fn new_reconfigure(fs_type: &str, source: &str, root: Arc<Inode>) -> Self {
         Self {
             fs_type: String::from(fs_type),
             source: Some(String::from(source)),
@@ -278,14 +277,14 @@ pub struct MountFd {
     /// at clone time and materialized INSIDE the mount root at
     /// move_mount-attach time (the MS_REC bind clone discipline: the
     /// deferred roots share the source mounts' inodes, same superblock).
-    pub submounts: Vec<(Vec<String>, DArc, MntFlags)>,
+    pub submounts: Vec<(Vec<String>, Arc<Dentry>, MntFlags)>,
     /// The ORIGINAL subtree root the submount rel-paths are relative to
     /// (open_tree's resolved source `anc`). The materialization walk's
     /// source-side cursor starts here — kernel-created mountpoints
     /// (/proc, /dev, /sys: dcache-only, no on-disk entries) resolve
     /// through it when the fresh root's disk tree has no placeholders
     /// (same fallback as the MS_REC bind clone, flip6).
-    pub submount_src_base: Option<DArc>,
+    pub submount_src_base: Option<Arc<Dentry>>,
 }
 
 /// Build the root instance for a created fs_context (the per-type
@@ -296,7 +295,7 @@ pub fn create_fs_root(
     source: Option<&str>,
     data: Option<&str>,
     ro: bool,
-) -> Result<(IArc, bool), i32> {
+) -> Result<(Arc<Inode>, bool), i32> {
     let src = source.unwrap_or("");
     match fs_type {
         "tmpfs" | "shm" | "ramfs" | "rootfs" => {
@@ -473,7 +472,7 @@ pub static TREEPATH_OPS: FileOps = FileOps::builder().build();
 
 /// Is `file` an open_tree(no-clone) O_PATH descriptor? (move_mount's
 /// from-fd arm and mount_setattr accept these.)
-pub fn treepath_dentry(file: &crate::fs::File) -> Option<DArc> {
+pub fn treepath_dentry(file: &crate::fs::File) -> Option<Arc<Dentry>> {
     let ops = file.get_ops()?;
     if !core::ptr::eq(ops as *const FileOps, &TREEPATH_OPS as *const FileOps) {
         return None;
@@ -485,14 +484,14 @@ pub fn treepath_dentry(file: &crate::fs::File) -> Option<DArc> {
 /// Build a fresh detached mount whose root shares `root_inode`
 /// (clone_mnt discipline: same superblock, new struct mount).
 pub fn make_detached_mount(
-    root_inode: IArc,
+    root_inode: Arc<Inode>,
     flags: MntFlags,
     fs_type: &str,
     source: &str,
-    submounts: Vec<(Vec<String>, DArc, MntFlags)>,
-    submount_src_base: Option<DArc>,
+    submounts: Vec<(Vec<String>, Arc<Dentry>, MntFlags)>,
+    submount_src_base: Option<Arc<Dentry>>,
 ) -> Arc<crate::fs::File> {
-    let mounted_root = DArc::new(Dentry::new(String::from("/")));
+    let mounted_root = Arc::new(Dentry::new(String::from("/")));
     mounted_root.set_inode(root_inode);
     mounted_root.set_hashed();
     let mnt = Arc::new(VfsMountInternal::new(mounted_root, flags));

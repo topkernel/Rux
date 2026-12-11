@@ -45,7 +45,6 @@
 
 #![forbid(unsafe_code)]
 use alloc::collections::VecDeque;
-use crate::fs::inode::IArc;
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
@@ -218,7 +217,7 @@ pub struct UnixSocket {
     /// The reg key IS the inode identity, so keeping the Arc prevents
     /// (fs_id, ino) from being recycled while this socket is bound —
     /// the same reason Linux's unix socket holds its inode.
-    node_inode: Spinlock<Option<IArc>>,
+    node_inode: Spinlock<Option<alloc::sync::Arc<crate::fs::inode::Inode>>>,
     /// Connected peer (STREAM, and DGRAM socketpairs). Weak both ways: no
     /// Arc cycle, and the peer's close() makes upgrade() fail — that IS
     /// the EOF/EPIPE signal.
@@ -1512,7 +1511,7 @@ fn is_fs_path(key: &str) -> bool {
 /// Returns the retyped inode — the socket's name-table identity.
 fn create_socket_node(
     path: &str,
-) -> Result<IArc, i32> {
+) -> Result<alloc::sync::Arc<crate::fs::inode::Inode>, i32> {
     // O_WRONLY|O_CREAT|O_EXCL — the transient fd is closed immediately.
     match crate::fs::file_open(path, 0o1 | 0o100 | 0o200 | 0o1000, 0o777) {
         Ok(fd) => {
@@ -1799,7 +1798,7 @@ pub fn unix_connect(
                     || old_pair_peer
                         .as_ref()
                         .and_then(|w| w.upgrade())
-                        .is_some_and(|p| alloc::sync::Arc::ptr_eq(&p, &target));
+                        .is_some_and(|p| Arc::ptr_eq(&p, &target));
                 if !same {
                     let old_peer = old_pair_peer
                         .as_ref()

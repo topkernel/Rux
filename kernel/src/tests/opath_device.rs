@@ -24,7 +24,6 @@
 //! boot task (root), so the CAP_MKNOD gate passes.
 
 use alloc::sync::Arc;
-use crate::fs::inode::IArc;
 
 use super::test_group_start;
 use crate::fs::dev_t::DevNo;
@@ -47,7 +46,7 @@ fn names(fd: usize, path: &str) -> bool {
         Err(_) => return false,
     };
     match (file.get_inode(), looked_up.inode) {
-        (Some(a), Some(b)) => IArc::ptr_eq(a, &b) && a.mode.is_char_device(),
+        (Some(a), Some(b)) => Arc::ptr_eq(a, &b) && a.mode.is_char_device(),
         _ => false,
     }
 }

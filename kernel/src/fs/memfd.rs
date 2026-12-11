@@ -178,7 +178,7 @@ fn has_shared_mapping(file: &File) -> bool {
             continue;
         }
         if let Some(pinned) = aspace.get_vma_file(vma.start().as_usize()) {
-            if core::ptr::eq(alloc::sync::Arc::as_ptr(&pinned) as *const File, file as *const File) {
+            if core::ptr::eq(Arc::as_ptr(&pinned) as *const File, file as *const File) {
                 return true;
             }
         }

@@ -26,7 +26,7 @@ use alloc::vec::Vec;
 
 use crate::errno;
 use crate::fs::file::File;
-use crate::fs::inode::{Inode, InodeMode, Ino, INodeOps, VfsDirEntry, IArc};
+use crate::fs::inode::{Inode, InodeMode, Ino, INodeOps, VfsDirEntry};
 use crate::fs::FileOps;
 
 const ROOT_INO: u64 = 1;
@@ -100,7 +100,7 @@ fn node_index(name: &[u8]) -> Option<usize> {
     NODES.iter().position(|(n, _)| *n == s)
 }
 
-fn build_child_inode(idx: usize) -> IArc {
+fn build_child_inode(idx: usize) -> Arc<Inode> {
     let (name, node) = &NODES[idx];
     let _ = name;
     let mode_bits = match node {
@@ -128,7 +128,7 @@ fn build_child_inode(idx: usize) -> IArc {
     // private_data = index into NODES (as a small integer tag) — the read
     // path resolves the constant from it; no allocation to free.
     inode.private_data = Some(idx as *mut u8);
-    IArc::new(inode)
+    Arc::new(inode)
 }
 
 
@@ -156,7 +156,7 @@ fn selinuxfs_lookup(dir: &Inode, name: &[u8]) -> Result<Ino, errno::Errno> {
     }
 }
 
-fn selinuxfs_iget(parent: &Inode, _name: &[u8], ino: Ino) -> Result<IArc, errno::Errno> {
+fn selinuxfs_iget(parent: &Inode, _name: &[u8], ino: Ino) -> Result<Arc<Inode>, errno::Errno> {
     if parent.ino != ROOT_INO {
         return Err(errno::Errno::NoSuchFileOrDirectory);
     }
@@ -299,9 +299,9 @@ pub(crate) static SELINUXFS_FILE_OPS: FileOps = FileOps::builder()
 /// D-6 shape-test accessor: expose the private table to the unit-test
 /// group `fileops-caps` without widening the runtime API.
 /// Build the root inode for a selinuxfs mount.
-pub fn create_root_inode() -> IArc {
+pub fn create_root_inode() -> Arc<Inode> {
     let mut inode = Inode::new(ROOT_INO, InodeMode::new(InodeMode::S_IFDIR | 0o555));
     inode.fs_id = crate::fs::inode::FS_ID_SELINUXFS;
     inode.ops = Some(&SELINUXFS_INODE_OPS);
-    IArc::new(inode)
+    Arc::new(inode)
 }

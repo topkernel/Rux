@@ -32,8 +32,6 @@ use alloc::vec::Vec;
 use alloc::string::String;
 use alloc::format;
 use alloc::sync::Arc;
-use crate::fs::dentry::DArc;
-use crate::fs::inode::IArc;
 use alloc::collections::BTreeMap;
 use alloc::collections::BTreeSet;
 use core::sync::atomic::Ordering;
@@ -70,11 +68,11 @@ pub mod lookup_flags {
 /// Represents a resolved path with its mount and dentry information.
 pub struct VfsPath {
     /// Dentry for this path
-    pub dentry: Option<DArc>,
+    pub dentry: Option<Arc<Dentry>>,
     /// Mount point (vfsmount)
     pub mnt: Option<*const u8>,
     /// Inode if resolved
-    pub inode: Option<IArc>,
+    pub inode: Option<Arc<Inode>>,
 }
 
 /// NAME_MAX (Linux): longest single path component we will ever look up.
@@ -119,7 +117,7 @@ impl VfsPath {
     }
 
     /// Create path with inode
-    pub fn with_inode(inode: IArc) -> Self {
+    pub fn with_inode(inode: Arc<Inode>) -> Self {
         Self {
             dentry: None,
             mnt: None,
@@ -142,7 +140,7 @@ impl Default for VfsPath {
 /// VFS global state
 struct VfsState {
     /// Global VFS root dentry — the top of the dentry tree
-    root_dentry: Option<DArc>,
+    root_dentry: Option<Arc<Dentry>>,
     initialized: bool,
     /// Every live mount descriptor (dentry-tree mounts, not the string
     /// registry) — lets fd/dentry-based code find the mount governing a
@@ -166,7 +164,7 @@ struct VfsState {
 /// fresh allocation, silently fusing two buckets.
 struct MountBucket {
     #[allow(dead_code)] // pins the key address; never dereferenced
-    anchor: DArc,
+    anchor: Arc<Dentry>,
     /// Attach order (push order) — matches the registry Vec's order.
     mounts: Vec<Arc<VfsMountInternal>>,
 }
@@ -192,14 +190,14 @@ static VFS_ROOT_PINNED: core::sync::atomic::AtomicPtr<Dentry> =
 
 /// (review-s2b perf) Publish the root pin. Callers hold VFS_STATE (the
 /// serialized writer side of VfsState.root_dentry).
-fn vfs_root_publish(root: &DArc) {
+fn vfs_root_publish(root: &Arc<Dentry>) {
     if VFS_ROOT_PINNED
         .load(core::sync::atomic::Ordering::Acquire)
         .is_null()
     {
         // Keep a leaked strong reference: the slot in VFS_STATE also holds
         // one forever, but the pin's guarantee must not depend on it.
-        let leaked = DArc::into_raw(DArc::clone(root));
+        let leaked = Arc::into_raw(Arc::clone(root));
         VFS_ROOT_PINNED.store(leaked as *mut Dentry, core::sync::atomic::Ordering::Release);
     }
 }
@@ -212,7 +210,7 @@ fn vfs_root_publish(root: &DArc) {
 /// reference kernel's walk-start root read is lock-free (current->fs->root
 /// under RCU). Early boot (pin not yet installed) falls back to the
 /// authoritative slot under the lock.
-pub fn get_vfs_root() -> Option<DArc> {
+pub fn get_vfs_root() -> Option<Arc<Dentry>> {
     let p = VFS_ROOT_PINNED.load(core::sync::atomic::Ordering::Acquire);
     if !p.is_null() {
         // SAFETY: the pointer carries the deliberately-leaked reference
@@ -220,7 +218,7 @@ pub fn get_vfs_root() -> Option<DArc> {
         // alive for the whole read. Building a temporary Arc from it and
         // forgetting the temporary leaves the leaked count untouched; the
         // clone handed out owns its own balanced increment.
-        return Some(crate::fs::edges::darc_clone_leak(p as *const Dentry));
+        return Some(crate::fs::edges::arc_clone_leak(p as *const Dentry));
     }
     VFS_STATE.lock().root_dentry.clone()
 }
@@ -236,7 +234,7 @@ pub fn get_vfs_root() -> Option<DArc> {
 /// mismatch no worse than this slow path: the lock decides, and a race
 /// that still sees None simply stays on `dentry` exactly like a
 /// non-mountpoint.
-pub fn follow_mount(dentry: DArc) -> DArc {
+pub fn follow_mount(dentry: Arc<Dentry>) -> Arc<Dentry> {
     if !dentry.has_mount() {
         return dentry;
     }
@@ -311,7 +309,7 @@ pub fn file_on_readonly_mount(file: &crate::fs::File) -> bool {
 
 /// Mount-readonly check for a dentry: climb to the top of its filesystem
 /// (parent chain) and match that root dentry against the mount registry.
-pub fn dentry_on_readonly_mount(dentry: &DArc) -> bool {
+pub fn dentry_on_readonly_mount(dentry: &Arc<Dentry>) -> bool {
     let mut cur = dentry.clone();
     loop {
         let parent = cur.parent.lock().clone();
@@ -323,7 +321,7 @@ pub fn dentry_on_readonly_mount(dentry: &DArc) -> bool {
     // cur is a filesystem root; is it the root of a registered mount?
     let state = VFS_STATE.lock();
     for mnt in state.mounts.iter() {
-        if DArc::ptr_eq(&mnt.root, &cur) {
+        if Arc::ptr_eq(&mnt.root, &cur) {
             return mnt.flags.lock().is_readonly();
         }
     }
@@ -436,7 +434,7 @@ fn apply_mnt_flags(
 /// with no flag object); the spawn must proceed, the weaker sandbox is
 /// the contained cost.
 pub fn vfs_remount_dentry(
-    dentry: &DArc,
+    dentry: &Arc<Dentry>,
     new_flags: crate::fs::mount::MntFlags,
 ) -> Result<(), i32> {
     let mut cur = dentry.clone();
@@ -449,7 +447,7 @@ pub fn vfs_remount_dentry(
             return Ok(());
         }
         if let Some(r) = root.as_ref() {
-            if DArc::ptr_eq(&cur, r) {
+            if Arc::ptr_eq(&cur, r) {
                 // The global root: no mount descriptor exists (root
                 // mounts are inode-replacement). Linux re-flags the
                 // root mount here; accept without a global flag change
@@ -555,7 +553,7 @@ pub fn vfs_remount(mountpoint: &str, new_flags: crate::fs::mount::MntFlags) -> R
 /// scheduler's TICK-CANARY (sched.rs, r18-3) already diagnosed such nested
 /// chains as spilling past the bottom of the 64KB kernel stack into the
 /// adjacent heap page — zeroing whatever object lives there.
-pub fn shallow_dentry_walk(components: &[&str]) -> Option<DArc> {
+pub fn shallow_dentry_walk(components: &[&str]) -> Option<Arc<Dentry>> {
     let mut current = follow_mount(get_vfs_root()?);
     for component in components {
         if *component == "/" || component.is_empty() {
@@ -576,9 +574,9 @@ pub fn shallow_dentry_walk(components: &[&str]) -> Option<DArc> {
 /// clones can attach INSIDE it), or None for the "/" overlay special case.
 pub fn vfs_mount(
     mountpoint: &str,
-    root_inode: IArc,
+    root_inode: Arc<Inode>,
     mnt_flags: MntFlags,
-) -> Option<DArc> {
+) -> Option<Arc<Dentry>> {
     // Namespace discipline (sc36): attach at the mountpoint AS THE
     // CALLER SEES IT. path_lookup prefixes absolute paths with the
     // task root, but this walk started at the GLOBAL root — a
@@ -607,7 +605,7 @@ pub fn vfs_mount(
     let vfs_root = match state.root_dentry.clone() {
         Some(d) => d,
         None => {
-            let d = DArc::new(Dentry::new(String::from("/")));
+            let d = Arc::new(Dentry::new(String::from("/")));
             d.set_hashed();
             state.root_dentry = Some(d.clone());
             vfs_root_publish(&d);
@@ -616,7 +614,7 @@ pub fn vfs_mount(
     };
 
     // Create the mounted filesystem's root dentry
-    let mounted_root = DArc::new(Dentry::new(String::from("/")));
+    let mounted_root = Arc::new(Dentry::new(String::from("/")));
     mounted_root.set_inode(root_inode);
     mounted_root.set_hashed();
 
@@ -648,7 +646,7 @@ pub fn vfs_mount(
             let child = match current.lookup_child(&name) {
                 Some(existing) => existing,
                 None => {
-                    let d = DArc::new(Dentry::new(name.clone()));
+                    let d = Arc::new(Dentry::new(name.clone()));
                     d.set_parent(current.clone());
                     current.add_child(name.clone(), d.clone());
                     d
@@ -689,7 +687,7 @@ pub fn vfs_mount(
             let child = match current.lookup_child(&name) {
                 Some(existing) => follow_mount(existing),
                 None => {
-                    let d = DArc::new(Dentry::new(name.clone()));
+                    let d = Arc::new(Dentry::new(name.clone()));
                     d.set_parent(current.clone());
                     current.add_child(name.clone(), d.clone());
                     d
@@ -712,10 +710,10 @@ pub fn vfs_mount(
 /// dentry (mountpoint back-ref) is entered so files in SUBMOUNTS of the
 /// tested mount also report busy. The iteration cap bounds malformed
 /// back-ref cycles.
-fn dentry_in_mount_subtree(d: &DArc, mnt_root: &DArc) -> bool {
+fn dentry_in_mount_subtree(d: &Arc<Dentry>, mnt_root: &Arc<Dentry>) -> bool {
     let mut cur = d.clone();
     for _ in 0..128 {
-        if DArc::ptr_eq(&cur, mnt_root) {
+        if Arc::ptr_eq(&cur, mnt_root) {
             return true;
         }
         // Bind the climb hop to a local so the parent-spinlock guard (a
@@ -727,7 +725,7 @@ fn dentry_in_mount_subtree(d: &DArc, mnt_root: &DArc) -> bool {
             None => {
                 let hop = cur.mountpoint_dentry();
                 match hop {
-                    Some(mp) if !DArc::ptr_eq(&mp, &cur) => cur = mp,
+                    Some(mp) if !Arc::ptr_eq(&mp, &cur) => cur = mp,
                     _ => return false,
                 }
             }
@@ -744,7 +742,7 @@ fn dentry_in_mount_subtree(d: &DArc, mnt_root: &DArc) -> bool {
 /// and any task whose cwd or chroot lies inside it. MNT_DETACH skips this
 /// check entirely (lazy unmount — the references keep working until they
 /// close).
-fn mount_is_busy(mnt_root: &DArc) -> bool {
+fn mount_is_busy(mnt_root: &Arc<Dentry>) -> bool {
     use core::sync::atomic::{AtomicBool, Ordering};
 
     let busy = AtomicBool::new(false);
@@ -991,7 +989,7 @@ pub fn vfs_umount_object(mnt: &Arc<VfsMountInternal>) {
     let restore = state.mounts.iter().rev().find(|m| {
         m.root
             .get_mountpoint_back()
-            .map(|under| DArc::ptr_eq(&under, &mp))
+            .map(|under| Arc::ptr_eq(&under, &mp))
             .unwrap_or(false)
     });
     if let Some(under) = restore {
@@ -1022,11 +1020,11 @@ pub fn vfs_umount_object(mnt: &Arc<VfsMountInternal>) {
 /// walking the dentry tree upward and hopping mount boundaries via the
 /// fs-root mountpoint back-references. None when `d` is not a strict
 /// descendant of `anc` (or is `anc` itself).
-fn dentry_relpath_below(anc: &DArc, d: &DArc) -> Option<Vec<String>> {
+fn dentry_relpath_below(anc: &Arc<Dentry>, d: &Arc<Dentry>) -> Option<Vec<String>> {
     let mut cur = d.clone();
     let mut comps: Vec<String> = Vec::new();
     loop {
-        if DArc::ptr_eq(&cur, anc) {
+        if Arc::ptr_eq(&cur, anc) {
             // comps were collected child-first on the way up; the caller
             // wants them ancestor-first (a path relative to `anc`).
             comps.reverse();
@@ -1067,7 +1065,7 @@ fn dentry_relpath_below(anc: &DArc, d: &DArc) -> Option<Vec<String>> {
 /// root). Dentry parents are immutable after creation, so the chain is
 /// stable — the one exception (MS_MOVE-onto-"/" rehoming) rebuilds the
 /// whole index.
-fn mountpoint_chain(mp: &DArc) -> Vec<DArc> {
+fn mountpoint_chain(mp: &Arc<Dentry>) -> Vec<Arc<Dentry>> {
     let mut chain = Vec::new();
     let mut cur = mp.clone();
     loop {
@@ -1082,11 +1080,11 @@ fn mountpoint_chain(mp: &DArc) -> Vec<DArc> {
 
 /// Index one freshly attached mount under every dentry of its
 /// mountpoint's parent chain. Callers hold VFS_STATE.
-fn mount_index_insert(state: &mut VfsState, mnt: &Arc<VfsMountInternal>, mp: &DArc) {
+fn mount_index_insert(state: &mut VfsState, mnt: &Arc<VfsMountInternal>, mp: &Arc<Dentry>) {
     for d in mountpoint_chain(mp) {
         state
             .mount_chain_index
-            .entry(d.as_ptr() as usize)
+            .entry(Arc::as_ptr(&d) as usize)
             .or_insert_with(|| MountBucket {
                 anchor: d.clone(),
                 mounts: Vec::new(),
@@ -1100,9 +1098,9 @@ fn mount_index_insert(state: &mut VfsState, mnt: &Arc<VfsMountInternal>, mp: &DA
 /// be the mount's live mountpoint (call before clear_mountpoint_back —
 /// the chain is recomputed from it, and parents are immutable so it
 /// matches the insertion-time chain).
-fn mount_index_remove(state: &mut VfsState, mnt: &Arc<VfsMountInternal>, mp: &DArc) {
+fn mount_index_remove(state: &mut VfsState, mnt: &Arc<VfsMountInternal>, mp: &Arc<Dentry>) {
     for d in mountpoint_chain(mp) {
-        let key = d.as_ptr() as usize;
+        let key = Arc::as_ptr(&d) as usize;
         let mut drop_key = false;
         if let Some(bucket) = state.mount_chain_index.get_mut(&key) {
             bucket.mounts.retain(|m| !Arc::ptr_eq(m, mnt));
@@ -1149,11 +1147,11 @@ fn mount_index_rebuild(state: &mut VfsState) {
 /// old registry scan — so stacked clones attach parents before children
 /// (bind_clone_attach crosses earlier clones while walking).
 fn collect_subtree_mounts(
-    anc: &DArc,
-    fresh_root: &DArc,
-) -> Vec<(Vec<String>, DArc, MntFlags)> {
+    anc: &Arc<Dentry>,
+    fresh_root: &Arc<Dentry>,
+) -> Vec<(Vec<String>, Arc<Dentry>, MntFlags)> {
     let state = VFS_STATE.lock();
-    let mut found: Vec<(u64, Vec<String>, DArc, MntFlags)> = Vec::new();
+    let mut found: Vec<(u64, Vec<String>, Arc<Dentry>, MntFlags)> = Vec::new();
     // Visited-mount dedup as a SET, not a Vec scan: the ub2404 boot
     // wedged with one CPU monopolizing collect_subtree_mounts while
     // every other task piled up on VFS_STATE — the Vec::contains linear
@@ -1163,10 +1161,10 @@ fn collect_subtree_mounts(
     // collect_subtree_mounts+0x239, the cmp/lea/jn scan loop; soft
     // lockups on CPUs 2/4/6/7; serial silent from there).
     let mut visited: BTreeSet<*const VfsMountInternal> = BTreeSet::new();
-    let mut stack: Vec<DArc> = Vec::new();
+    let mut stack: Vec<Arc<Dentry>> = Vec::new();
     stack.push(anc.clone());
     while let Some(node) = stack.pop() {
-        let Some(bucket) = state.mount_chain_index.get(&(node.as_ptr() as usize)) else {
+        let Some(bucket) = state.mount_chain_index.get(&(Arc::as_ptr(&node) as usize)) else {
             continue;
         };
         for mnt in bucket.mounts.iter() {
@@ -1187,7 +1185,7 @@ fn collect_subtree_mounts(
                 continue;
             }
             // Never clone the just-attached bind onto itself.
-            if DArc::ptr_eq(&mnt.root, fresh_root) {
+            if Arc::ptr_eq(&mnt.root, fresh_root) {
                 continue;
             }
             let Some(mp) = mnt.root.get_mountpoint_back() else {
@@ -1197,7 +1195,7 @@ fn collect_subtree_mounts(
             // under its root dentry — descend regardless of whether this
             // mount itself gets cloned.
             stack.push(mnt.root.clone());
-            if DArc::ptr_eq(&mp, anc) {
+            if Arc::ptr_eq(&mp, anc) {
                 // Mounted AT anc: empty relpath — the old rel.is_empty()
                 // filter; not cloned itself.
                 continue;
@@ -1399,10 +1397,10 @@ pub fn vfs_bind_mount(
 /// fabricating a placeholder dentry, which is exactly the sc31 bug (stubs
 /// answered real lookups with ENOENT forever).
 fn bind_clone_attach(
-    fresh_root: &DArc,
-    src_base: &DArc,
+    fresh_root: &Arc<Dentry>,
+    src_base: &Arc<Dentry>,
     rel: &[String],
-    src_root: &DArc,
+    src_root: &Arc<Dentry>,
     flags: MntFlags,
 ) {
     let mut cur = fresh_root.clone();
@@ -1489,7 +1487,7 @@ fn bind_clone_attach(
                             None => return, // genuinely absent — drop the clone
                         },
                     };
-                    let d = DArc::new(Dentry::new(comp.clone()));
+                    let d = Arc::new(Dentry::new(comp.clone()));
                     d.set_inode(child_inode);
                     d.set_parent(cur.clone());
                     cur.add_child(comp.clone(), d.clone());
@@ -1497,7 +1495,7 @@ fn bind_clone_attach(
                 }
             };
             let Some(root_inode) = src_root.get_inode() else { return };
-            let mounted_root = DArc::new(Dentry::new(String::from("/")));
+            let mounted_root = Arc::new(Dentry::new(String::from("/")));
             mounted_root.set_inode(root_inode);
             mounted_root.set_hashed();
             let mnt_desc = Arc::new(VfsMountInternal::new(mounted_root.clone(), flags));
@@ -1566,7 +1564,7 @@ fn bind_clone_attach(
                         None => return,
                     },
                 };
-                let d = DArc::new(Dentry::new(comp.clone()));
+                let d = Arc::new(Dentry::new(comp.clone()));
                 d.set_inode(child_inode);
                 d.set_parent(cur.clone());
                 cur.add_child(comp.clone(), d.clone());
@@ -1786,7 +1784,7 @@ pub fn vfs_move_mount(from: &str, to: &str) -> Result<(), i32> {
             // IDENTICAL to before (the moved tree IS the root tree): drop
             // the mount and keep the tree untouched.
             let self_bind = match (mnt.root.get_inode(), root.get_inode()) {
-                (Some(a), Some(b)) => IArc::ptr_eq(&a, &b),
+                (Some(a), Some(b)) => Arc::ptr_eq(&a, &b),
                 _ => false,
             };
             if self_bind {
@@ -1820,7 +1818,7 @@ pub fn vfs_move_mount(from: &str, to: &str) -> Result<(), i32> {
         let child = match current.lookup_child(&name) {
             Some(existing) => existing,
             None => {
-                let d = DArc::new(Dentry::new(name.clone()));
+                let d = Arc::new(Dentry::new(name.clone()));
                 d.set_parent(current.clone());
                 current.add_child(name.clone(), d.clone());
                 d
@@ -1853,7 +1851,7 @@ pub fn vfs_move_mount(from: &str, to: &str) -> Result<(), i32> {
 pub fn vfs_attach_mount_at(
     mnt: &Arc<VfsMountInternal>,
     target: &str,
-) -> Result<DArc, i32> {
+) -> Result<Arc<Dentry>, i32> {
     // Namespace discipline (same as vfs_mount): attach at the mountpoint
     // AS THE CALLER SEES IT.
     let owned_target;
@@ -1890,14 +1888,14 @@ pub fn vfs_attach_mount_at(
     let comps: Vec<&str> = target.split('/').filter(|s| !s.is_empty()).collect();
     let mut current = vfs_root;
     current = follow_mount(current);
-    let mut mountpoint: Option<DArc> = None;
+    let mut mountpoint: Option<Arc<Dentry>> = None;
     for (i, component) in comps.iter().enumerate() {
         let is_last = i + 1 == comps.len();
         let name = String::from(*component);
         let child = match current.lookup_child(&name) {
             Some(existing) => existing,
             None => {
-                let d = DArc::new(Dentry::new(name.clone()));
+                let d = Arc::new(Dentry::new(name.clone()));
                 d.set_parent(current.clone());
                 current.add_child(name.clone(), d.clone());
                 d
@@ -1992,7 +1990,7 @@ pub fn vfs_detach_mount(mnt: &Arc<VfsMountInternal>) -> Result<(), i32> {
 /// filesystem proper (no VfsMountInternal covers it — the global root
 /// overlay). open_tree(CLONE) clones this object; "/" answers None and
 /// callers fall back to cloning the root inode.
-pub fn vfs_governing_mount_of(d: &DArc) -> Option<Arc<VfsMountInternal>> {
+pub fn vfs_governing_mount_of(d: &Arc<Dentry>) -> Option<Arc<VfsMountInternal>> {
     if let Some(m) = d.get_mount() {
         return Some(m);
     }
@@ -2014,7 +2012,7 @@ pub fn vfs_governing_mount_of(d: &DArc) -> Option<Arc<VfsMountInternal>> {
                         .mounts
                         .iter()
                         .rev()
-                        .find(|m| DArc::ptr_eq(&m.root, &cur))
+                        .find(|m| Arc::ptr_eq(&m.root, &cur))
                         .cloned();
                     if let Some(m) = found {
                         return Some(m);
@@ -2042,9 +2040,9 @@ pub fn vfs_governing_mount_of(d: &DArc) -> Option<Arc<VfsMountInternal>> {
 /// root itself — only fsmount passes None, and it never carries
 /// submounts.
 pub fn vfs_clone_submounts(
-    root: &DArc,
-    src_base: Option<&DArc>,
-    clones: &[(Vec<String>, DArc, MntFlags)],
+    root: &Arc<Dentry>,
+    src_base: Option<&Arc<Dentry>>,
+    clones: &[(Vec<String>, Arc<Dentry>, MntFlags)],
 ) {
     let base = src_base.unwrap_or(root);
     for (rel, src_root, flags) in clones {
@@ -2056,9 +2054,9 @@ pub fn vfs_clone_submounts(
 /// as relative-path clone descriptors (see collect_subtree_mounts).
 /// `fresh_root` is the clone's own root — used to skip self-cloning.
 pub fn vfs_collect_submounts(
-    anc: &DArc,
-    fresh_root: &DArc,
-) -> Vec<(Vec<String>, DArc, MntFlags)> {
+    anc: &Arc<Dentry>,
+    fresh_root: &Arc<Dentry>,
+) -> Vec<(Vec<String>, Arc<Dentry>, MntFlags)> {
     collect_subtree_mounts(anc, fresh_root)
 }
 
@@ -2111,7 +2109,7 @@ pub fn init() {
     {
         let mut state = VFS_STATE.lock();
         // Create VFS root dentry (inode will be set by first vfs_mount("/"))
-        let root = DArc::new(Dentry::new(String::from("/")));
+        let root = Arc::new(Dentry::new(String::from("/")));
         root.set_hashed();
         state.root_dentry = Some(root.clone());
         vfs_root_publish(&root);
@@ -2294,7 +2292,7 @@ pub fn get_cwd_user() -> String {
 /// reader sees the global path (same string, since the jail prefix is
 /// absent). Falls back to the global path when the dentry is not under the
 /// reader's root (display-only; Linux prints "(unreachable)" there).
-pub fn dentry_user_path(dentry: &DArc) -> String {
+pub fn dentry_user_path(dentry: &alloc::sync::Arc<crate::fs::dentry::Dentry>) -> String {
     if let Some(current) = crate::sched::current() {
         // SAFETY: current is the running task's Task pointer from
         // sched::current(); fs_arc() only clones the Arc out of it.
@@ -2377,7 +2375,7 @@ fn normalize_with_root(abs: &str, root: &str) -> String {
 /// already-normalized path), no symlink following, ".." clamped at the
 /// process root. Used to find the task's root dentry for absolute-symlink
 /// resolution under chroot.
-fn dentry_walk_no_symlink(path: &str) -> Option<DArc> {
+fn dentry_walk_no_symlink(path: &str) -> Option<Arc<Dentry>> {
     let mut current = follow_mount(get_vfs_root()?);
     for comp in path.split('/').filter(|s| !s.is_empty() && *s != ".") {
         if comp == ".." {
@@ -2531,7 +2529,7 @@ pub fn path_lookup(pathname: &str, flags: u32) -> Result<VfsPath, i32> {
     // dentry_walk_no_symlink RE-WALK of the jail prefix (lb346: walk
     // prologue averaged 66.6us over 781k walks = 52s wall, comparable to
     // the whole walk loop; every OH service is chrooted).
-    let mut fast_base: Option<DArc> = None;
+    let mut fast_base: Option<Arc<Dentry>> = None;
     let rooted = if rooted && pathname.starts_with('/') {
         match crate::sched::current()
             .and_then(|t| t.fs_arc())
@@ -2622,14 +2620,14 @@ pub fn path_lookup(pathname: &str, flags: u32) -> Result<VfsPath, i32> {
     // tree dentries from the recursive lookup). The claim is dropped
     // before any operation that can sleep (fs lookup, symlink follow);
     // those arms materialize owned Arcs first.
-    let mut current: Option<DArc> = match fast_base {
+    let mut current: Option<alloc::sync::Arc<Dentry>> = match fast_base {
         Some(ref rd) => Some(follow_mount(rd.clone())),
         None => Some(follow_mount(vfs_root.clone())),
     };
     let mut current_raw: *const Dentry = core::ptr::null();
     let mut claim: Option<crate::fs::dentry::WalkClaim> = None;
     let mut symlink_depth: usize = 0;
-    let task_root_dentry: Option<DArc> = if let Some(ref rd) = fast_base {
+    let task_root_dentry: Option<Arc<Dentry>> = if let Some(ref rd) = fast_base {
         Some(rd.clone())
     } else if rooted {
         dentry_walk_no_symlink(root_str)
@@ -2685,7 +2683,7 @@ pub fn path_lookup(pathname: &str, flags: u32) -> Result<VfsPath, i32> {
     // OH-boot path_lookup panic family). One owned Arc carried across
     // iterations pays one clone per position fetch and removes the
     // whole class.
-    let mut cur_ino: Option<IArc> = None;
+    let mut cur_ino: Option<alloc::sync::Arc<crate::fs::inode::Inode>> = None;
 
     crate::debug::fsw::pc_add(&crate::debug::fsw::WALK_PRE_NS, pc_pre);
     let pc_loop = crate::debug::fsw::pc_now();
@@ -2707,10 +2705,9 @@ pub fn path_lookup(pathname: &str, flags: u32) -> Result<VfsPath, i32> {
         // position from the owned Arc.
         if claim.is_none() {
             claim = Some(crate::fs::dentry::WalkClaim::acquire());
-            current_raw = current
-                .as_ref()
-                .expect("walk position dentry")
-                .as_ptr();
+            current_raw = Arc::as_ptr(
+                current.as_ref().expect("walk position dentry"),
+            );
         }
         let cl = claim.as_ref().unwrap();
         // SAFETY: current_raw is protected by the claim (see the dentry
@@ -2759,7 +2756,7 @@ pub fn path_lookup(pathname: &str, flags: u32) -> Result<VfsPath, i32> {
         // stray ".." can never walk out of the jail via the dentry tree.
         if *component == ".." {
             if let Some(ref root_d) = task_root_dentry {
-                if core::ptr::eq(current_raw, root_d.as_ptr()) {
+                if core::ptr::eq(current_raw, Arc::as_ptr(root_d)) {
                     continue; // at (task) root, stay
                 }
             }
@@ -2776,7 +2773,7 @@ pub fn path_lookup(pathname: &str, flags: u32) -> Result<VfsPath, i32> {
                 Some(p) => {
                     // Go to parent, then follow mount (for mount point traversal)
                     let landed = follow_mount(p);
-                    current_raw = landed.as_ptr();
+                    current_raw = Arc::as_ptr(&landed);
                     current = Some(landed);
                     // (gap-fs lane) landed dentry's inode not carried.
                     cur_ino = None;
@@ -2957,7 +2954,7 @@ pub fn path_lookup(pathname: &str, flags: u32) -> Result<VfsPath, i32> {
                                             && ops.lookup == Some(crate::fs::ext4::ext4_lookup)
                                         {
                                             let pgen = dir_inode.dir_mut_gen_load();
-                                            Dentry::memo_negative(&cur_now, component, pgen);
+                                            cur_now.memo_negative(component, pgen);
                                         }
                                     }
                                     if sbx_tracing {
@@ -2991,7 +2988,7 @@ pub fn path_lookup(pathname: &str, flags: u32) -> Result<VfsPath, i32> {
 
                     // Create new dentry and cache it
                     let name = String::from(*component);
-                    let d = DArc::new(Dentry::new(name.clone()));
+                    let d = Arc::new(Dentry::new(name.clone()));
                     d.set_inode(child_inode.clone());
                     d.set_parent(cur_now.clone());
                     cur_now.add_child(name.clone(), d.clone());
@@ -3026,13 +3023,13 @@ pub fn path_lookup(pathname: &str, flags: u32) -> Result<VfsPath, i32> {
                     if is_last && (flags & LOOKUP_NOFOLLOW) != 0 {
                         // Don't follow symlink on the final component
                     } else {
-                        let pre_ptr = current.as_ref().unwrap().as_ptr() as usize;
+                        let pre_ptr = Arc::as_ptr(current.as_ref().unwrap()) as usize;
                         let hint = if hopped { None } else { Some(&child_inode) };
                         let landed =
                             follow_symlink_hinted(current.clone().unwrap(), hint, &mut symlink_depth)?;
                         // A symlink follow landed elsewhere: its inode was
                         // not fetched (perf-path carried-inode discipline).
-                        if landed.as_ptr() as usize != pre_ptr {
+                        if Arc::as_ptr(&landed) as usize != pre_ptr {
                             // landed elsewhere — carried inode invalid
                         }
                         current = Some(landed);
@@ -3106,13 +3103,13 @@ pub fn path_lookup(pathname: &str, flags: u32) -> Result<VfsPath, i32> {
         // INV-VFS-WALK-3: the child's inode is owned here too — the
         // gen revalidation swaps the owned Arc in place, and the raw
         // mirror is gone from this loop entirely.
-        let mut child_ino: Option<IArc> = c.get_inode();
+        let mut child_ino: Option<alloc::sync::Arc<crate::fs::inode::Inode>> = c.get_inode();
         let gen_now = crate::fs::inode::icache_regen();
         if c.get_inode_gen() != gen_now {
             if let Some(ref cached) = child_ino {
                 if let Some(fresh) = crate::fs::inode::icache_lookup(cached.ino, cached.fs_id) {
-                    if !IArc::ptr_eq(&fresh, cached) {
-                        c.set_inode(IArc::clone(&fresh));
+                    if !Arc::ptr_eq(&fresh, cached) {
+                        c.set_inode(alloc::sync::Arc::clone(&fresh));
                         child_ino = Some(fresh);
                     }
                 }
@@ -3140,7 +3137,7 @@ pub fn path_lookup(pathname: &str, flags: u32) -> Result<VfsPath, i32> {
             // SAFETY: child_raw protected by the claim (see above).
             let child_arc = crate::fs::dentry::dentry_arc_from_raw(child_raw);
             let landed = follow_mount(child_arc);
-            current_raw = landed.as_ptr();
+            current_raw = Arc::as_ptr(&landed);
             current = Some(landed);
             cur_ino = None;
         } else {
@@ -3193,14 +3190,14 @@ pub fn path_lookup(pathname: &str, flags: u32) -> Result<VfsPath, i32> {
                 },
             };
             let d_arc = match current.take() {
-                Some(a) if a.as_ptr() == current_raw => a,
+                Some(a) if Arc::as_ptr(&a) == current_raw => a,
                 // SAFETY: current_raw protected by the claim (still held —
                 // dropped below, after this increment).
                 _ => crate::fs::dentry::dentry_arc_from_raw(current_raw),
             };
             cur_ino = None;
             drop(claim.take());
-            let pre_ptr = d_arc.as_ptr() as usize;
+            let pre_ptr = Arc::as_ptr(&d_arc) as usize;
             let landed =
                 follow_symlink_hinted(d_arc, Some(&inode_arc), &mut symlink_depth)?;
             // Symlink follow landed elsewhere: drop the carried inode
@@ -3219,10 +3216,9 @@ pub fn path_lookup(pathname: &str, flags: u32) -> Result<VfsPath, i32> {
     // component (symlink follow); re-acquire for the tail reads.
     if claim.is_none() {
         claim = Some(crate::fs::dentry::WalkClaim::acquire());
-        current_raw = current
-            .as_ref()
-            .expect("walk position dentry")
-            .as_ptr();
+        current_raw = Arc::as_ptr(
+            current.as_ref().expect("walk position dentry"),
+        );
     }
     let cl = claim.as_ref().unwrap();
     // SAFETY: protected by the claim (see the protocol).
@@ -3253,8 +3249,8 @@ pub fn path_lookup(pathname: &str, flags: u32) -> Result<VfsPath, i32> {
             }
         },
     };
-    let dentry: DArc = match current.take() {
-        Some(a) if a.as_ptr() == current_raw => a,
+    let dentry: Arc<Dentry> = match current.take() {
+        Some(a) if Arc::as_ptr(&a) == current_raw => a,
         // SAFETY: protected by the claim.
         _ => crate::fs::dentry::dentry_arc_from_raw(current_raw),
     };
@@ -3296,15 +3292,15 @@ pub fn path_lookup(pathname: &str, flags: u32) -> Result<VfsPath, i32> {
 /// main walk re-enters its own loop for the original tail after the
 /// symlink lands) — it only travelled down the recursion.
 fn follow_symlink_hinted(
-    dentry: DArc,
-    inode_hint: Option<&IArc>,
+    dentry: alloc::sync::Arc<Dentry>,
+    inode_hint: Option<&alloc::sync::Arc<crate::fs::inode::Inode>>,
     depth: &mut usize,
-) -> Result<DArc, i32> {
+) -> Result<alloc::sync::Arc<Dentry>, i32> {
     // Loop-invariant anchors, resolved once: the VFS root and the task's
     // root dentry (absolute symlink base + the ".." clamp anchor).
     let vfs_root = VFS_STATE.lock().root_dentry.clone()
         .ok_or(errno::Errno::NoSuchFileOrDirectory.as_neg_i32())?;
-    let task_root_dentry: DArc = {
+    let task_root_dentry: Arc<Dentry> = {
         let root = get_process_root();
         if root == "/" {
             vfs_root.clone()
@@ -3315,8 +3311,8 @@ fn follow_symlink_hinted(
     };
 
     let mut current = dentry;
-    let mut hint: Option<IArc> =
-        inode_hint.map(|a| IArc::clone(a));
+    let mut hint: Option<alloc::sync::Arc<crate::fs::inode::Inode>> =
+        inode_hint.map(|a| alloc::sync::Arc::clone(a));
 
     loop {
         // Fast path: symlink test through a borrow — no Arc clone on the
@@ -3332,7 +3328,7 @@ fn follow_symlink_hinted(
             return Ok(current);
         }
         // Slow path (symlink): materialize the owned Arc.
-        let inode_owned: IArc = match hint.take() {
+        let inode_owned: alloc::sync::Arc<crate::fs::inode::Inode> = match hint.take() {
             Some(a) => a,
             None => match current.get_inode() {
                 Some(i) => i,
@@ -3479,7 +3475,7 @@ fn follow_symlink_hinted(
             if *component == ".." {
                 // Clamp at the task root (chroot) — an absolute symlink like
                 // "/../../etc" must not climb out of the jail.
-                if DArc::ptr_eq(&walk, &task_root_dentry) {
+                if Arc::ptr_eq(&walk, &task_root_dentry) {
                     continue;
                 }
                 let parent_opt = walk.parent.lock().clone();
@@ -3505,7 +3501,7 @@ fn follow_symlink_hinted(
                     // walk of every cached component.
                     if let Some(ref cached_inode) = c.get_inode() {
                         if let Some(fresh) = crate::fs::inode::icache_lookup(cached_inode.ino, cached_inode.fs_id) {
-                            if !IArc::ptr_eq(&fresh, cached_inode) {
+                            if !alloc::sync::Arc::ptr_eq(&fresh, cached_inode) {
                                 c.set_inode(fresh);
                             }
                         }
@@ -3542,7 +3538,7 @@ fn follow_symlink_hinted(
                         )
                         .map_err(|e| e.as_neg_i32())?;
                     let name = String::from(*component);
-                    let d = DArc::new(Dentry::new(name.clone()));
+                    let d = alloc::sync::Arc::new(Dentry::new(name.clone()));
                     d.set_inode(child_inode.clone());
                     d.set_parent(walk.clone());
                     walk.add_child(name.clone(), d.clone());
@@ -3718,14 +3714,14 @@ fn check_sticky(parent_inode: &Inode, target_inode: Option<&Inode>) -> Result<()
 use crate::fs::inotify::inotify_events as ino;
 
 /// Parent inode of a dentry (for directory-watch name events).
-fn dentry_parent_inode(d: &Dentry) -> Option<IArc> {
+fn dentry_parent_inode(d: &Dentry) -> Option<Arc<Inode>> {
     d.parent.lock().clone().and_then(|p| p.get_inode())
 }
 
 /// Notify a change on `inode`, also reaching watches on the parent
 /// directory of `dentry` with the entry `name`.
 fn notify_about(
-    dentry: Option<&DArc>,
+    dentry: Option<&Arc<Dentry>>,
     inode: Option<&Inode>,
     mask: u32,
     name: Option<&[u8]>,
@@ -3955,7 +3951,7 @@ pub fn vfs_mkdir(pathname: &str, mode: u32) -> Result<(), i32> {
     // Invalidate negative dentry and cache the new one
     if let Some(ref parent_dentry) = parent_vpath.dentry {
         parent_dentry.remove_child(&name);
-        let d = DArc::new(Dentry::new(name.clone()));
+        let d = Arc::new(Dentry::new(name.clone()));
         d.set_inode(new_inode.clone());
         d.set_parent(parent_dentry.clone());
         parent_dentry.add_child(name.clone(), d);
@@ -4091,7 +4087,7 @@ pub fn vfs_symlink(pathname: &str, target: &str) -> Result<(), i32> {
         // Invalidate negative dentry and cache the new one
         if let Some(ref parent_dentry) = parent_vpath.dentry {
             parent_dentry.remove_child(&name);
-            let d = DArc::new(Dentry::new(name.clone()));
+            let d = Arc::new(Dentry::new(name.clone()));
             d.set_inode(new_inode);
             d.set_parent(parent_dentry.clone());
             parent_dentry.add_child(name.clone(), d);
@@ -4567,7 +4563,7 @@ fn vfs_rename_locked(oldpath: &str, newpath: &str) -> Result<(), i32> {
     // links referring to the same file, rename() does nothing and returns
     // success" — rename13).
     if let Some(ref ri) = replaced_inode {
-        if IArc::ptr_eq(&ri, &src_inode) {
+        if Arc::ptr_eq(&ri, &src_inode) {
             return Ok(());
         }
     }
@@ -4594,13 +4590,13 @@ fn vfs_rename_locked(oldpath: &str, newpath: &str) -> Result<(), i32> {
         if src_inode.mode.is_directory() {
             // Renaming a dir to the same place is a no-op.
             if let (Some(ref old_d), Some(ref new_d)) = (&old_parent_vpath.dentry, &new_parent_vpath.dentry) {
-                if DArc::ptr_eq(old_d, new_d) && old_name == new_name {
+                if Arc::ptr_eq(old_d, new_d) && old_name == new_name {
                     return Ok(());
                 }
             }
             let new_parent_ino = new_parent.ino;
             if new_parent_ino == src_inode.ino
-                || is_ancestor_of(IArc::clone(new_parent), src_inode.ino)
+                || is_ancestor_of(Arc::clone(new_parent), src_inode.ino)
             {
                 return Err(errno::Errno::InvalidArgument.as_neg_i32());
             }
@@ -4699,7 +4695,7 @@ fn vfs_rename_locked(oldpath: &str, newpath: &str) -> Result<(), i32> {
 
 /// Walk the ".." chain of `dir` and report whether `candidate_ino` is an
 /// ancestor of `dir` (bounded to 64 hops to survive corrupt trees).
-fn is_ancestor_of(start: IArc, candidate_ino: u64) -> bool {
+fn is_ancestor_of(start: Arc<Inode>, candidate_ino: u64) -> bool {
     let mut current = start;
     let mut guard_count = 0;
     while guard_count < 64 {
@@ -4771,7 +4767,7 @@ pub fn vfs_rename_exchange(oldpath: &str, newpath: &str) -> Result<(), i32> {
     // ".." cycle — reject like plain rename does.
     if let (Some(ref oi), Some(ref ni)) = (&old_vpath.inode, &new_vpath.inode) {
         if oi.mode.is_directory() || ni.mode.is_directory() {
-            if is_ancestor_of(IArc::clone(oi), ni.ino) || is_ancestor_of(IArc::clone(ni), oi.ino) {
+            if is_ancestor_of(Arc::clone(oi), ni.ino) || is_ancestor_of(Arc::clone(ni), oi.ino) {
                 return Err(errno::Errno::InvalidArgument.as_neg_i32());
             }
         }
@@ -5093,7 +5089,7 @@ pub fn vfs_ftruncate(fd: usize, new_size: i64) -> Result<(), i32> {
     }
 
     // Get inode from file
-    // SAFETY: file.inode is an UnsafeCell<Option<IArc>>; accessing under current task's fd table lock
+    // SAFETY: file.inode is an UnsafeCell<Option<Arc<Inode>>>; accessing under current task's fd table lock
     let inode_opt = file.get_inode();
     // Sockets and other inode-less files: the fd is valid but the target
     // is not a regular file — EINVAL, not EBADF (LTP ftruncate03 sock_fd).
@@ -5234,7 +5230,7 @@ fn prepare_create_mode(dir_mode_bits: u32, dir_gid: u32, mode: u32) -> u32 {
 /// the per-filesystem create callbacks initialize gid from the caller's
 /// fsgid. Mode and gid come from the parent's getattr (a chown'd cached
 /// VFS inode keeps its instantiation-time gid — see the vfs_mkdir note).
-fn inherit_setgid_dir_gid(parent_inode: &IArc, new_inode: &IArc) {
+fn inherit_setgid_dir_gid(parent_inode: &Arc<Inode>, new_inode: &Arc<Inode>) {
     let (parent_mode_bits, parent_gid) = {
         let mut st = crate::fs::Stat::default();
         if parent_inode.op_getattr(&mut st) == 0 {
@@ -5501,7 +5497,7 @@ pub fn file_open(filename: &str, flags: u32, mode: u32) -> Result<usize, i32> {
                 // only fstat/fchdir-ish/readlinkat(fd,"") use it).
                 if flags & FileFlags::O_PATH != 0 && inode.mode.is_symlink() {
                     let file = Arc::new(File::new(FileFlags::new(flags)));
-                    file.set_inode(IArc::clone(&inode));
+                    file.set_inode(Arc::clone(&inode));
                     if let Some(d) = vpath.dentry.clone() {
                         file.set_dentry(d);
                     }
@@ -5598,8 +5594,8 @@ pub fn file_open(filename: &str, flags: u32, mode: u32) -> Result<usize, i32> {
                 if let Some(ref parent_dentry) = parent_vpath.dentry {
                     let name = String::from(child_name.as_str());
                     parent_dentry.remove_child(&name);
-                    let d = DArc::new(Dentry::new(name.clone()));
-                    d.set_inode(IArc::clone(&new_inode));
+                    let d = Arc::new(Dentry::new(name.clone()));
+                    d.set_inode(Arc::clone(&new_inode));
                     d.set_parent(parent_dentry.clone());
                     parent_dentry.add_child(name, d.clone());
                     new_d = Some(d);
@@ -5743,7 +5739,7 @@ pub fn file_open(filename: &str, flags: u32, mode: u32) -> Result<usize, i32> {
         // systemd-timesyncd, systemd-resolved on Ubuntu 24.04).
         if flags & FileFlags::O_PATH != 0 {
             let file = Arc::new(File::new(FileFlags::new(flags)));
-            file.set_inode(IArc::clone(&inode));
+            file.set_inode(Arc::clone(&inode));
             if let Some(d) = opened_dentry.clone() {
                 file.set_dentry(d);
             }
@@ -5761,7 +5757,7 @@ pub fn file_open(filename: &str, flags: u32, mode: u32) -> Result<usize, i32> {
         if inode.mode.is_fifo() {
             let peer = crate::fs::fifo::peer_for(inode.fs_id, inode.ino);
             let file = crate::fs::fifo::fifo_open_file(&peer, flags)?;
-            file.set_inode(IArc::clone(&inode));
+            file.set_inode(Arc::clone(&inode));
             if let Some(d) = opened_dentry {
                 file.set_dentry(d);
             }
@@ -5777,7 +5773,7 @@ pub fn file_open(filename: &str, flags: u32, mode: u32) -> Result<usize, i32> {
         // Create File object
         let file_flags = FileFlags::new(flags);
         let file = Arc::new(File::new(file_flags));
-        file.set_inode(IArc::clone(&inode));
+        file.set_inode(Arc::clone(&inode));
         // Track the dentry so /proc/self/fd and dirfd-relative lookups can
         // recover the path (fixes File.dentry never being set).
         if let Some(d) = opened_dentry {
@@ -5886,7 +5882,7 @@ pub fn open_file_arc_from_vpath(vpath: &VfsPath) -> Option<alloc::sync::Arc<File
     let file = alloc::sync::Arc::new(File::new(FileFlags::new(
         FileFlags::O_RDONLY,
     )));
-    file.set_inode(IArc::clone(inode));
+    file.set_inode(alloc::sync::Arc::clone(inode));
     if let Some(d) = vpath.dentry.clone() {
         file.set_dentry(d);
     }
@@ -6870,7 +6866,7 @@ pub fn file_opendir(pathname: &str, flags: u32) -> Result<usize, i32> {
 
     let file_flags = FileFlags::new(flags);
     let file = Arc::new(File::new(file_flags));
-    file.set_inode(IArc::clone(&inode));
+    file.set_inode(Arc::clone(&inode));
     // Track the dentry (path recovery for /proc/self/fd, dirfd lookups)
     if let Some(ref d) = vpath.dentry {
         file.set_dentry(d.clone());
@@ -7024,7 +7020,7 @@ pub fn file_getdents64(fd: usize, buf: &mut [u8], count: usize) -> Result<usize,
         } else {
             None
         };
-        let inode_id = inode.as_ptr() as usize;
+        let inode_id = Arc::as_ptr(inode) as usize;
 
         // Hit path: one lock, one Arc clone — no allocation, no readdir.
         let mut cache_hit: Option<alloc::sync::Arc<crate::fs::file::DirentCacheSnapshot>> = None;
@@ -7032,7 +7028,7 @@ pub fn file_getdents64(fd: usize, buf: &mut [u8], count: usize) -> Result<usize,
             let guard = file.dirent_cache.lock();
             if let Some(snap) = guard.as_ref() {
                 if snap.inode_id == inode_id && snap.epoch == epoch {
-                    cache_hit = Some(snap.clone());
+                    cache_hit = Some(alloc::sync::Arc::clone(snap));
                 }
             }
         }
@@ -7586,7 +7582,7 @@ pub fn open_procfs_dir(pid: u64, flags: u32) -> Result<usize, i32> {
     inode.private_data = Some(pid as *mut u8);
 
     let file = alloc::sync::Arc::new(File::new(FileFlags::new(flags)));
-    crate::fs::edges::file_inode_install(&file, IArc::new(inode));
+    crate::fs::edges::file_inode_install(&file, alloc::sync::Arc::new(inode));
 
     get_file_fd_install(file).ok_or(errno::Errno::TooManyOpenFiles.as_neg_i32())
 }

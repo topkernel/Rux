@@ -16,7 +16,6 @@
 // named `edges` so every existing call site stays stable.
 #[path = "unsafe.rs"]
 pub mod edges;
-pub mod deferred_arc;
 pub mod semaphore;
 pub mod condvar;
 pub mod futex;

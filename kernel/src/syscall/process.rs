@@ -3928,7 +3928,7 @@ pub fn sys_kcmp(args: SyscallArgs) -> i64 {
             let f2 = t2.fdtable_arc().and_then(|ft| ft.get_file(idx2));
             match (f1, f2) {
                 (Some(a), Some(b)) => {
-                    let (pa, pb) = (alloc::sync::Arc::as_ptr(&a) as usize, alloc::sync::Arc::as_ptr(&b) as usize);
+                    let (pa, pb) = (Arc::as_ptr(&a) as usize, Arc::as_ptr(&b) as usize);
                     drop(a);
                     drop(b);
                     cmp_usize(pa, pb)
@@ -3939,28 +3939,28 @@ pub fn sys_kcmp(args: SyscallArgs) -> i64 {
         KCMP_VM => {
             let (a, b) = (t1.address_space_arc(), t2.address_space_arc());
             match (a, b) {
-                (Some(x), Some(y)) => cmp_usize(alloc::sync::Arc::as_ptr(&x) as usize, alloc::sync::Arc::as_ptr(&y) as usize),
+                (Some(x), Some(y)) => cmp_usize(Arc::as_ptr(&x) as usize, Arc::as_ptr(&y) as usize),
                 _ => 0, // both absent (kernel thread): Linux NULL==NULL
             }
         }
         KCMP_FILES => {
             let (a, b) = (t1.fdtable_arc(), t2.fdtable_arc());
             match (a, b) {
-                (Some(x), Some(y)) => cmp_usize(alloc::sync::Arc::as_ptr(&x) as usize, alloc::sync::Arc::as_ptr(&y) as usize),
+                (Some(x), Some(y)) => cmp_usize(Arc::as_ptr(&x) as usize, Arc::as_ptr(&y) as usize),
                 _ => 0,
             }
         }
         KCMP_FS => {
             let (a, b) = (t1.fs_arc(), t2.fs_arc());
             match (a, b) {
-                (Some(x), Some(y)) => cmp_usize(alloc::sync::Arc::as_ptr(&x) as usize, alloc::sync::Arc::as_ptr(&y) as usize),
+                (Some(x), Some(y)) => cmp_usize(Arc::as_ptr(&x) as usize, Arc::as_ptr(&y) as usize),
                 _ => 0,
             }
         }
         KCMP_SIGHAND => {
             let (a, b) = (t1.signal_arc(), t2.signal_arc());
             match (a, b) {
-                (Some(x), Some(y)) => cmp_usize(alloc::sync::Arc::as_ptr(&x) as usize, alloc::sync::Arc::as_ptr(&y) as usize),
+                (Some(x), Some(y)) => cmp_usize(Arc::as_ptr(&x) as usize, Arc::as_ptr(&y) as usize),
                 _ => 0,
             }
         }
