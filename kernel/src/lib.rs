@@ -1396,8 +1396,14 @@ static HEAP_SLAB_END_EFF: core::sync::atomic::AtomicUsize =
 // unclaimed gap that the vmemmap backing search grabs — the documented
 // vmemmap-gap corruption family; first block read then faults).
 const KERNEL_HEAP_PHYS: usize = 0x8220_0000;
+// x86_64: 4 GiB physical — ABOVE the q35 max-ram-below-4g=2G split.
+// The old 1 GiB base sat inside the [0, 2G) low region, capping the
+// heap at ~992 MiB (region end minus slab/user zones); the OH service
+// storm's page cache exhausted exactly that (ALLOCTHROW free=0K,
+// 2026-12-11). The OH VM boots with 8 GiB: [4G, 8G) is one contiguous
+// 4 GiB run with no hole.
 #[cfg(feature = "x86_64")]
-const KERNEL_HEAP_PHYS: usize = 0x4000_0000;
+const KERNEL_HEAP_PHYS: usize = 0x1_0000_0000;
 // aarch64: kernel window is [0x4008_0000, 0x4280_0000) (32MB; the
 // aarch64 linker.ld ASSERTs the image fits). Heap follows the window.
 #[cfg(feature = "aarch64")]

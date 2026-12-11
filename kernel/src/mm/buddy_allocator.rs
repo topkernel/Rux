@@ -69,8 +69,13 @@ const MAX_ORDER: usize = crate::config::BUDDY_MAX_ORDER;
 const KERNEL_HEAP_PHYS: usize = 0x8220_0000;
 #[cfg(feature = "riscv64")]
 const VA_PA_OFFSET: usize = 0xffffffd600000000 - 0x80000000;
+// x86_64: 4 GiB physical — ABOVE the [3G, 4G) PCI hole. The old 1 GiB
+// base capped the heap at [1G, 3G) ≈ 1.9 GiB minus slab/user zones
+// (≈976 MiB observed), and the OH service storm's page cache exhausted
+// that (ALLOCTHROW free=0K, 2026-12-11). The OH VM boots with 8 GiB:
+// [4G, 8G) is one contiguous 4 GiB run with no hole.
 #[cfg(feature = "x86_64")]
-const KERNEL_HEAP_PHYS: usize = 0x4000_0000;
+const KERNEL_HEAP_PHYS: usize = 0x1_0000_0000;
 #[cfg(feature = "x86_64")]
 const VA_PA_OFFSET: usize = 0xffff_8880_0000_0000;
 // aarch64: heap follows the 32MB kernel window (see memory_layout.rs)
