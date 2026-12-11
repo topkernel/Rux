@@ -383,6 +383,18 @@ pub fn switch_to_kernel_root_on_exit() {
         }
     }
 }
+
+/// The exit-path futex-stack forensics shim (sync::futex's
+/// `apppark_rets_public`, still an unsafe fn on the futex side).
+///
+/// INV-PROC-APPPARK-1: `t` is the current, still-live dying task (the
+/// futex walker reads its user stack, intact at do_exit time) — the
+/// contract the callee's doc states.
+pub fn apppark_rets(t: &Task) {
+    // SAFETY: INV-PROC-APPPARK-1 — cur is the running dying task.
+    unsafe { crate::sync::futex::apppark_rets_public(t) }
+}
+
 // ---- kernel-stack cache slot ops -------------------------------------
 // The stack cache stores its free list INSIDE the dead stacks (the
 // bottom word region is unused by the growing-down stack); these edges

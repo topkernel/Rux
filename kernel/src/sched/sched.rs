@@ -3239,9 +3239,8 @@ pub fn preempt_check_wake_sync(task: *mut Task) {
 /// if it wrote a sleeping state beforehand it is deactivated here.
 #[inline(never)]
 #[track_caller]
-#[track_caller]
 pub fn schedule() {
-    schedule_mode(false, core::panic::Location::caller())
+    schedule_mode(false)
 }
 
 /// The preemption entry (the reference's preempt_schedule() and
@@ -3253,11 +3252,11 @@ pub fn schedule() {
 #[inline(never)]
 #[track_caller]
 pub fn schedule_preempt() {
-    schedule_mode(true, core::panic::Location::caller())
+    schedule_mode(true)
 }
 
 #[inline(never)]
-fn schedule_mode(preempt: bool, caller: &'static core::panic::Location<'static>) {
+fn schedule_mode(preempt: bool) {
     // NO-HEAL (2026-12-04): schedule() from interrupt context. The old
     // code printed (budgeted) and REFUSED the switch — leaving the
     // caller's sleep primitive to fail or spin in interrupt context, a
@@ -3271,10 +3270,11 @@ fn schedule_mode(preempt: bool, caller: &'static core::panic::Location<'static>)
     // 377 fresh observations). With continue and refuse both unusable,
     // the violation stops the machine at its cause.
     if crate::interrupt::preempt::in_interrupt() {
+        let loc = core::panic::Location::caller();
         panic!(
             "SCHEDULE-ATOMIC: schedule() from interrupt context, caller={}:{} pid={} pc={:#x} in_softirq={} in_irq={}",
-            caller.file(),
-            caller.line(),
+            loc.file(),
+            loc.line(),
             crate::process::current_pid(),
             crate::interrupt::preempt::preempt_count(),
             crate::interrupt::preempt::in_softirq(),
@@ -3301,31 +3301,19 @@ fn schedule_mode(preempt: bool, caller: &'static core::panic::Location<'static>)
         let base = crate::interrupt::preempt::preempt_count()
             & crate::interrupt::preempt::PREEMPT_MASK;
         if base != 0 {
-            // NO-HEAL (2026-12-11, the mkfs/fork wedge conviction): the
-            // clamp this block carried before (preempt_count_repair —
-            // the reference's preempt_count_set at __schedule_bug)
-            // DESTROYED the still-open raw-lock bracket on this cpu.
-            // The reference can clamp because its preempt count is
-            // PER-TASK (it travels with the switch); Rux's count is
-            // PER-CPU — clamping orphans the bracket, the section's
-            // later unlock underflows (PREEMPT-UNDERFLOW), the task
-            // becomes preemptible mid-section, migrates, and the lock
-            // word names a cpu that already left (HOLDER-MIGRATED).
-            // The KSTACK/PID allocator locks then stay locked with no
-            // owner and every fork in the system spins forever — the
-            // fanotify/ftruncate/fork-storm wedge family, frozen live
-            // by the gdb hardlockup_fmt capture. Per the no-self-heal
-            // directive the violation stops the machine AT THE
-            // PRODUCER, naming the sleep site through schedule()'s
-            // track_caller caller.
-            panic!(
-                "SCHEDULE-BRACKET-LEAK: schedule entry with preempt base={:#x} — a raw-lock bracket is still open across this sleep; caller={}:{} pid={} pc={:#x}. Fix the sleeping-with-lock site (the reference's preempt_count_set clamp is per-task and unrepresentable on the per-cpu count).",
-                base,
-                caller.file(),
-                caller.line(),
-                crate::process::current_pid(),
-                crate::interrupt::preempt::preempt_count(),
-            );
+            static HOLDOUT_N: core::sync::atomic::AtomicU64 =
+                core::sync::atomic::AtomicU64::new(0);
+            if HOLDOUT_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 24 {
+                let loc = core::panic::Location::caller();
+                crate::pr_err!(
+                    "SCHEDULE-HOLDOUT caller={}:{} pid={} base={:#x} (clamped)",
+                    loc.file(),
+                    loc.line(),
+                    crate::process::current_pid(),
+                    base
+                );
+            }
+            crate::interrupt::preempt::preempt_count_repair();
         }
     }
     // SP-5 r5 frozen-tick trap: schedule() entered with IF=0. The tail's

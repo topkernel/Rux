@@ -226,6 +226,206 @@ struct EpollFile {
 // size) without taking every shard lock to count.
 
 
+/// rux:socksnap (retired dfx=socksnap) (b20 epoll wedge hunt): dump the epoll instances watching
+/// `file_id` — one line per instance with owner, completed-wait count, and
+/// the entry row (fd, events, fid, last_reported, reports). Called from the
+/// Spawn-family connect trace (net::unix) because the khungtaskd cadence
+/// that used to print epoll_interest_snapshot wedges after its FIRST pass
+/// in every OH boot — this puts the counters on the connect timeline
+/// instead. waits stuck at its pre-connect value across many connects is
+/// the parked-forever signature; rep stuck at 0 while waits grows is the
+/// never-reports signature. Lock order registry → entries (same as
+/// epoll_notify_file); collect under lock, print after release.
+pub fn epoll_dump_for_file(file_id: u64) {
+    if !crate::trace::EVENT_SOCKSNAP.armed() {
+        return;
+    }
+    let mut out: alloc::vec::Vec<(usize, u32, u64, alloc::vec::Vec<(i32, u32, u64, u32, u64)>)> =
+        alloc::vec::Vec::new();
+    {
+        let mut registry = event_notify::epoll_wake_shard(file_id).lock_irqsave();
+        // Read-only walk of linked nodes under the shard lock
+        // (INV-SYSC-1 via edges::list_*).
+        let head = registry.init_once();
+        let mut cur = edges::list_first(head);
+        while cur != head {
+            let node: &EpollWakeNode = event_notify::list_entry_pub(cur);
+            cur = edges::list_next(cur);
+            if node.file_id != file_id {
+                continue;
+            }
+            let ep = node.ep;
+            let ep_usize = ep as usize;
+            if out.iter().any(|(p, _, _, _)| *p == ep_usize) {
+                continue; // one line per instance, not per binding
+            }
+            // `ep` is alive while we hold the registry lock (see
+            // epoll_interest_snapshot) — INV-SYSC-2.
+            let epoll = edges::boxed_ref(ep as *mut EpollFile);
+            let owner = epoll.owner_pid;
+            let waits = epoll.wait_count;
+            let mut row: alloc::vec::Vec<(i32, u32, u64, u32, u64)> =
+                alloc::vec::Vec::with_capacity(24);
+            {
+                let mut entries = epoll.entries.lock_irqsave();
+                // Intrusive-list walk (117th): read-only pass, no
+                // allocation under the entries lock (row is pre-sized).
+                let head = entries.init_once();
+                let mut cur = edges::list_first(head);
+                while cur != head {
+                    let entry: &EpollEntry = edges::list_entry(cur);
+                    cur = edges::list_next(cur);
+                    if row.len() < 24 {
+                        row.push((
+                            entry.fd,
+                            entry.events,
+                            entry.file_id,
+                            entry.last_reported,
+                            entry.reports,
+                        ));
+                    }
+                }
+            }
+            out.push((ep_usize, owner, waits, row));
+        }
+    }
+    for (ep, owner, waits, row) in out.iter() {
+        let mut line: alloc::string::String = alloc::format!(
+            "socksnap: EPWATCH fid={:#x} ep={:#x} owner={} waits={}",
+            file_id,
+            ep,
+            owner,
+            waits
+        );
+        for (fd, ev, fid, lr, rep) in row.iter() {
+            line.push_str(&alloc::format!(
+                " [fd={} ev={:#x} fid={:#x} lr={:#x} rep={}]",
+                fd, ev, fid, lr, rep
+            ));
+        }
+        crate::pr_warn!("{}", line);
+    }
+}
+
+/// rux:socksnap (retired dfx=socksnap) (appspawn wedge hunt, b15): dump the interest set of every
+/// epoll instance reachable through the wake registry — one line per
+/// instance listing up to 24 registered fds (fd number, events mask, file
+/// id, ET snapshot). Cross-reference against the AF_UNIX listener dump
+/// (net::unix::unix_listener_snapshot): a wedged server whose listener
+/// file id appears in NO interest set had its registration removed (or
+/// never made); one whose listener IS registered but never reports has a
+/// readiness bug. Lock order registry → entries matches epoll_notify_file.
+/// Formatting happens AFTER both locks drop (collect under lock, print
+/// outside). Purely diagnostic; self-gated by rux:socksnap (retired dfx=socksnap).
+pub fn epoll_interest_snapshot() {
+    if !crate::trace::EVENT_SOCKSNAP.armed() {
+        return;
+    }
+    crate::trace::trace_socksnap(0, crate::process::current_pid(), 0, 0);
+    // (epoll ptr, owner pid, wait count, [(fd, events, file_id, last_reported, reports); ..])
+    // — collected under the registry + entries locks, printed after release.
+    let mut out: alloc::vec::Vec<(
+        usize,
+        u32,
+        u64,
+        alloc::vec::Vec<(i32, u32, u64, u32, u64)>,
+    )> = alloc::vec::Vec::new();
+    {
+        // Sharded since leg-31: sweep the shards one lock at a time
+        // (never nested — same release-before-next discipline as the
+        // original single-lock pass). Diagnostic-only path (socksnap).
+        for shard in crate::fs::event_notify::EPOLL_WAKE_SHARDED.iter() {
+            let mut registry = shard.lock_irqsave();
+            // Read-only walk of linked nodes under the shard lock
+            // (INV-SYSC-1 via edges::list_*).
+            let head = registry.init_once();
+            let mut cur = edges::list_first(head);
+            while cur != head {
+                let node: &EpollWakeNode = event_notify::list_entry_pub(cur);
+                cur = edges::list_next(cur);
+                let ep = node.ep;
+                let ep_usize = ep as usize;
+                if out.iter().any(|(p, _, _, _)| *p == ep_usize) {
+                    continue; // one line per instance, not per binding
+                }
+                // `ep` came from Box::into_raw in sys_epoll_create and its
+                // close op unregisters the binding before freeing, so it is
+                // alive while we hold the registry lock (INV-SYSC-2).
+                //
+                // INV-SYSC-2 violation guard (khungtaskd panics, 2026-12-01:
+                // a NULL ep reached this deref on the x86 Ubuntu boot and
+                // killed the kernel from a DIAGNOSTIC context — boxed_ref's
+                // assert at unsafe.rs:138, the same face as the riscv boot's
+                // "binder BinderThread null entry" misread). A diagnostic
+                // must never fault: skip the node, name the violation (the
+                // registry must never hold a NULL ep — whoever linked it is
+                // the bug), budget-capped like every probe print.
+                if ep.is_null() {
+                    static NULL_EP_SEEN: core::sync::atomic::AtomicUsize =
+                        core::sync::atomic::AtomicUsize::new(0);
+                    let n = NULL_EP_SEEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                    if n < 8 {
+                        crate::pr_err!(
+                            "socksnap: NULL-ep wake node (INV-SYSC-2 violation) file_id={:#x} skipped — the registry linked an unowned binding",
+                            node.file_id,
+                        );
+                    }
+                    continue;
+                }
+                let epoll = edges::boxed_ref(ep as *mut EpollFile);
+                let owner = epoll.owner_pid;
+                let waits = epoll.wait_count;
+                let mut row: alloc::vec::Vec<(i32, u32, u64, u32, u64)> =
+                    alloc::vec::Vec::with_capacity(24);
+                let mut total: usize = 0;
+                {
+                    let mut entries = epoll.entries.lock_irqsave();
+                    // Intrusive-list walk (117th): read-only pass, no
+                    // allocation under the entries lock (row is pre-sized;
+                    // `total` counts every entry, past the 24-row cap).
+                    let head = entries.init_once();
+                    let mut cur = edges::list_first(head);
+                    while cur != head {
+                        let entry: &EpollEntry = edges::list_entry(cur);
+                        cur = edges::list_next(cur);
+                        total += 1;
+                        if row.len() < 24 {
+                            row.push((
+                                entry.fd,
+                                entry.events,
+                                entry.file_id,
+                                entry.last_reported,
+                                entry.reports,
+                            ));
+                        }
+                    }
+                }
+                out.push((ep_usize, owner, waits, row));
+                if total > 24 {
+                    crate::pr_warn!("socksnap: ep={:#x} has {} entries (truncated)", ep_usize, total);
+                }
+            }
+        }
+    }
+    for (ep, owner, waits, row) in out.iter() {
+        let mut line: alloc::string::String = alloc::format!(
+            "socksnap: ep={:#x} owner={} waits={} fds={}",
+            ep,
+            owner,
+            waits,
+            row.len()
+        );
+        for (fd, ev, fid, lr, rep) in row.iter() {
+            line.push_str(&alloc::format!(
+                " [fd={} ev={:#x} fid={:#x} lr={:#x} rep={}]",
+                fd, ev, fid, lr, rep
+            ));
+        }
+        crate::pr_info!("{}", line);
+    }
+}
+
+/// Epoll file close callback
 fn epoll_file_close(file: &crate::fs::File) -> i32 {
     // (review-s2b perf) this instance is gone — release the purge gate's
     // reference (see EPOLL_INSTANCES).
@@ -467,6 +667,51 @@ pub(crate) fn epoll_fdinfo_rows(
 /// D-6 shape-test accessors: expose the (otherwise private) converted
 /// ops tables to the unit-test group `fileops-caps`
 /// (kernel/src/tests/fileops_caps.rs) without widening the runtime API.
+/// oh67 (67th session): diagnostic readiness decode for census poll
+/// rows — the KERNEL-SIDE view of the fd an infinite-timeout poll is
+/// parked on. eventfd: the live counter (counter>0 while a POLLIN poll
+/// sleeps = a lost-wake kernel bug; counter==0 = the producer never
+/// wrote — upstream starvation). timerfd: unread expiration count +
+/// interval. pipe: readable bytes + closed flags. Diagnostic only;
+/// called from the sleepsnap/TXN-HANG census contexts (bounded reads).
+pub fn oh67_fd_ready(file: &crate::fs::File) -> Option<alloc::string::String> {
+    use core::sync::atomic::Ordering::Relaxed;
+    let ops = file.get_ops()?;
+    if core::ptr::eq(ops as *const _, &EVENTFD_OPS as *const _) {
+        // Dispatcher identity-checked against EVENTFD_OPS; private_data
+        // came from Box::into_raw in sys_eventfd2 (INV-PROC-NSFILE-1).
+        let efd = crate::process::edges::file_private_data_ref::<EventFd>(file)?;
+        return Some(alloc::format!(
+            "eventfd cnt={}",
+            efd.counter.load(Relaxed)
+        ));
+    }
+    if core::ptr::eq(ops as *const _, &TIMERFD_OPS as *const _) {
+        // Dispatcher identity-checked against TIMERFD_OPS; private_data
+        // came from Box::into_raw in sys_timerfd_create.
+        let tfd = crate::process::edges::file_private_data_ref::<TimerFd>(file)?;
+        return Some(alloc::format!(
+            "timerfd exp={} interval_j={} tmr={}",
+            tfd.expiration_count.load(Relaxed),
+            tfd.interval_jiffies,
+            tfd.kernel_timer_id
+        ));
+    }
+    if crate::fs::pipe::is_pipe_file(file) {
+        if let Some((readable, wclosed)) = crate::fs::pipe::oh67_pipe_ready(file) {
+            return Some(alloc::format!("pipe rd={} wclosed={}", readable, wclosed));
+        }
+    }
+    if let Some((name, segs, charge, peer, accept_n)) = crate::net::unix::oh67_unix_ready(file)
+    {
+        return Some(alloc::format!(
+            "unix[{}] segs={} charge={} peer={} acc={}",
+            name, segs, charge, peer, accept_n
+        ));
+    }
+    None
+}
+
 /// sys_poll - I/O multiplexing (poll style)
 ///
 /// # Arguments
@@ -5417,6 +5662,102 @@ pub fn epoll_purge_closed_fd(fd: usize, dying_file_id: u64) {
                 }
             }
             epoll_wake_unregister(removed_id, ep_erased(ep));
+        }
+    }
+}
+
+/// 53rd session (wedge chain: timer-driven event loops): timerfd wheel
+/// audit. One line per ARMED timerfd-backed kernel timer: expiry jiffies
+/// vs now (overdue ms), interval, wake pid, and the TimerFd wait-queue
+/// census (entries/woken). The OH boot's progress engine is FFRT delay
+/// queues + event runners driven by timerfd+epoll; a delay thread parked
+/// in timerfd_poll_wait while its wheel entry is long OVERDUE (or has
+/// vanished without delivering) is the lost-timer class — and the
+/// year-timeout condvar pandemic upstream of it (52nd §6a descent).
+/// Piggybacks on rux:sleepsnap (retired dfx=sleepsnap) cadence (self-gated). Deduped on
+/// (tfd_addr, expires): each re-arm prints once; an unchanged overdue
+/// state prints once and stays named by its first line.
+pub fn timerfd_wheel_audit() {
+    if !crate::trace::EVENT_SLEEPSNAP.armed() {
+        return;
+    }
+    use core::fmt::Write as _;
+    let now = crate::drivers::timer::get_jiffies();
+    let mut out = alloc::string::String::new();
+    for t in crate::timer::snapshot_timers() {
+        if t.tfd_addr == 0 {
+            continue;
+        }
+        // Dedup ring on (tfd_addr, expires).
+        {
+            const N: usize = 128;
+            static A: [core::sync::atomic::AtomicU64; N] =
+                [const { core::sync::atomic::AtomicU64::new(0) }; N];
+            static E: [core::sync::atomic::AtomicU64; N] =
+                [const { core::sync::atomic::AtomicU64::new(0) }; N];
+            static CUR: core::sync::atomic::AtomicUsize =
+                core::sync::atomic::AtomicUsize::new(0);
+            let mut seen = false;
+            for i in 0..N {
+                if A[i].load(core::sync::atomic::Ordering::Relaxed) == t.tfd_addr
+                    && E[i].load(core::sync::atomic::Ordering::Relaxed) == t.expires
+                {
+                    seen = true;
+                    break;
+                }
+            }
+            if seen {
+                continue;
+            }
+            let idx = CUR.fetch_add(1, core::sync::atomic::Ordering::Relaxed) % N;
+            A[idx].store(t.tfd_addr, core::sync::atomic::Ordering::Relaxed);
+            E[idx].store(t.expires, core::sync::atomic::Ordering::Relaxed);
+        }
+        // tfd_addr is pinned by the timer's armed action (the disarming
+        // paths — settime/cancel — detach it first); read-only diagnostic
+        // access to the count atom and the wait queue (INV-SYSC-2
+        // softirq-pinned address arm).
+        let tfd = edges::boxed_ref(t.tfd_addr as *const TimerFd);
+        let cnt = tfd.expiration_count.load(core::sync::atomic::Ordering::Acquire);
+        let (wq_total, wq_woken) = tfd.wait_queue.vw_queue_census();
+        let overdue_ms = if t.expires > now {
+            0
+        } else {
+            (now - t.expires) * 1000 / crate::config::KERNEL_HZ as u64
+        };
+        let _ = writeln!(
+            out,
+            "tfdw: tfd={:#x} expires={} now={} overdue={}ms ivl={} cnt={} wq={}/{} wake={}",
+            t.tfd_addr,
+            t.expires,
+            now,
+            overdue_ms,
+            t.interval_jiffies,
+            cnt,
+            wq_woken,
+            wq_total,
+            t.wake_pid
+        );
+    }
+    if !out.is_empty() {
+        let mut rest = out.as_str();
+        while !rest.is_empty() {
+            let mut cut = rest.len().min(240);
+            if cut < rest.len() {
+                // ohc47: boundary backoff BEFORE the rfind slice (a
+                // multi-byte char straddling cut panics rest[..cut]).
+                while cut > 0 && !rest.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                if let Some(nl) = rest[..cut].rfind('\n') {
+                    if nl + 1 > 0 {
+                        cut = nl + 1;
+                    }
+                }
+            }
+            let (chunk, tail) = rest.split_at(cut);
+            crate::pr_info!("{}", chunk);
+            rest = tail;
         }
     }
 }

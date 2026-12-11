@@ -100,40 +100,6 @@ pub(crate) fn in_interrupt() -> bool {
 pub(crate) fn bad_area(regs: &mut PtRegs, _access_type: u32, fault_addr: VirtAddr) -> MmFaultResult {
     // User mode accessing invalid address
     if regs.user_mode() {
-        // The reference's show_signal_msg (arch/x86/mm/fault.c): an
-        // unhandled user segfault prints a rate-limited "segfault at"
-        // line naming task, fault address, ip, sp and the error code.
-        // Without it a dying userspace process leaves NO trace (the
-        // oom01 rc=139 conviction ran on a silent delivery). Rate limit
-        // 1/s like the reference's printk_ratelimit'd path.
-        {
-            static LAST_PRINT_J: core::sync::atomic::AtomicU64 =
-                core::sync::atomic::AtomicU64::new(0);
-            let now = crate::drivers::timer::get_jiffies();
-            let last = LAST_PRINT_J.load(core::sync::atomic::Ordering::Relaxed);
-            if now.saturating_sub(last) >= crate::config::KERNEL_HZ as u64
-                && LAST_PRINT_J
-                    .compare_exchange(
-                        last,
-                        now,
-                        core::sync::atomic::Ordering::Relaxed,
-                        core::sync::atomic::Ordering::Relaxed,
-                    )
-                    .is_ok()
-            {
-                crate::pr_warn!(
-                    "{}[{}]: segfault at {:x} ip {:x} sp {:x} error {}",
-                    crate::sched::current()
-                        .map(|t| t.comm_str())
-                        .unwrap_or(alloc::borrow::Cow::Borrowed("?")),
-                    crate::process::current_pid(),
-                    fault_addr.bits(),
-                    regs.rip,
-                    regs.rsp,
-                    1u64, // SEGV_MAPERR
-                );
-            }
-        }
         send_signal(11, 1, fault_addr.bits(), regs.rip, regs);  // SIGSEGV, SEGV_MAPERR = 1
         return MmFaultResult::Segfault;
     }

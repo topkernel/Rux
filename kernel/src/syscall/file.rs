@@ -416,6 +416,30 @@ fn sys_openat_impl(args: SyscallArgs) -> i64 {
             // (budget 8, bench-shaped tasks only).
             if let Some(t) = crate::sched::current() {
                 let comm = t.comm_str();
+                if alloc::string::ToString::to_string(&comm).starts_with("lat_") {
+                    static OPB_N: core::sync::atomic::AtomicUsize =
+                        core::sync::atomic::AtomicUsize::new(0);
+                    if OPB_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
+                        if let Some(ft) = t.try_fdtable() {
+                            if let Some(f) = ft.get_file_borrow(fd) {
+                                use crate::console::putchar_no_lock as oput;
+                                let mut s = alloc::string::String::new();
+                                use core::fmt::Write;
+                                let _ = write!(
+                                    s,
+                                    "OPEN-BASE pid={} fd={} file={:#x} flags={:#x}\n",
+                                    t.pid(),
+                                    fd,
+                                    f as *const _ as usize,
+                                    f.flags_bits()
+                                );
+                                for &c in s.as_bytes() {
+                                    oput(c);
+                                }
+                            }
+                        }
+                    }
+                }
             }
             fd as i64
         }

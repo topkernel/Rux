@@ -446,6 +446,64 @@ pub extern "C" fn syscall_handler(regs: &mut PtRegs) {
             }
         }
     }
+    // childhang lane: 1 Hz per-pid ALL-syscall census for the bench-era
+    // pids (rux:chbracket-gated) — distinguishes "spinning in kernel
+    // round-trips" (deltas ~1M/s) from "pure user-mode spin" (deltas 0).
+    {
+        static SC_PID: core::sync::atomic::AtomicU32 =
+            core::sync::atomic::AtomicU32::new(0);
+        static SC_N: core::sync::atomic::AtomicU64 =
+            core::sync::atomic::AtomicU64::new(0);
+        static SC_MARK: core::sync::atomic::AtomicU64 =
+            core::sync::atomic::AtomicU64::new(0);
+        static SC_LAST: core::sync::atomic::AtomicU64 =
+            core::sync::atomic::AtomicU64::new(0);
+        static SCP_N: core::sync::atomic::AtomicUsize =
+            core::sync::atomic::AtomicUsize::new(0);
+        let pid = crate::process::current_pid();
+        if (306..320).contains(&pid) {
+            if SC_PID.load(core::sync::atomic::Ordering::Relaxed) != pid {
+                SC_PID.store(pid, core::sync::atomic::Ordering::Relaxed);
+                SC_N.store(0, core::sync::atomic::Ordering::Relaxed);
+                // resume-hunt fix: the slot churn between the bench pids
+                // (parent select vs child write) left the previous pid's
+                // SC_LAST in place; the next boundary printed
+                // n - last with n reset to ~1 and last at the previous
+                // pid's multi-million total — a u64 subtract overflow
+                // that PANICKED the picking CPU mid-syscall (debug
+                // build) and produced a synthetic strand of the exact
+                // silent-child-hang shape (smoke1, j≈3259). Reset the
+                // whole window with the pid.
+                SC_LAST.store(0, core::sync::atomic::Ordering::Relaxed);
+                SC_MARK.store(0, core::sync::atomic::Ordering::Relaxed);
+            }
+            let n = SC_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
+            let j = crate::drivers::timer::get_jiffies();
+            let mark = SC_MARK.load(core::sync::atomic::Ordering::Relaxed);
+            if j >= mark + 100 {
+                if SC_MARK.swap(j, core::sync::atomic::Ordering::Relaxed) != 0
+                    && SCP_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 40
+                {
+                    let last = SC_LAST.swap(n, core::sync::atomic::Ordering::Relaxed);
+                    use crate::console::putchar_no_lock as scput;
+                    let mut s = alloc::string::String::new();
+                    use core::fmt::Write;
+                    let _ = write!(
+                        s,
+                        "SC pid={} j={} total={} delta={} nr={}\n",
+                        pid,
+                        j,
+                        n,
+                        n.wrapping_sub(last),
+                        syscall_get_nr(regs) as i64
+                    );
+                    for &c in s.as_bytes() {
+                        scput(c);
+                    }
+                }
+            }
+        }
+    }
     let sc_nr = syscall_get_nr(regs) as usize;
     let sc_t0 = crate::debug::syscost::enter();
     // The raw_syscalls:sys_enter / sys_exit tracepoints, recorded

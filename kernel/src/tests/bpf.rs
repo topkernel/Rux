@@ -798,17 +798,14 @@ fn perf_array_tests() {
     crate::perf::test_teardown_event(evptr);
 }
 
-/// The perf-output program: r6=ctx; r1=map; r2=0 (explicit cpu index 0 —
-/// the event is installed at slot 0 only, and F_CURRENT_CPU would index
-/// by the *running* cpu, making the test pass only when the suite task
-/// happens to run on cpu 0); r3=ctx (data); r4=52; call
-/// perf_event_output; r0=0; exit.
+/// The perf-output program: r6=ctx; r1=map; r2=BPF_F_CURRENT_CPU;
+/// r3=ctx (data); r4=52; call perf_event_output; r0=0; exit.
 fn perf_output_prog() -> Vec<Insn> {
     vec![
         i(U::BPF_ALU64 | U::BPF_MOV | U::BPF_X, 6, 1, 0, 0), // save ctx
         i(U::BPF_LD_IMM64_RAW, 1, U::BPF_PSEUDO_MAP_FD, 0, 0),
         i(0, 0, 0, 0, 0),
-        i(U::BPF_ALU | U::BPF_MOV | U::BPF_K, 2, 0, 0, 0), // flags: cpu index 0
+        i(U::BPF_ALU | U::BPF_MOV | U::BPF_K, 2, 0, 0, -1), // 32-bit: F_CURRENT_CPU
         i(U::BPF_ALU64 | U::BPF_MOV | U::BPF_X, 3, 6, 0, 0), // data = ctx
         i(U::BPF_ALU64 | U::BPF_MOV | U::BPF_K, 4, 0, 0, 52),
         i(U::BPF_JMP | U::BPF_CALL, 0, 0, 0, U::BPF_FUNC_PERF_EVENT_OUTPUT as i32),

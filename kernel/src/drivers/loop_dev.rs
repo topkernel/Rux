@@ -422,26 +422,10 @@ fn loop_request_fn(req: &mut Request) {
 /// held; the wrapper releases it on return.
 fn loop_request_fn_claimed(req: &mut Request, dev: &'static LoopDev, idx: usize) {
     let _io = dev.io_lock.guard();
-    // The backing FILE binding clones OUT under the raw lock — the lock
-    // only protects the Option (bind/unbind). It used to be held across
-    // the whole backing-file I/O below: the ext4 buffered write of a
-    // mkfs stream sleeps in IoCompletion::wait (the dirty-inode flush
-    // batch), so every loop0 write parked THIS cpu with a live preempt
-    // bracket; at schedule entry the bracket got clamped (the per-cpu
-    // count cannot carry it across a sleep), the paired unlock
-    // underflowed, and the holder migrated — the bracket-corruption
-    // wedge family (fanotify01-24 / ftruncate04+ / fallocate05/06,
-    // 12-11 gdb conviction). The cloned Arc keeps the file alive for
-    // the whole request even if an unbind clears the Option mid-I/O.
-    let file = {
-        let guard = dev.file.lock();
-        match guard.as_ref() {
-            Some(f) => f.clone(),
-            None => {
-                req.error.store(-6, Ordering::Release); // ENXIO: unbound loop
-                return;
-            }
-        }
+    let guard = dev.file.lock();
+    let Some(file) = guard.as_ref() else {
+        req.error.store(-6, Ordering::Release); // ENXIO: unbound loop
+        return;
     };
     let off = dev.offset.load(Ordering::Acquire);
     let limit = dev.sizelimit.load(Ordering::Acquire);
@@ -452,7 +436,7 @@ fn loop_request_fn_claimed(req: &mut Request, dev: &'static LoopDev, idx: usize)
     let ops = match file.get_ops() {
         Some(o) => o,
         None => {
-            req.error.store(-5, Ordering::Release);
+            req.error.store(-5, Ordering::Release); // EIO
             return;
         }
     };
@@ -460,14 +444,14 @@ fn loop_request_fn_claimed(req: &mut Request, dev: &'static LoopDev, idx: usize)
     file.set_pos(byte_start);
     let rc = match req.cmd_type {
         ReqCmd::Read => match ops.read {
-            Some(f) => f(&file, &mut req.buffer),
+            Some(f) => f(file, &mut req.buffer),
             None => {
                 req.error.store(-5, Ordering::Release);
                 return;
             }
         },
         ReqCmd::Write => match ops.write {
-            Some(f) => f(&file, &req.buffer),
+            Some(f) => f(file, &req.buffer),
             None => {
                 req.error.store(-5, Ordering::Release);
                 return;
