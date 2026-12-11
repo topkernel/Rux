@@ -366,12 +366,6 @@ pub mod capability_exec;
 #[cfg(feature = "unit-test")]
 pub mod proc_status;
 #[cfg(feature = "unit-test")]
-pub mod ext4_xattr;
-#[cfg(feature = "unit-test")]
-pub mod posix_acl;
-#[cfg(feature = "unit-test")]
-pub mod posix_acl_vfs;
-#[cfg(feature = "unit-test")]
 pub mod sysfs_links;
 #[cfg(feature = "unit-test")]
 pub mod evdev_props;
@@ -838,15 +832,6 @@ pub fn run_all_tests() {
     // The values /proc/[pid]/status reports for a task
     // (tests/proc_status.rs).
     proc_status::test_proc_status();
-
-    // The extended attributes of an ext4 inode on the disk
-    // (tests/ext4_xattr.rs).
-    ext4_xattr::test_ext4_xattr();
-
-    // The access control lists of POSIX (tests/posix_acl.rs and
-    // tests/posix_acl_vfs.rs).
-    posix_acl::test_posix_acl();
-    posix_acl_vfs::test_posix_acl_vfs();
 
     test_group_start("sysfs_links");
     sysfs_links::test_sysfs_links_resolve_from_their_directory();

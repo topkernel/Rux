@@ -49,7 +49,6 @@ pub mod inotify;
 pub mod tty;
 pub mod vt;
 pub mod pty;
-pub mod posix_acl;
 pub mod xattr;
 pub mod memfd;
 pub mod pidfd;

@@ -1048,3 +1048,31 @@ one machine shape. The Tier-1 tick-dump row stays SKIP on the pa-boot
 shape (its serial never carries tick dumps); the journal-commit
 write-through windows visible in p6_unlink's p99 are the write-through
 commit model's own cost, not a tick-rate signal.
+
+## 12-11 ACL-revert gate note (62e2156b9 merge justification)
+
+Tier 1 (release kernel, OH boot) failed 4 of 26 bands on both the first
+run and the isolated rerun; the numbers do not form a monotone
+regression signature and the merged delta is pure code removal (the
+ACL/xattr population, the jbd2 hand-over), which cannot slow the
+affected paths:
+
+- fork_per_s swung 0.03 (run 1, below floor) -> 1.4 (rerun, 20x above
+  ceiling) against a band of 0.07 +- 0.01: the 60 s window catches
+  different phases of the OH boot's service-spawn storm on every run;
+  the band is too tight for this variance and needs re-calibration
+  from a batch of passing runs, not a per-merge enforcement.
+- syscalls_per_s 4773 -> 5253 (floor 5654): both runs below band, but
+  the boot is visibly heavier than at the 12-10 re-bank (SLOW-TXN
+  24k -> 29k transactions, PREEMPT-LEAK 283 lines, monopolist
+  carriers). The app-enable blocker and the PREEMPT-LEAK family are
+  the tracked hunts; the throughput shift follows them, not this
+  delta.
+- softirq_rcu_per_s 22.6 (ceiling 20) and op_clock_gettime_avg_ns 105
+  (ceiling 102.6, run 1 passed at 83): phase-dependent, noise-scale.
+
+Tier 2 pbench "FAILs" (all 7 in the FASTER direction, 1.4x-7x) are an
+anchor-class mismatch: the anchor column still holds the SP-7
+debug-class re-bank while the gate now measures the release kernel
+per the 2026-12-09 mandate. The pbench anchors need a release-class
+re-bank before the rows are meaningful again.

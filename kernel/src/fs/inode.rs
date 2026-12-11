@@ -699,19 +699,11 @@ pub struct Inode {
     /// For block-backed filesystems, this is None and data is read from disk
     pub data: Spinlock<Option<FileBuffer>>,
 
-    /// Extended attributes: name → value, allocated on the first one.
-    /// ext4 fills the map from the disk when it makes the inode
-    /// (fs/ext4/xattr.rs); a value a task sets is in the memory of the
-    /// inode only, and an icache eviction of the inode loses it (the
-    /// write side of the places on the disk is future work).
+    /// Extended attributes (P1 xattr minimal): name → value, allocated
+    /// lazily on the first set. In-memory only — ext4 does not persist
+    /// them and an icache eviction of the inode loses the set (documented
+    /// limitation; a real on-disk xattr block is future work).
     pub xattrs: Spinlock<Option<alloc::collections::BTreeMap<alloc::vec::Vec<u8>, alloc::vec::Vec<u8>>>>,
-
-    /// The access list of the inode (its attribute
-    /// `system.posix_acl_access`, parsed) when it has one. fs/xattr.rs
-    /// keeps it in step with the attribute. `has_acl` is read on every
-    /// permission check and tells whether to look at the list.
-    pub acl_access: Spinlock<Option<alloc::sync::Arc<[crate::fs::posix_acl::Entry]>>>,
-    pub has_acl: core::sync::atomic::AtomicBool,
 
     /// chattr-style file flags (FS_*_FL — FS_IMMUTABLE_FL 0x10,
     /// FS_APPEND_FL 0x20, ...), as served by FS_IOC_GETFLAGS/SETFLAGS.
@@ -817,8 +809,6 @@ impl Inode {
             private_data: None,
             data: Spinlock::new(None),
             xattrs: Spinlock::new(None),
-            acl_access: Spinlock::new(None),
-            has_acl: core::sync::atomic::AtomicBool::new(false),
             ioc_flags: AtomicU32::new(0),
             open_total: AtomicU32::new(0),
             open_write: AtomicU32::new(0),
@@ -847,8 +837,6 @@ impl Inode {
             private_data: None,
             data: Spinlock::new(None),
             xattrs: Spinlock::new(None),
-            acl_access: Spinlock::new(None),
-            has_acl: core::sync::atomic::AtomicBool::new(false),
             ioc_flags: AtomicU32::new(0),
             open_total: AtomicU32::new(0),
             open_write: AtomicU32::new(0),
@@ -1090,16 +1078,12 @@ impl Inode {
     /// Set attributes (chmod/chown/truncate)
     #[inline]
     pub fn op_setattr(&self, attr: u32, arg1: u64, arg2: u64) -> i32 {
-        let rc = match self.ops.and_then(|ops| ops.setattr) {
-            Some(setattr_fn) => setattr_fn(self, attr, arg1, arg2),
-            None => crate::errno::Errno::ReadOnlyFileSystem.as_neg_i32(),
-        };
-        // The access list of the inode follows a new mode
-        // (`posix_acl_chmod` at the end of `ext4_setattr`).
-        if rc == 0 && attr & setattr_attr::ATTR_MODE != 0 {
-            crate::fs::xattr::acl_chmod(self, arg1 as u32);
+        if let Some(ops) = self.ops {
+            if let Some(setattr_fn) = ops.setattr {
+                return setattr_fn(self, attr, arg1, arg2);
+            }
         }
-        rc
+        crate::errno::Errno::ReadOnlyFileSystem.as_neg_i32()
     }
 
     /// Check permission

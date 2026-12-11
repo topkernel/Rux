@@ -2780,7 +2780,11 @@ pub fn sys_faccessat(args: SyscallArgs) -> i64 {
     match crate::fs::vfs::path_lookup(&full_path, 0) {
         Ok(vfs_path) => {
             if let Some(inode) = &vfs_path.inode {
-                if !crate::fs::permission::generic_permission(inode, may_mask, &cred) {
+                let inode_mode = inode.mode.bits() as u16;
+                let inode_uid = inode.uid.load(core::sync::atomic::Ordering::Relaxed);
+                let inode_gid = inode.gid.load(core::sync::atomic::Ordering::Relaxed);
+
+                if !crate::fs::permission::generic_permission(inode_mode, inode_uid, inode_gid, may_mask, &cred) {
                     return -(errno::EACCES as i64);
                 }
             }
@@ -4385,7 +4389,6 @@ pub fn sys_mknodat(args: SyscallArgs) -> i64 {
                 }
                 None => 0o022,
             };
-            let umask = crate::fs::xattr::umask_for_path(&path, umask);
             match crate::fs::vfs::vfs_mknod(&path, 0o140000 | (mode & 0o7777 & !umask), 0) {
                 Ok(()) => 0,
                 Err(e) => e as i64,
@@ -4461,9 +4464,6 @@ fn mknod_device(path: &str, ftype: u32, dev: u32, perm: u32) -> i64 {
         }
         None => 0o022,
     };
-    // A default access list on the parent directory narrows the mode in
-    // the place of the umask (fs/xattr.rs, `acl_create`).
-    let umask = crate::fs::xattr::umask_for_path(path, umask);
     let mode_bits = type_bits | (perm & !umask);
 
     // Generic path: resolve the parent through the mount stack and use

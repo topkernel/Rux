@@ -139,18 +139,6 @@ impl Ext4InodeOnDisk {
         self.i_gid = gid as u16;
         self.osd2[6..8].copy_from_slice(&((gid >> 16) as u16).to_le_bytes());
     }
-
-    /// The block of the extended attributes (`i_file_acl_lo`, and
-    /// `l_i_file_acl_high` in osd2); 0 when the inode has none.
-    pub fn file_acl(&self) -> u64 {
-        (self.i_file_acl_lo as u64) | ((u16::from_le_bytes([self.osd2[2], self.osd2[3]]) as u64) << 32)
-    }
-
-    /// Store the block of the extended attributes in its two on-disk halves
-    pub fn set_file_acl(&mut self, block: u64) {
-        self.i_file_acl_lo = block as u32;
-        self.osd2[2..4].copy_from_slice(&((block >> 32) as u16).to_le_bytes());
-    }
 }
 
 #[repr(C)]
@@ -184,9 +172,6 @@ pub struct Ext4Inode {
     /// generation; preserved through read-modify-write even for callers
     /// that never touch it).
     pub generation: u32,
-    /// The block of the extended attributes; 0 when the inode keeps
-    /// them in the inode alone or has none.
-    pub file_acl: u64,
 }
 
 impl Ext4Inode {
@@ -209,7 +194,6 @@ impl Ext4Inode {
         d.i_flags = self.flags;
         d.i_block = self.block;
         d.i_generation = self.generation;
-        d.set_file_acl(self.file_acl);
         d
     }
 
@@ -229,7 +213,6 @@ impl Ext4Inode {
             mtime: disk.i_mtime,
             ctime: disk.i_ctime,
             generation: disk.i_generation,
-            file_acl: disk.file_acl(),
         }
     }
 
