@@ -56,22 +56,15 @@ pub(crate) fn drain_batch<T: DeferredFree>(
     let mut freed = 0usize;
     let mut keep: Vec<*mut DeferredArcInner<T>> = Vec::new();
     for p in batch.into_iter() {
-        // SAFETY: queue-owned inner, alive until the caller drops the
-        // queue's ownership.
+        // SAFETY: queue-owned inner, strong == 0, alive until the
+        // caller drops the queue's ownership (no reader can be
+        // mid-adopt: the caller runs under reader-bank quiescence).
         let inner = unsafe { &*p };
-        // Freeable ONLY when the queue holds the last strong reference
-        // AND no user Weak is alive. A strong != 1 means an upgrade
-        // (DeferredWeak::upgrade is not claim-protected) raced this
-        // drain — the object is alive again, keep it; its next release
-        // re-parks and a later drain finishes the job.
-        if inner.strong.load(Ordering::Relaxed) != 1
-            || inner.weak.load(Ordering::Relaxed) > 1
-        {
+        if inner.weak.load(Ordering::Relaxed) > 1 {
             keep.push(p);
         } else {
-            // SAFETY: the queue's reference is the only strong one,
-            // weak == self-ref only, quiescence guaranteed by the
-            // caller.
+            // SAFETY: strong == 0, weak == self-ref only, quiescence
+            // guaranteed by the caller.
             unsafe { deferred_arc_free(p) };
             freed += 1;
         }
@@ -107,17 +100,8 @@ pub trait DeferredFree: Sized {
 /// `inner` must come from the retire queue: strong == 0, weak >= 1,
 /// and no reader may hold a raw pointer into it (the caller
 /// guarantees quiescence).
-/// Take the queue's reference (1 -> 0) and run the real free.
-/// Returns false when an upgrade raced the take — the inner is alive
-/// again and the caller keeps it queued for a later drain.
-pub unsafe fn deferred_arc_free<T: DeferredFree>(inner: *mut DeferredArcInner<T>) -> bool {
-    if (*inner)
-        .strong
-        .compare_exchange(1, 0, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
-        return false;
-    }
+pub unsafe fn deferred_arc_free<T: DeferredFree>(inner: *mut DeferredArcInner<T>) {
+    debug_assert!((*inner).strong.load(Ordering::Relaxed) == 0);
     // Drop the data. A Dentry's Drop releases its child map and its
     // parent Arc — those cascading releases park their own inners;
     // the drain iterates until the queues are empty.
@@ -125,7 +109,6 @@ pub unsafe fn deferred_arc_free<T: DeferredFree>(inner: *mut DeferredArcInner<T>
     core::ptr::drop_in_place(data);
     let layout = alloc::alloc::Layout::new::<DeferredArcInner<T>>();
     alloc::alloc::dealloc(inner as *mut u8, layout);
-    true
 }
 
 /// Deferred-release strong reference. Clone/drop semantics mirror
@@ -236,20 +219,11 @@ impl<T: DeferredFree> Clone for DeferredArc<T> {
 
 impl<T: DeferredFree> Drop for DeferredArc<T> {
     fn drop(&mut self) {
-        // The last release does NOT drop the count to zero and does
-        // NOT free: restore the count to 1 (the RETIRE QUEUE now owns
-        // this reference — the old retire-vec semantics) and hand the
-        // inner over. The queue-held reference is what keeps an
-        // adopt-from-parked safe: a reader reviving a parked inner
-        // bumps 1->2, and ITS release (2->1) cannot re-park. Without
-        // the revival, park(0) + adopt(0->1) + drop(1->0) parked the
-        // SAME inner twice and the drain double-freed it — the slab
-        // corruption behind the early-boot kfree spin wedge.
+        // The last release does NOT free: hand the inner to the
+        // type's retire queue. The drain runs the real free once no
+        // reader bank is held (deferred_arc_free).
         if self.inner().strong.fetch_sub(1, Ordering::Release) == 1 {
             fence(Ordering::Acquire);
-            self.inner()
-                .strong
-                .store(1, Ordering::Release);
             T::defer_free(self.ptr);
         }
     }

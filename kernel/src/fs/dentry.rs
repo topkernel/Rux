@@ -211,10 +211,6 @@ pub(crate) static DENTRY_RET_INODE: Spinlock<Vec<DeferredPtr<Inode>>> =
 /// scan cost).
 pub(crate) const DEFERRED_DRAIN_THRESHOLD: usize = 256;
 
-/// Park-queue capacity reserved at the first park: the park path must
-/// never allocate (the zero-alloc-park rule above).
-const PARK_QUEUE_RESERVE: usize = 65536;
-
 /// Re-entrancy guard: the drain itself drops parked objects, and a
 /// cascade release (a freed dentry's child map) parks more inners —
 /// the threshold nudge and the Weak notify must NOT re-enter the
@@ -351,11 +347,6 @@ static DENTRY_RET_MEMO: Spinlock<Vec<alloc::boxed::Box<BigMemoTable>>> =
 /// pre-check). Called by the mutators after every retire and (cheaply)
 /// when their retired lists have grown past the drain threshold.
 pub fn dentry_drain_if_quiescent(parked: bool) {
-    // BISECT: drain disabled — park-only. If the wedge persists, it is
-    // NOT the drain's frees.
-    if true {
-        return;
-    }
     // A re-entrant call (a cascade nudge from inside the drop pass)
     // would self-deadlock on DENTRY_SLOW_READ; the running drain's
     // loop owns the work.
@@ -417,18 +408,11 @@ fn drain_quiescent_inner(parked: bool) {
         // INV-VFS-WALK-4: every parked inner is freed here, under the
         // slow lock, once no bank is held — the quiescence guarantee
         // that makes the walk's raw mirrors sound by construction.
-        // IRQs stay OFF across the whole batch: the free window (CAS
-        // of the queue reference -> drop_in_place -> dealloc) must not
-        // be interrupted by a softirq/IRQ that reads or clones the
-        // object being freed (the OH-boot wild-lock-word wedge: a
-        // softirq's get_inode clone landed between the CAS and the
-        // dealloc). Cascades (a freed dentry's child map releasing
-        // child DArcs) re-park their own inners; loop until a full
-        // pass frees nothing. Parked inners whose user Weaks are
-        // still alive are carried back (std semantics: the free waits
-        // for the last Weak; their later Weak release nudges the
-        // drain again).
-        let irq_was_on = crate::arch::cpu::save_and_disable_irq();
+        // Cascades (a freed dentry's child map releasing child DArcs)
+        // re-park their own inners; loop until a full pass frees
+        // nothing. Parked inners whose user Weaks are still alive are
+        // carried back (std semantics: the free waits for the last
+        // Weak; their later Weak release nudges the drain again).
         loop {
             let taken_d = core::mem::take(&mut *DENTRY_RET_DENTRY.lock_irqsave());
             let taken_i = core::mem::take(&mut *DENTRY_RET_INODE.lock_irqsave());
@@ -459,7 +443,6 @@ fn drain_quiescent_inner(parked: bool) {
                 break;
             }
         }
-        crate::arch::cpu::restore_irq(irq_was_on);
     }
 }
 
