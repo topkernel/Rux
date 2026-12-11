@@ -2674,7 +2674,16 @@ pub fn path_lookup(pathname: &str, flags: u32) -> Result<VfsPath, i32> {
     // lock + Arc clone. (gap-fs lane) now a RAW pointer — valid only
     // while the walk claim is held; arms that drop the claim null it
     // and the next iteration re-fetches through the mirror.
-    let mut cur_inode_raw: *const crate::fs::inode::Inode = core::ptr::null();
+    // INV-VFS-WALK-3: the carried inode is OWNED, never a raw mirror.
+    // A raw mirror held across the claim-drop windows (miss arm,
+    // symlink follow — both can sleep) raced the retirement drain: the
+    // drain frees parked inodes once every reader bank reads zero, and
+    // the next iteration then cloned the stale raw — an Arc clone on
+    // freed-and-reused memory (the strong-count-underflow ud2 of the
+    // OH-boot path_lookup panic family). One owned Arc carried across
+    // iterations pays one clone per position fetch and removes the
+    // whole class.
+    let mut cur_ino: Option<alloc::sync::Arc<crate::fs::inode::Inode>> = None;
 
     crate::debug::fsw::pc_add(&crate::debug::fsw::WALK_PRE_NS, pc_pre);
     let pc_loop = crate::debug::fsw::pc_now();
@@ -2723,12 +2732,10 @@ pub fn path_lookup(pathname: &str, flags: u32) -> Result<VfsPath, i32> {
         // the first fetch of a position goes through the lock-free inode
         // pointer mirror instead.
         let pc_a = crate::debug::fsw::pc_now();
-        if cur_inode_raw.is_null() {
-            cur_inode_raw = cur_d.inode_ptr_walk(cl);
+        if cur_ino.is_none() {
+            cur_ino = cur_d.get_inode();
         }
-        if !cur_inode_raw.is_null() {
-            // SAFETY: carried under the claim (see above).
-            let cur_inode = crate::fs::edges::raw_ref(cur_inode_raw);
+        if let Some(ref cur_inode) = cur_ino {
             if !cur_inode.mode.is_directory() {
                 return Err(errno::Errno::NotADirectory.as_neg_i32());
             }
@@ -2769,7 +2776,7 @@ pub fn path_lookup(pathname: &str, flags: u32) -> Result<VfsPath, i32> {
                     current_raw = Arc::as_ptr(&landed);
                     current = Some(landed);
                     // (gap-fs lane) landed dentry's inode not carried.
-                    cur_inode_raw = core::ptr::null();
+                    cur_ino = None;
                 }
                 None => {
                     // No parent (shouldn't happen), stay
@@ -2804,9 +2811,8 @@ pub fn path_lookup(pathname: &str, flags: u32) -> Result<VfsPath, i32> {
             if (crate::fs::edges::raw_ref(p)).is_negative() && crate::debug::fsw::negmemo_on() {
                 // The stamp lives on the parent's INODE (shared across
                 // bind-mount aliases) — carried here in cur_inode_raw.
-                let parent_gen = if !cur_inode_raw.is_null() {
-                    // SAFETY: carried under the claim (see above).
-                    crate::fs::edges::raw_ref(cur_inode_raw).dir_mut_gen_load()
+                let parent_gen = if let Some(ref i) = cur_ino {
+                    i.dir_mut_gen_load()
                 } else {
                     match cur_d.get_inode_fast() {
                         Some(i) => i.dir_mut_gen_load(),
@@ -2874,7 +2880,7 @@ pub fn path_lookup(pathname: &str, flags: u32) -> Result<VfsPath, i32> {
                 // (gap-fs lane) this arm can sleep (fs lookup / iget):
                 // materialize the owned position Arc, drop the claim.
                 crate::debug::fsw::pc_add(&crate::debug::fsw::WALK_B_NS, pc_b);
-                cur_inode_raw = core::ptr::null();
+                cur_ino = None;
                 current = Some(match current.take() {
                     Some(a) => a,
                     // SAFETY: current_raw is protected by the claim held
@@ -3094,16 +3100,17 @@ pub fn path_lookup(pathname: &str, flags: u32) -> Result<VfsPath, i32> {
         // (gap-fs lane) the cached inode is a raw pointer through
         // the mirror; only an identity change pays the Arc swap.
         let pc_c = crate::debug::fsw::pc_now();
-        let mut inode_raw: *const crate::fs::inode::Inode = c.inode_ptr_walk(cl);
+        // INV-VFS-WALK-3: the child's inode is owned here too — the
+        // gen revalidation swaps the owned Arc in place, and the raw
+        // mirror is gone from this loop entirely.
+        let mut child_ino: Option<alloc::sync::Arc<crate::fs::inode::Inode>> = c.get_inode();
         let gen_now = crate::fs::inode::icache_regen();
         if c.get_inode_gen() != gen_now {
-            if !inode_raw.is_null() {
-                // SAFETY: read under the claim.
-                let cached = crate::fs::edges::raw_ref(inode_raw);
+            if let Some(ref cached) = child_ino {
                 if let Some(fresh) = crate::fs::inode::icache_lookup(cached.ino, cached.fs_id) {
-                    if Arc::as_ptr(&fresh) as *const crate::fs::inode::Inode != inode_raw {
+                    if !Arc::ptr_eq(&fresh, cached) {
                         c.set_inode(alloc::sync::Arc::clone(&fresh));
-                        inode_raw = Arc::as_ptr(&fresh);
+                        child_ino = Some(fresh);
                     }
                 }
             }
@@ -3132,13 +3139,24 @@ pub fn path_lookup(pathname: &str, flags: u32) -> Result<VfsPath, i32> {
             let landed = follow_mount(child_arc);
             current_raw = Arc::as_ptr(&landed);
             current = Some(landed);
-            cur_inode_raw = core::ptr::null();
+            cur_ino = None;
         } else {
+            // INV-VFS-WALK-2 (single ownership): the position Arc is
+            // owned from here on — the no-hop advance materializes
+            // instead of leaving a raw-only position. The raw-only
+            // state made every later adopt (miss arm, symlink follow,
+            // tail) bet the dentry outlives the claim, and any hole in
+            // the reader-bank retire protocol (a release path the park
+            // does not cover) turns that bet into an Arc clone on
+            // freed memory — the strong-count-underflow ud2 in the
+            // OH-boot path_lookup panic family. One atomic inc per
+            // walked component is the price of an ownership rule that
+            // has no exceptions.
+            let child_arc = crate::fs::dentry::dentry_arc_from_raw(child_raw);
             current_raw = child_raw;
-            // Position is map-held; drop any arm-materialized pin.
-            current = None;
+            current = Some(child_arc);
             // (perf-path lane) hit arm already fetched the child's inode.
-            cur_inode_raw = inode_raw;
+            cur_ino = child_ino;
         }
         if sbx_tracing {
             trail.push_str(&format!(
@@ -3149,26 +3167,35 @@ pub fn path_lookup(pathname: &str, flags: u32) -> Result<VfsPath, i32> {
             ));
         }
         // If LOOKUP_NOFOLLOW and this is the last component, skip symlink resolution
-        // (gap-fs lane) the is-symlink test runs through the raw inode
-        // under the claim; only a real follow pays the materialize +
-        // claim drop (the follow can read the target, i.e. sleep).
+        // (perf-path lane) the owned child inode makes the is-symlink
+        // test one deref; only a real follow drops the claim (the
+        // follow can read the target, i.e. sleep).
         let is_last = ci == components.len() - 1;
         let is_symlink = !hopped
-            && !inode_raw.is_null()
-            && crate::fs::edges::raw_ref(inode_raw).mode.is_symlink();
+            && cur_ino
+                .as_ref()
+                .is_some_and(|i| i.mode.is_symlink());
         if is_last && (flags & LOOKUP_NOFOLLOW) != 0 {
             // Don't follow symlink on the final component
         } else if is_symlink {
-            // SAFETY: inode_raw protected by the claim.
-            let inode_arc =
-                crate::fs::dentry::inode_arc_from_raw(inode_raw);
+            let inode_arc = match cur_ino.take() {
+                Some(a) => a,
+                None => match c.get_inode() {
+                    // The owned carry was cleared by an earlier arm —
+                    // fetch under the lock (the claim is still held).
+                    Some(a) => a,
+                    None => {
+                        return Err(errno::Errno::NoSuchFileOrDirectory.as_neg_i32())
+                    }
+                },
+            };
             let d_arc = match current.take() {
                 Some(a) if Arc::as_ptr(&a) == current_raw => a,
                 // SAFETY: current_raw protected by the claim (still held —
                 // dropped below, after this increment).
                 _ => crate::fs::dentry::dentry_arc_from_raw(current_raw),
             };
-            cur_inode_raw = core::ptr::null();
+            cur_ino = None;
             drop(claim.take());
             let pre_ptr = Arc::as_ptr(&d_arc) as usize;
             let landed =
@@ -3197,29 +3224,30 @@ pub fn path_lookup(pathname: &str, flags: u32) -> Result<VfsPath, i32> {
     // SAFETY: protected by the claim (see the protocol).
     let dentry_d: &Dentry = crate::fs::edges::raw_ref(current_raw);
 
-    // Build VfsPath from final dentry — materialize BOTH owned Arcs
-    // while the claim is held (the strong-count increments must not
-    // race a drain), then release.
-    let inode = {
-        let p = dentry_d.inode_ptr_walk(cl);
-        if p.is_null() {
-            if sbx_tracing {
-                sbx_trace(
-                    "walk",
-                    &format!("FINAL {}", normalized),
-                    &format!(
-                        "'{}' FINAL dentry no inode | state {} | crossed={} | trail={}",
-                        normalized,
-                        sbx_dentry_state(dentry_d),
-                        crossed,
-                        trail
-                    ),
-                );
+    // Build VfsPath from final dentry — BOTH owned Arcs: the position
+    // from the loop, the inode carried owned (INV-VFS-WALK-3) or
+    // fetched under the lock when an arm cleared it.
+    let inode = match cur_ino.take() {
+        Some(i) => i,
+        None => match dentry_d.get_inode() {
+            Some(i) => i,
+            None => {
+                if sbx_tracing {
+                    sbx_trace(
+                        "walk",
+                        &format!("FINAL {}", normalized),
+                        &format!(
+                            "'{}' FINAL dentry no inode | state {} | crossed={} | trail={}",
+                            normalized,
+                            sbx_dentry_state(dentry_d),
+                            crossed,
+                            trail
+                        ),
+                    );
+                }
+                return Err(errno::Errno::NoSuchFileOrDirectory.as_neg_i32());
             }
-            return Err(errno::Errno::NoSuchFileOrDirectory.as_neg_i32());
-        }
-        // SAFETY: protected by the claim.
-        crate::fs::dentry::inode_arc_from_raw(p)
+        },
     };
     let dentry: Arc<Dentry> = match current.take() {
         Some(a) if Arc::as_ptr(&a) == current_raw => a,
