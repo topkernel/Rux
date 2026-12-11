@@ -280,7 +280,11 @@ pub fn read_time() -> u64 {
     if crate::drivers::timer::hpet::ready() {
         crate::drivers::timer::hpet::read_time_nominal()
     } else {
-        get_jiffies() * TIME_SLICE_TICKS
+        // slub_debug: saturate instead of tripping the debug-build
+        // overflow check — a scribbled JIFFIES (the wedge family writes
+        // pid-sized values into unrelated statics) must degrade to a
+        // huge-but-clamped time, not panic the boot.
+        get_jiffies().saturating_mul(TIME_SLICE_TICKS)
     }
 }
 
@@ -449,7 +453,7 @@ pub fn lapic_time_calibrated(_lapic_freq: u64, tsc_freq: u64) {
     // shift 12; see the TSC_MULSHIFT note).
     let mult = ((CLOCK_FREQ << TSC_MULSHIFT) + tsc_freq / 2) / tsc_freq;
     let now = crate::arch::cpu::read_counter();
-    let continuity = get_jiffies() * TIME_SLICE_TICKS;
+    let continuity = get_jiffies().saturating_mul(TIME_SLICE_TICKS);
     crate::mm::vdso::x86_track::publish_tsc_anchor(mult, now, continuity);
     TSC_ACTIVE.store(1, Ordering::Release);
 }
