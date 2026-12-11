@@ -1787,31 +1787,6 @@ tracepoints! {
         )
     };
 
-    /// rux:futex_miss — the futex wake-miss probe's hit row (dfx-migrate
-    /// migration of `rux:futextrace (retired dfx=futextrace)`; the event IS the family's gate).
-    /// A FUTEX_WAKE wanted more waiters than it found on its key; the
-    /// probe scanned every bucket for same-uaddr waiters under a
-    /// non-matching key. The row carries the uaddr, the waker's and
-    /// the waiter's mm identities (the lost-wake signature when they
-    /// disagree) and the scan's found count.
-    EVENT_FUTEX_MISS / futex_miss_fmt / trace_futex_miss :
-        "rux", "futex_miss", 68,
-    print: "\"uaddr=%#lx waker_mm=%#lx waiter_mm=%#lx found=%d\", REC->uaddr, REC->waker_mm, REC->waiter_mm, REC->found",
-    fields: "\tfield:unsigned long uaddr;\toffset:8;\tsize:8;\tsigned:0;\n\
-             \tfield:unsigned long waker_mm;\toffset:16;\tsize:8;\tsigned:0;\n\
-             \tfield:unsigned long waiter_mm;\toffset:24;\tsize:8;\tsigned:0;\n\
-             \tfield:int found;\toffset:32;\tsize:4;\tsigned:1;\n",
-    call (uaddr: u64, waker_mm: u64, waiter_mm: u64, found: i32),
-    render |args: &[u64; TRACE_ARGS]| {
-        format!(
-            "uaddr={:#x} waker_mm={:#x} waiter_mm={:#x} found={}",
-            args[0],
-            args[1],
-            args[2],
-            args[3] as i32,
-        )
-    };
-
     /// rux:taskdump — one task-state snapshot trigger (dfx-migrate
     /// migration of the `rux:taskdump (retired dfx=taskdump)` / `rux:periodic (retired dfx=periodic)` / `rux:watchdog (retired dfx=watchdog)`
     /// debug aids; the event IS the gate for all three triggers). The

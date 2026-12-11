@@ -555,61 +555,6 @@ pub fn sys_write(args: SyscallArgs) -> i64 {
     }
 
 
-    // childhang lane: 1 Hz per-pid fd-write census (rux:chbracket-gated)
-    // — the "silent child hang" boots show the bench child user-spinning
-    // in its write loop; the per-second write DELTA says whether it is
-    // chewing a huge batch (healthy-slow) or wedged at ~0/s.
-    {
-        static WC_PID: core::sync::atomic::AtomicU32 =
-            core::sync::atomic::AtomicU32::new(0);
-        static WC_N: core::sync::atomic::AtomicU64 =
-            core::sync::atomic::AtomicU64::new(0);
-        static WC_MARK: core::sync::atomic::AtomicU64 =
-            core::sync::atomic::AtomicU64::new(0);
-        static WC_LAST: core::sync::atomic::AtomicU64 =
-            core::sync::atomic::AtomicU64::new(0);
-        if crate::trace::EVENT_CHBRACKET.armed() && fd < 8 {
-            let pid = crate::process::current_pid();
-            if (306..320).contains(&pid) {
-                if WC_PID.load(core::sync::atomic::Ordering::Relaxed) != pid {
-                    WC_PID.store(pid, core::sync::atomic::Ordering::Relaxed);
-                    WC_N.store(0, core::sync::atomic::Ordering::Relaxed);
-                    // resume-hunt fix: same slot-churn overflow as the SC
-                    // census (see dispatch.rs) — reset the whole window
-                    // with the pid.
-                    WC_LAST.store(0, core::sync::atomic::Ordering::Relaxed);
-                    WC_MARK.store(0, core::sync::atomic::Ordering::Relaxed);
-                }
-                let n = WC_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
-                let j = crate::drivers::timer::get_jiffies();
-                let mark = WC_MARK.load(core::sync::atomic::Ordering::Relaxed);
-                if j >= mark + 100 {
-                    // one line per 100 ticks (1 s) per phase transition
-                    if WC_MARK.swap(j, core::sync::atomic::Ordering::Relaxed) != 0 {
-                        let last = WC_LAST.swap(n, core::sync::atomic::Ordering::Relaxed);
-                        static WCP_N: core::sync::atomic::AtomicUsize =
-                            core::sync::atomic::AtomicUsize::new(0);
-                        if WCP_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 40 {
-                            use crate::console::putchar_no_lock as wcput;
-                            let mut s = alloc::string::String::new();
-                            use core::fmt::Write;
-                            let _ = write!(
-                                s,
-                                "WC pid={} j={} total={} delta={}\n",
-                                pid,
-                                j,
-                                n,
-                                n.wrapping_sub(last)
-                            );
-                            for &c in s.as_bytes() {
-                                wcput(c);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
     // fdget fast path (the read twin): unshared fdtable borrows the
     // File with no irq/rcu bracket and no refcount RMW; shared tables
     // take the full get_file (fget). User pointers validated above.
@@ -624,25 +569,6 @@ pub fn sys_write(args: SyscallArgs) -> i64 {
                 static EBF_N: core::sync::atomic::AtomicUsize =
                     core::sync::atomic::AtomicUsize::new(0);
                 if EBF_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
-                    if let Some(t) = crate::sched::current() {
-                        let comm = alloc::string::ToString::to_string(&t.comm_str());
-                        if comm.starts_with("lat_") {
-                            use crate::console::putchar_no_lock as eput;
-                            let mut s = alloc::string::String::new();
-                            use core::fmt::Write;
-                            let _ = write!(
-                                s,
-                                "W-EBADF-LOOKUP pid={} comm='{}' fd={} shared={}\n",
-                                t.pid(),
-                                comm,
-                                fd,
-                                !t.fdtable_unshared()
-                            );
-                            for &c in s.as_bytes() {
-                                eput(c);
-                            }
-                        }
-                    }
                 }
             }
             -errno::EBADF as i64
