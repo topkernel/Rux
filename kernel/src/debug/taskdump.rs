@@ -1286,20 +1286,6 @@ static DEFER_FOCUS_Q: crate::sync::spinlock::Spinlock<DeferredFocus> =
         dropped: 0,
     });
 
-// 71st: PRIORITY focus ring for the RWFRZ adoption dump (the frozen
-// word holder's return-address chain — the founder evidence). ohw90:
-// routing it through the shared focus class let the NBR-PARK mass
-// latch (~50 tgids x deep dumps) evict exactly the adoption dump's
-// lines (drop-oldest within one class — the ohw13 uvma trap again,
-// now self-inflicted). Its own ring, drained before everything.
-const DEFER_FOCUS_A_MAX: usize = DEFER_FOCUS_MAX;
-static DEFER_FOCUS_A_Q: crate::sync::spinlock::Spinlock<DeferredFocus> =
-    crate::sync::spinlock::Spinlock::new(DeferredFocus {
-        ring: [const { None }; DEFER_FOCUS_A_MAX],
-        head: 0,
-        tail: 0,
-        dropped: 0,
-    });
 
 /// Queue one census line for task-context emission. Producers may be
 /// softirq (timer heartbeat census). The line must already be under the
@@ -1320,31 +1306,7 @@ pub fn defer_emit_line(line: alloc::string::String) {
     // reconstructible from any boot; walk lines are not.
     let focus = line.starts_with("ufw:")
         || line.starts_with("uss:")
-        || line.starts_with("uhp:")
-        // 71st (70th item 2): the RWFRZ park-stack dump lines join the
-        // focus lane — direct pr_warn emission interleaved MID-RECORD
-        // with the other CPU's census flood (ohw85: "ret[55]=0x7ff000824"
-        // spliced into "parkstk+: tid 378"), eating the exact return-
-        // address chain the dump exists for. censusd is the single
-        // drainer; the focus ring drops only within its own class.
-        // "rwfza:" (adoption dump) rides the PRIORITY ring above.
-        || line.starts_with("rwfz:");
-    if let true = line.starts_with("rwfza:") {
-        let mut q = DEFER_FOCUS_A_Q.lock_irqsave();
-        let next = (q.tail + 1) % DEFER_FOCUS_A_MAX;
-        if next == q.head {
-            let h = q.head;
-            q.ring[h] = None;
-            q.head = (h + 1) % DEFER_FOCUS_A_MAX;
-            q.dropped += 1;
-        }
-        let t = q.tail;
-        q.ring[t] = Some(line);
-        q.tail = next;
-        drop(q);
-        ensure_defer_thread();
-        return;
-    }
+        || line.starts_with("uhp:");
     if focus {
         let mut q = DEFER_FOCUS_Q.lock_irqsave();
         let next = (q.tail + 1) % DEFER_FOCUS_MAX;
@@ -1393,96 +1355,6 @@ extern "C" fn defer_emit_fn(_arg: *mut core::ffi::c_void) -> i32 {
     loop {
         if crate::process::kthread::kthread_should_stop() {
             break;
-        }
-        // 56th: BEFORE draining, dump any latched-but-mapless tgid's
-        // vma map (kthread context can take the sleepable vma read for
-        // block; the softirq snapshot's try_read lost every attempt
-        // for samgr in ohc53). The dump's lines land IN the focus ring
-        // this pass drains. Cheap when nothing is pending: two ring
-        // scans of atomics.
-        crate::ipc::binder::dump_latched_maps_taskctx();
-        // 83rd: drive the OPEN sqwalk pass (frozen-rwlock reader
-        // naming) — kthread context ONLY: ohw151's 594 MB-window bursts
-        // in the timer softirq held softirq-context locks across
-        // seconds of page walks and deadlocked both CPUs. The slice
-        // self-gates to one burst per ~500 ms.
-        crate::sync::futex::sqwalk_resume();
-        // 61st: the ONE-SHOT ffrt::mutex heap map — armed by the first
-        // closed chain walk, consumed ONCE here (kthread/sleepable
-        // context; the full-heap walk is seconds of page-table walks
-        // and must never run in the timer path — ohw20). On an empty
-        // result (transient sig failure) the arm is RESTORED so the
-        // next round retries; ohw21/22 burned the arm on the first
-        // failure and the map never printed.
-        {
-            static HM_TRIES: core::sync::atomic::AtomicU32 =
-                core::sync::atomic::AtomicU32::new(0);
-            let arm = crate::sync::futex::HEAPMAP_ARM.load(core::sync::atomic::Ordering::Relaxed);
-            if arm != 0 {
-                let samgr = crate::ipc::binder::binder_sareg_samgr_pid();
-                if samgr != 0 {
-                    let out = crate::sync::futex::ffrt_mutex_heap_map(samgr, arm);
-                    if !out.is_empty() {
-                        crate::sync::futex::HEAPMAP_ARM.store(
-                            0,
-                            core::sync::atomic::Ordering::Relaxed,
-                        );
-                        crate::pr_warn!("FFRT-HEAPMAP tgid={} base={:#x}{}", samgr, arm, out);
-                    } else if crate::sync::futex::ffrt_mutex_heap_map_done() {
-                        // Completed with ZERO qualifying locks — the arm
-                        // fired pre-wedge (no waiters yet). Retry up to
-                        // 4 times: reset the burn gates and let the next
-                        // rounds re-scan as the wedge deepens.
-                        if HM_TRIES.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 4 {
-                            crate::sync::futex::ffrt_mutex_heap_map_rearm();
-                        } else {
-                            crate::sync::futex::HEAPMAP_ARM.store(
-                                0,
-                                core::sync::atomic::Ordering::Relaxed,
-                            );
-                        }
-                    }
-                }
-            }
-        }
-        // Drain everything queued first: the ADOPTION ring (frozen-word
-        // founder evidence) beats the focus ring (park-chain evidence)
-        // which beats bulk census.
-        loop {
-            let line = {
-                let mut q = DEFER_FOCUS_A_Q.lock_irqsave();
-                if q.head == q.tail {
-                    if q.dropped > 0 {
-                        let d = q.dropped;
-                        q.dropped = 0;
-                        Some(alloc::format!(
-                            "censusd: {} A-focus lines dropped (queue full)",
-                            d
-                        ))
-                    } else {
-                        None
-                    }
-                } else {
-                    let h = q.head;
-                    let l = q.ring[h].take();
-                    q.head = (h + 1) % DEFER_FOCUS_A_MAX;
-                    l
-                }
-            };
-            match line {
-                // 97th (hp97): KERN_WARNING, not KERN_INFO — the rig
-                // boots run LOGLEVEL=4 (the proven +55s LL7 tax made LL4
-                // the rig default) and printk drops level>console BEFORE
-                // the ring, so every deferred census line (ufw/uss/uvma
-                // park-chain evidence included) was invisible on exactly
-                // the boots that hunt with it. Hunt-boots-only traffic;
-                // standard boots queue nothing.
-                Some(l) => crate::printk::printk_ln(
-                    crate::printk::loglevel::KERN_WARNING,
-                    format_args!("{}", l),
-                ),
-                None => break,
-            }
         }
         loop {
             let line = {

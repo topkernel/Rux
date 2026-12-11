@@ -52,6 +52,23 @@ pub fn print_status_ex(module: &str, desc: &str, success: Option<bool>) {
     if success == Some(false) {
         push(&mut line, &mut n, b" (failed)");
     }
+    // Standard serial format: stamp the line IN PLACE with the boot
+    // clock ([ SSSSS.UUUUUU], the printk.time shape) and keep the raw
+    // console write. The printk_bytes detour was tried first and wedged
+    // the boot right after the first four lines (12-11: the emit/guard
+    // path has an early-context dependency the pre-printk boot does not
+    // satisfy); the in-place stamp has no dependencies at all — read_time
+    // works from the first instruction and the divisor is the boot freq
+    // constant. Pre-calibration lines stamp [ 0.000000] like the
+    // reference's early records.
+    let rt = crate::arch::cpu::read_time() as u64;
+    let hz = crate::config::TIMER_CLOCK_FREQ_HZ as u64;
+    let stamp = alloc::format!(
+        "[{:5}.{:06}] ",
+        (rt / hz) as u64,
+        ((rt % hz) * 1_000_000 / hz) as u64
+    );
+    push(&mut line, &mut n, stamp.as_bytes());
     push(&mut line, &mut n, b"\n");
     crate::console::puts_bytes(&line[..n]);
 }

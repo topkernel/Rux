@@ -153,6 +153,14 @@ fn first_off(s: usize) -> usize {
     if s < 16 { 16 } else { s }
 }
 
+/// Distance between two served object addresses of class S. Under
+/// slub_debug the object carries an 8-byte red zone before and after,
+/// so neighbors never share a byte with the object's own overflow.
+#[inline]
+fn stride_of(s: usize) -> usize {
+    if slub_on() { s + 2 * REDZONE_SIZE } else { s }
+}
+
 #[inline]
 fn class_of(size: usize, align: usize) -> usize {
     let need = if size > align { size } else { align };
@@ -235,8 +243,12 @@ pub fn object_span(addr: usize) -> Option<(usize, usize)> {
     if off < first_off(s) {
         return None; // inside the header gap, not an object
     }
-    let obj_idx = (off - first_off(s)) / s;
-    let base = page + first_off(s) + obj_idx * s;
+    let st = stride_of(s);
+    if off < first_off(s) + REDZONE_SIZE {
+        return None; // inside the header gap / left red zone
+    }
+    let obj_idx = (off - first_off(s) - REDZONE_SIZE) / st;
+    let base = page + first_off(s) + obj_idx * st + REDZONE_SIZE;
     Some((base, s))
 }
 
@@ -382,6 +394,14 @@ fn bug_magazine_depth(ci: usize, len: usize) -> ! {
 // compile feature), exactly like the reference.
 static SLUB_ON: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 pub(crate) const POISON_FREE: u8 = 0x6b;
+/// slub_debug red zone (the reference's SLAB_RED_ZONE): 8 sentinel
+/// bytes before and after every served object. A write that crosses the
+/// object's own size smashes the fill and the next alloc/free of that
+/// slot names the crossing — the missing detection the 12-10 wedge
+/// probe needed (the object-side guard family above only catches
+/// double handoffs, not one-sided overflows).
+pub(crate) const REDZONE_MAGIC: u64 = 0xB5_1D_D1E_5_0000_00B5;
+pub(crate) const REDZONE_SIZE: usize = 8;
 
 #[inline]
 pub(crate) fn slub_on() -> bool {
@@ -486,6 +506,7 @@ pub fn alloc(size: usize, align: usize) -> *mut u8 {
         .flatten()
     {
         poison_check(ptr as usize, CLASSES[ci]);
+        redzone_check(ptr as usize, ci);
         return ptr as *mut u8;
     }
 
@@ -554,7 +575,8 @@ fn alloc_locked(ci: usize, heap_start: usize) -> *mut u8 {
     let cache = &CACHES[ci];
     let s = CLASSES[ci];
     let fo = first_off(s);
-    let objs_per_page: u16 = ((PAGE_SIZE - fo) / s) as u16;
+    let st = stride_of(s);
+    let objs_per_page: u16 = ((PAGE_SIZE - fo) / st) as u16;
 
     // 1. Serve from an active page; lazy-skip dead heads.
     //
@@ -627,7 +649,7 @@ fn alloc_locked(ci: usize, heap_start: usize) -> *mut u8 {
         } else {
             GUARD_SKIPPED.fetch_add(1, Ordering::Relaxed);
         }
-        let ptr = page_addr + fo + obj * s;
+        let ptr = page_addr + fo + obj * st + REDZONE_SIZE;
         let next_free = super::edges::sa_read_u16(ptr) as usize;
         hdr.free_head = if next_free >= objs_per_page as usize { 0xFFFF } else { next_free as u16 };
         hdr.free_count -= 1;
@@ -666,7 +688,7 @@ fn alloc_locked(ci: usize, heap_start: usize) -> *mut u8 {
     let mut i = 0usize;
     while i < objs_per_page as usize {
         let val: u16 = if i + 1 >= objs_per_page as usize { 0xFFFF } else { (i + 1) as u16 };
-        super::edges::sa_write_u16(page + fo + i * s, val);
+        super::edges::sa_write_u16(page + fo + i * st + REDZONE_SIZE - 2, val);
         i += 1;
     }
     // Serve object 0.
@@ -687,6 +709,7 @@ fn alloc_locked(ci: usize, heap_start: usize) -> *mut u8 {
     }
     cache.obj_allocs.fetch_add(1, Ordering::Relaxed);
     poison_check(ptr as usize, s);
+    redzone_check(ptr as usize, ci);
     ptr as *mut u8
 }
 
@@ -696,6 +719,71 @@ fn alloc_locked(ci: usize, heap_start: usize) -> *mut u8 {
 /// the page holds up to 510 other objects, so a foreign or stale pointer
 /// must never reach the buddy (whose page-granular free would hand the
 /// live slab page to a second owner). Invalid frees taint and count.
+
+/// slub_debug red-zone validation for the slot that serves `addr` of
+/// class `ci`. Called at every handout (alloc_locked + magazine pop):
+/// the two 8-byte guards around the object must hold the REDZONE fill;
+/// a smashed guard names a live-time write that crossed the object's
+/// own size (the over-run face the 12-10 wedge probe lacked).
+fn redzone_check(addr: usize, ci: usize) {
+    if !slub_on() {
+        return;
+    }
+    let s = CLASSES[ci];
+    let rz = REDZONE_MAGIC.to_le_bytes();
+    let left = addr - REDZONE_SIZE;
+    let right = addr + s;
+    let mut bad: Option<(&'static str, u64)> = None;
+    for (which, a, len) in [("left", left, REDZONE_SIZE - 2), ("right", right, REDZONE_SIZE)] {
+        let w = super::edges::sa_read_u64(a) & ((1u64 << (len * 8)) - 1);
+        if w != REDZONE_MAGIC & ((1u64 << (len * 8)) - 1) {
+            bad = Some((which, w));
+            break;
+        }
+    }
+    if let Some((which, w)) = bad {
+        static RZ_N: core::sync::atomic::AtomicUsize =
+            core::sync::atomic::AtomicUsize::new(0);
+        let n = RZ_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        if n < 8 {
+            crate::pr_err!(
+                "slub_debug: red-zone smash ({}) obj={:#x} guard={:#x} (expected {:#x}) — a live write crossed the object's size",
+                which,
+                addr,
+                w,
+                REDZONE_MAGIC
+            );
+            crate::debug::taint::add_taint(crate::debug::taint::TaintFlags::BAD_PAGE);
+        }
+    }
+}
+
+/// Repaint both red zones of the slot serving `addr` of class `ci`
+/// (free path: the guards start the next tenancy fresh).
+fn redzone_fill(addr: usize, ci: usize) {
+    if !slub_on() {
+        return;
+    }
+    let s = CLASSES[ci];
+    let bytes = REDZONE_MAGIC.to_le_bytes();
+    let left = addr - REDZONE_SIZE;
+    let right = addr + s;
+    {
+        let mut i = 0usize;
+        while i < REDZONE_SIZE - 2 {
+            super::edges::sa_write_u16(left + i, u16::from_le_bytes([bytes[i], bytes[i + 1]]));
+            i += 2;
+        }
+    }
+    {
+        let mut i = 0usize;
+        while i < REDZONE_SIZE {
+            super::edges::sa_write_u16(right + i, u16::from_le_bytes([bytes[i], bytes[i + 1]]));
+            i += 2;
+        }
+    }
+}
+
 pub fn free(addr: usize) -> bool {
     let (heap_start, heap_end) = crate::mm::buddy_allocator::GLOBAL_ALLOCATOR.heap_bounds();
     if heap_start == 0 || addr < heap_start || addr >= heap_end {
@@ -718,8 +806,13 @@ pub fn free(addr: usize) -> bool {
     }
     // slub_debug: fill the freed object with POISON_FREE before it
     // parks in a magazine or freelist — the handout-time check then
-    // names any write that touched the dead object.
+    // names any write that touched the dead object. The red zones of
+    // the slot are REPAINTED too: a crossing that smashed them while
+    // the object was live is erased here, but the crossing that happens
+    // AFTER this free is caught at the handout check (write-after-free
+    // report) — both faces of the overflow family are covered.
     poison_fill(addr, CLASSES[ci_guess]);
+    redzone_fill(addr, ci_guess);
 
     // Interrupt context never touches a row (106th restructure — see
     // alloc()'s routing comment): the screen-then-push below runs in a
@@ -1048,7 +1141,7 @@ pub fn census_peek(ci: usize, per_page: usize) {
         let mut i = 0usize;
         while i < objs && i < per_page.max(16) {
             // SAFETY: live slab page of this class; slot in bounds.
-            let p = page_addr + fo + i * s;
+            let p = page_addr + fo + i * stride_of(s) + REDZONE_SIZE;
             let a0 = super::edges::sa_read_u64(p);
             if a0 != 0 {
                 let mut k = 0usize;
@@ -1150,7 +1243,7 @@ pub fn census_peek3(ci: usize) {
         let mut i = 0usize;
         while i < objs {
             // SAFETY: live slab page of this class; slot in bounds.
-            let p = page_addr + fo + i * s;
+            let p = page_addr + fo + i * stride_of(s) + REDZONE_SIZE;
             let a0 = super::edges::sa_read_u64(p);
             let a1 = super::edges::sa_read_u64(p + 8);
             let a2 = super::edges::sa_read_u64(p + 16);

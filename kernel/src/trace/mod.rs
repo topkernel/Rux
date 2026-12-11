@@ -1643,46 +1643,6 @@ tracepoints! {
         )
     };
 
-    /// rux:fuxstuck — one FUX-STUCK census row of the futex-stuck
-    /// census (dfx-migrate migration of the bespoke `rux:fuxstuck (retired dfx=fuxstuck)`
-    /// switch; the event IS the family's gate — arm it via
-    /// `trace_event=` or `set_event`, and the census, the RWFRZ freeze
-    /// machinery, the reader scans and the wake-verdict hooks all run,
-    /// with their serial prints as echo consumers of this same enable).
-    /// The row carries the representative waiter of one stuck word:
-    /// tgid/tid, the uaddr and mm identity, waiter count, the park-age
-    /// window in seconds, and the stuck thread's entry syscall/epc.
-    /// The full FUX-STUCK serial line carries more context (fval, fto,
-    /// the tgidthr histogram) — the record carries what identifies the
-    /// hit offline.
-    EVENT_FUXSTUCK / fuxstuck_fmt / trace_fuxstuck :
-        "rux", "fuxstuck", 61,
-    print: "\"tgid=%d tid=%d uaddr=%#lx mm=%#lx n=%u age=%us..%us sys=%d epc=%#lx\", REC->tgid, REC->tid, REC->uaddr, REC->mm, REC->n, REC->age_min, REC->age_max, REC->sys, REC->epc",
-    fields: "\tfield:pid_t tgid;\toffset:8;\tsize:4;\tsigned:1;\n\
-             \tfield:pid_t tid;\toffset:12;\tsize:4;\tsigned:1;\n\
-             \tfield:unsigned long uaddr;\toffset:16;\tsize:8;\tsigned:0;\n\
-             \tfield:unsigned long mm;\toffset:24;\tsize:8;\tsigned:0;\n\
-             \tfield:__u32 n;\toffset:32;\tsize:4;\tsigned:0;\n\
-             \tfield:__u32 age_min;\toffset:36;\tsize:4;\tsigned:0;\n\
-             \tfield:__u32 age_max;\toffset:40;\tsize:4;\tsigned:0;\n\
-             \tfield:int sys;\toffset:44;\tsize:4;\tsigned:1;\n\
-             \tfield:unsigned long epc;\toffset:48;\tsize:8;\tsigned:0;\n",
-    call (tgid: u32, tid: u32, uaddr: u64, mm: u64, n: u32, age_min: u32,
-          age_max: u32, sys: i32, epc: u64),
-    render |args: &[u64; TRACE_ARGS]| {
-        format!(
-            "tgid={} tid={} uaddr={:#x} mm={:#x} n={} age={}s..{}s sys={} epc={:#x}",
-            args[0] as u32,
-            args[1] as u32,
-            args[2],
-            args[3],
-            args[4] as u32,
-            args[5] as u32,
-            args[6] as u32,
-            args[7] as i32,
-            args[8],
-        )
-    };
 
     /// rux:txnhang — one TXN-HANG hit of the in-flight binder
     /// transaction audit (dfx-migrate migration of `rux:txnhunt (retired dfx=txnhunt)`;
@@ -1906,27 +1866,6 @@ tracepoints! {
         )
     };
 
-    /// rux:parkdump — the futex park-dump family (retired token `rux:parkdump (retired dfx=parkdump)`; the
-    /// event IS the gate — the RWFRZ writer-park dump and the APP-PARK
-    /// child dump with their APPMAP/fd-table companions). One row per
-    /// park dump: pid=the parked task, a=jiffies. The multi-line dumps
-    /// stay serial (echo consumers of the same enable).
-    EVENT_PARKDUMP / parkdump_fmt / trace_parkdump :
-        "rux", "parkdump", 72,
-    print: "\"kind=%s pid=%d a=%#lx b=%#lx\", __print_symbolic(REC->kind, { 0, \"RWFRZ_PARK\" }, { 1, \"APP_PARK\" }), REC->kind, REC->pid, REC->a, REC->b",
-    fields: "\tfield:__u32 kind;\toffset:8;\tsize:4;\tsigned:0;\n\
-             \tfield:pid_t pid;\toffset:12;\tsize:4;\tsigned:1;\n\
-             \tfield:unsigned long a;\toffset:16;\tsize:8;\tsigned:0;\n\
-             \tfield:unsigned long b;\toffset:24;\tsize:8;\tsigned:0;\n",
-    call (kind: u32, pid: u32, a: u64, b: u64),
-    render |args: &[u64; TRACE_ARGS]| {
-        let kind = match args[0] {
-            0 => "RWFRZ_PARK",
-            1 => "APP_PARK",
-            _ => "?",
-        };
-        format!("kind={} pid={} a={:#x} b={:#x}", kind, args[1] as i32, args[2], args[3])
-    };
 
     /// rux:sleepsnap — the S-state entry-frame snapshot family (retired token
     /// `rux:sleepsnap (retired dfx=sleepsnap)`; the event IS the gate — the khungtaskd-cadence

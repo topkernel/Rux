@@ -2285,15 +2285,11 @@ pub fn preempt_check_wake(task: *mut Task) {
     }
 }
 
-/// 63rd session (strand-wall hunt): gate for the persistent per-task
-/// pick/wake history. The OH boots carry rux:fuxstuck (retired dfx=fuxstuck) (the census burst)
-/// without schedtrace, and the 61st's burst-sampled RUNQ-STRAND missed
-/// the wheel thread's refusal input — so the history follows the census
-/// gate too. One relaxed switch-table load per event.
+/// Gate for the persistent per-task pick/wake history: the schedtrace
+/// diagnostic (the census burst gate it used to follow is gone).
 #[inline]
 pub fn sched_hist_armed() -> bool {
-    crate::trace::EVENT_FUXSTUCK.armed()
-        || crate::trace::EVENT_SCHEDTRACE.armed()
+    crate::trace::EVENT_SCHEDTRACE.armed()
 }
 
 /// Append one event to `task`'s persistent scheduler-history ring
@@ -7673,4 +7669,16 @@ pub fn grq_publish_init() {
 pub fn secondary_idle_table_base() -> usize {
     // INV-SCE-4: address-of only, no access — safe.
     core::ptr::addr_of!(__secondary_idle_tasks) as usize
+}
+
+/// GRQ layout audit (wedge forensics): the field offsets the RT-HEADS
+/// re-link's init cycle depends on — (lock, rt_rq, rt queue, size).
+/// Same-file accessor because the audited fields are private.
+pub fn grq_layout_offsets() -> (usize, usize, usize, usize) {
+    (
+        core::mem::offset_of!(GlobalRunQueue, lock),
+        core::mem::offset_of!(GlobalRunQueue, rt_rq),
+        crate::sched::rt::rt_queue_offset(),
+        core::mem::size_of::<crate::sched::rt::RtRunQueue>(),
+    )
 }
