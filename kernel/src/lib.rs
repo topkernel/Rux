@@ -46,6 +46,17 @@ pub fn print_status_ex(module: &str, desc: &str, success: Option<bool>) {
     }
     let mut line = [0u8; 512];
     let mut n = 0usize;
+    // The stamp LEADS the line (the reference's printk.time prefix shape:
+    // "[    0.000000] module: text") — stamping after the text glued the
+    // boot clock onto the line tail.
+    let rt = crate::arch::cpu::read_time() as u64;
+    let hz = crate::config::TIMER_CLOCK_FREQ_HZ as u64;
+    let stamp = alloc::format!(
+        "[{:5}.{:06}] ",
+        (rt / hz) as u64,
+        ((rt % hz) * 1_000_000 / hz) as u64
+    );
+    push(&mut line, &mut n, stamp.as_bytes());
     push(&mut line, &mut n, module.as_bytes());
     push(&mut line, &mut n, b": ");
     push(&mut line, &mut n, desc.as_bytes());
@@ -61,14 +72,6 @@ pub fn print_status_ex(module: &str, desc: &str, success: Option<bool>) {
     // works from the first instruction and the divisor is the boot freq
     // constant. Pre-calibration lines stamp [ 0.000000] like the
     // reference's early records.
-    let rt = crate::arch::cpu::read_time() as u64;
-    let hz = crate::config::TIMER_CLOCK_FREQ_HZ as u64;
-    let stamp = alloc::format!(
-        "[{:5}.{:06}] ",
-        (rt / hz) as u64,
-        ((rt % hz) * 1_000_000 / hz) as u64
-    );
-    push(&mut line, &mut n, stamp.as_bytes());
     push(&mut line, &mut n, b"\n");
     crate::console::puts_bytes(&line[..n]);
 }
