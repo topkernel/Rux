@@ -7670,15 +7670,3 @@ pub fn secondary_idle_table_base() -> usize {
     // INV-SCE-4: address-of only, no access — safe.
     core::ptr::addr_of!(__secondary_idle_tasks) as usize
 }
-
-/// GRQ layout audit (wedge forensics): the field offsets the RT-HEADS
-/// re-link's init cycle depends on — (lock, rt_rq, rt queue, size).
-/// Same-file accessor because the audited fields are private.
-pub fn grq_layout_offsets() -> (usize, usize, usize, usize) {
-    (
-        core::mem::offset_of!(GlobalRunQueue, lock),
-        core::mem::offset_of!(GlobalRunQueue, rt_rq),
-        crate::sched::rt::rt_queue_offset(),
-        core::mem::size_of::<crate::sched::rt::RtRunQueue>(),
-    )
-}
