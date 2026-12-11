@@ -5833,3 +5833,29 @@ Fix (syscall/memory.rs): addr-unaligned stays EINVAL, len==0 returns
 reference), and every downstream consumer (USER_END bound, coverage
 walk, EACCES scan, PTE rewrite, VMA surgery) uses the aligned length.
 Unit test 8a (tests/mem_mmap.rs) pins both behaviors.
+
+## Unconditional FS-base install round (2026-12-11): the switch-in
+## cached-mirror skip started fork+exec children on the wrong TLS
+
+Evidence: the stab-r2 monkey run (Ubuntu 24.04 desktop, merged main
+release kernel) caught fork+exec'd children — dash subshells and dd —
+crashing at `segfault at 0x28` (NULL pointer + 0x28 offset) in the
+loader's first fs-relative access, intermittently, at fixed instruction
+addresses (0x2aaaaab00764 in the loader, 0x555555560976 in dd), with
+the kernel confirming `segv vma[0x28]: unmapped`.
+
+Root cause: the __switch_to FS install skipped the write when the
+incoming task's cached fs_base equaled the outgoing task's, assuming
+the mirror always equals the live MSR. The mirror has a mirror-only
+writer: fork's CLONE_SETTLS arm (set_user_tls) stores the child's TLS
+in the mirror of a task that has not run yet, deferring the MSR write
+to the first switch-in "when it differs". Any window where the mirror
+matches the outgoing task's mirror while the MSR holds that outgoing
+TLS starts the child on the wrong TLS.
+
+Fix (arch/unsafe.rs): the FS base installs UNCONDITIONALLY on every
+switch-in (one wrfsbase with FSGSBASE, one wrmsr without) — the
+reference's __switch_to parity. The class is eliminated by
+construction; the per-switch cost is one instruction. The stab-r3 run
+on the fixed kernel (this round's verification) shows zero segfaults
+through the full desktop boot and monkey window.
