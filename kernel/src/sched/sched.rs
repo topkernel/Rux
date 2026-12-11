@@ -5722,7 +5722,7 @@ pub fn wake_up_enqueue_opt(
 /// itself; a busy lock reports linkage as unknown (None) and the dump
 /// labels it, exactly like the skipped pid-hash buckets.
 pub fn grq_diag_cfs_linked(task: *mut crate::process::task::Task) -> Option<bool> {
-    if task.is_null() {
+    if task.is_null() || !crate::sched::sched::grq_is_ready() {
         return Some(false);
     }
     // SAFETY: GRQ is initialized before the first task exists; the scan
@@ -5752,6 +5752,11 @@ pub static SCHED_CALLS: [core::sync::atomic::AtomicU64; MAX_CPUS] =
 /// counter the idle fast path trusts) versus the per-class queue depths it is
 /// supposed to mirror. A divergence pins the counter-drift engine in one shot.
 pub fn grq_diag_counts() -> (usize, u64, u64, u64) {
+    // The watchdog can fire pre-init (an early-boot long hold); report
+    // zeros instead of panicking inside a diagnostic.
+    if !crate::sched::sched::grq_is_ready() {
+        return (0, 0, 0, 0);
+    }
     let g = grq();
     (
         g.nr_running.load(core::sync::atomic::Ordering::Relaxed),
@@ -5819,6 +5824,12 @@ pub fn grq_diag_cpu_currents() -> [(
 }
 
 fn g_diag_idle_bit(cpu: usize) -> bool {
+    // The deadlock watchdog can fire before the scheduler is up (an
+    // early-boot long hold); the GRQ word does not exist yet — report
+    // "not idle" instead of panicking inside a diagnostic.
+    if !crate::sched::sched::grq_is_ready() {
+        return false;
+    }
     grq().idle_cpus.load(core::sync::atomic::Ordering::Relaxed) & (1u32 << cpu) != 0
 }
 
