@@ -877,23 +877,6 @@ impl Dentry {
 
     /// Get inode
     pub fn get_inode(&self) -> Option<IArc> {
-        // Recursive-locking detector (the reference lockdep's
-        // "possible recursive locking" shape): a cpu re-acquiring a
-        // raw spinlock it already holds spins forever with no holder
-        // to wake it — the OH-boot early wedge (2026-12-11). Detect at
-        // the use site, name the dentry, then panic with the caller
-        // chain instead of wedging silently.
-        if self.inode.held_by_current_cpu() {
-            crate::pr_err!(
-                "RECURSIVE inode lock: dentry={:?}",
-                self.get_name()
-            );
-            panic!(
-                "recursive Dentry::get_inode on dentry {:?} (cpu {})",
-                self.get_name(),
-                crate::arch::smp::cpu_id()
-            );
-        }
         self.inode.lock().clone()
     }
 

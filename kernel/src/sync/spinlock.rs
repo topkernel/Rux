@@ -1020,14 +1020,6 @@ impl<T> Spinlock<T> {
     /// raw caller; see `spin_may_preempt` for the full guard set.
     #[inline]
     #[track_caller]
-    /// Recursive-locking detector aid (the reference lockdep's
-    /// "possible recursive locking" shape): true when THIS cpu already
-    /// holds the raw word. Cold path — diagnostic use sites only.
-    pub(crate) fn held_by_current_cpu(&self) -> bool {
-        crate::sync::spinlock::rawspin_locked_word(&self.raw)
-            == (crate::arch::smp::cpu_id() as u32 + 1)
-    }
-
     pub fn lock(&self) -> SpinlockGuard<'_, T> {
         preempt_disable();
         self.raw.lock();
