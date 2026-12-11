@@ -153,7 +153,6 @@ pub struct RecvQueue {
 /// (bind / connect-inherit / autobind — all cold paths).
 pub const TAP_HILOG: u8 = 1; // .../hilogInput or .../hilogd.server
 pub const TAP_PARAM: u8 = 2; // .../paramservice listener
-pub const TAP_SPAWN: u8 = 4; // .../<x>Spawn listener
 
 /// AF_UNIX socket
 pub struct UnixSocket {
@@ -499,9 +498,6 @@ impl UnixSocket {
             }
             if n.ends_with("paramservice") {
                 cls |= TAP_PARAM;
-            }
-            if n.ends_with("Spawn") {
-                cls |= TAP_SPAWN;
             }
         }
         *self.src_arc.lock() = name.map(|n| Arc::from(n.as_str()));
@@ -1736,29 +1732,6 @@ pub fn unix_connect(
             // park never registered on this socket (poll_wait routing
             // bug); entries>0 with woken>0 but awakened==0 is the VW
             // sticky-skip lost wake (entry marked, task never scheduled).
-            if crate::trace::EVENT_SOCKSNAP.armed() {
-                let name = server.bound_name.lock().clone();
-                if name.as_deref().map(|n| n.ends_with("Spawn")).unwrap_or(false) {
-                    let (tot, won) = server.wait_queue.vw_queue_census();
-                    let awok = server.wait_queue.wake_up_all();
-                    crate::pr_warn!(
-                        "socksnap: CONNECT pid={} -> {} (server fid={:#x}) wq=({},{}) woke={}",
-                        crate::process::current_pid(),
-                        key_shown(name.as_deref().unwrap_or("?")),
-                        fid,
-                        tot,
-                        won,
-                        awok
-                    );
-                    // b20: the khungtaskd snapshot cadence wedges after its
-                    // first pass, so pin the watching epolls' counters to
-                    // THIS connect's timeline (waits/rep discrimination for
-                    // the epoll_pwait wedge; 5060e524 fixed the purge —
-                    // this verifies the listener interest now survives
-                    // spawn-child exits).
-                    crate::syscall::misc::epoll_dump_for_file(fid);
-                }
-            }
             Ok(())
         }
         UnixKind::Dgram => {
@@ -2285,43 +2258,6 @@ pub fn unix_send(
         // 111st: eof_m mirror (stored before every eof write).
         if target.eof_m.load(Ordering::Acquire) {
             return Err(-32); // EPIPE
-        }
-
-        // rux:socksnap (retired dfx=socksnap) (launcher-chain hunt, b16): dump the head of every
-        // message whose receiving end belongs to a Spawn-family listener
-        // (AppSpawn/NativeSpawn/CJAppSpawn/HybridSpawn). The OH request
-        // carries the target process name as a C string inside the struct,
-        // so hex+printable of the first 64 bytes names the app being asked
-        // for. Replies from appspawn ride the same socket in the other
-        // direction (target = client socket, no Spawn bound name) and stay
-        // silent — only requests print.
-        if crate::trace::EVENT_SOCKSNAP.armed()
-            && !data.is_empty()
-        {
-            // leg-34: the Spawn classification is cached in tap_class at
-            // bind time — no bound_name lock/scan per send.
-            let is_spawn = target.tap_class.load(Ordering::Acquire) & TAP_SPAWN != 0;
-            if is_spawn {
-                let n = data.len().min(64);
-                let mut hex = alloc::string::String::new();
-                for i in 0..n {
-                    hex.push_str(&alloc::format!("{:02x}", data[i]));
-                }
-                let mut txt: alloc::vec::Vec<u8> = alloc::vec::Vec::with_capacity(n);
-                for &b in &data[..n] {
-                    txt.push(if b >= 0x20 && b < 0x7f { b } else { b'.' });
-                }
-                let s = core::str::from_utf8(&txt).unwrap_or("");
-                let name = target.bound_name.lock().clone();
-                crate::pr_warn!(
-                    "socksnap: REQ pid={} -> {} len={} hex={} txt={}",
-                    crate::process::current_pid(),
-                    key_shown(name.as_deref().unwrap_or("?")),
-                    data.len(),
-                    hex,
-                    s
-                );
-            }
         }
 
         // hilog tap (drm/ui bring-up): OH's userspace log lines exist
@@ -3564,37 +3500,6 @@ pub fn is_unix_file(file: &File) -> bool {
         .is_some_and(|ops| core::ptr::eq(ops as *const _, &UNIX_SOCKET_OPS as *const _))
 }
 
-/// oh67: diagnostic readiness snapshot for a parked poll's unix-socket
-/// fd — (bound name, recv segments, recv charge bytes, peer alive,
-/// accept backlog). Census contexts only; read-only.
-pub fn oh67_unix_ready(file: &File) -> Option<(String, usize, usize, bool, usize)> {
-    if !is_unix_file(file) {
-        return None;
-    }
-    // UNIX_SOCKET_OPS files carry an Arc<UnixSocket> in private_data,
-    // installed at creation; private() is the audited resolver.
-    let sk: &UnixSocket = file
-        .private_data_ptr()
-        .map(|p| {
-            // INV-NETARC-1 — UNIX_SOCKET_OPS files carry an
-            // Arc<UnixSocket> installed at creation (file-lifetime;
-            // read-only here; audited raw-ref edge).
-            crate::net::edges::raw_ref(p as *const UnixSocket)
-        })?;
-    let name = sk
-        .bound_name
-        .lock()
-        .clone()
-        .unwrap_or_else(|| "?".into());
-    let (segs, charge) = {
-        let q = sk.recv_queue.lock();
-        (q.segs.len(), q.charge)
-    };
-    let peer_alive = sk.peer.lock().as_ref().and_then(|w| w.upgrade()).is_some();
-    let accept_n = sk.accept_queue.lock().len();
-    Some((name, segs, charge, peer_alive, accept_n))
-}
-
 /// Size of the on-stack drain bounce (see unix_read_user). Kernel-stack
 /// safe; covers hilogd-class records (74 B), the pbench p5 record shape,
 /// and the few-segment queue depths the serialized regime produces.
@@ -4381,153 +4286,6 @@ pub fn unix_getsockopt(sock: &Arc<UnixSocket>, level: i32, optname: i32) -> Resu
 // ============================================================================
 
 
-/// 53rd session (hilogd drain hunt): park-side AF_UNIX wait-object audit.
-///
-/// For every S-state task parked in a socket syscall (recvfrom/recvmsg/
-/// sendto/writev), resolve the fd to its UnixSocket and print the
-/// socket's receive-queue depth (segments + charge) TOGETHER with the
-/// socket wait-queue census (entries + woken flags) at park time.
-///
-/// The discriminator this buys (reference: af_unix.c readers wait on
-/// sk->sk_wq and every enqueue wakes them — a parked reader with a
-/// NON-EMPTY recvq is a lost wake; a parked reader with an empty recvq
-/// and parked writers on the peer is a drain-side freeze):
-///   recvq=0 + peer writers parked      -> the DRAIN is the problem
-///   recvq>0 + reader asleep + woken=0  -> LOST WAKE (our bug)
-///   recvq>0 + reader asleep + woken=1  -> sticky-skip W1 class
-///
-/// Piggybacks on rux:sleepsnap (retired dfx=sleepsnap) (same hunting boots; zero cost off).
-/// Deduped on (tid, sys, fd, segs, charge): a queue that GROWS while
-/// its reader sleeps reprints — that line is the smoking gun.
-pub fn unix_park_audit() {
-    if !crate::trace::EVENT_SLEEPSNAP.armed() {
-        return;
-    }
-    use core::fmt::Write as _;
-    let mut out = alloc::string::String::new();
-    crate::sched::for_each_task(|task| {
-        // INV-PROC-BORROW-1 hatch row — callback runs under the
-        // pid-hash bucket lock (same contract as sleep_snapshot); reads
-        // confined to the task's own fields, its entry frame, its
-        // fdtable and the socket objects (audited borrow edge).
-        {
-            let tk = crate::process::edges::borrow_task_shared(task);
-            if tk.pid() == 0 {
-                return;
-            }
-            if !tk.state().contains(crate::process::task::TaskState::INTERRUPTIBLE) {
-                return;
-            }
-            let Some(top) = tk.kernel_stack_top_checked() else {
-                return;
-            };
-            if top == 0 {
-                return;
-            }
-            // INV-NET-DIAG-1 — diagnostic read of the parked task's own
-            // entry frame (top from kernel_stack_top_checked, non-zero
-            // checked above; audited edge, per-arch arms inside).
-            let (sys, a0) = crate::net::edges::entry_sys_args(top);
-            // x86_64: 45=recvfrom 47=recvmsg 44=sendto 20=writev.
-            // riscv: 207=recvfrom 211=recvmsg 206=sendto 66=writev.
-            #[cfg(feature = "x86_64")]
-            let wanted = matches!(sys, 45 | 47 | 44 | 20);
-            #[cfg(feature = "riscv64")]
-            let wanted = matches!(sys, 207 | 211 | 206 | 66);
-            #[cfg(not(any(feature = "x86_64", feature = "riscv64")))]
-            let wanted = false;
-            if !wanted {
-                return;
-            }
-            let fd = a0 as usize;
-            let Some(fdt) = tk.try_fdtable() else {
-                return;
-            };
-            let Some(file) = fdt.get_file(fd) else {
-                return;
-            };
-            let Some(sock) = unix_of_file_diag(&file) else {
-                return;
-            };
-            let (segs, charge) = {
-                let q = sock.recv_queue.lock();
-                (q.segs.len(), q.charge)
-            };
-            let (wq_total, wq_woken) = sock.wait_queue.vw_queue_census();
-            // Dedup ring: (tid, sys, fd, segs, charge).
-            {
-                const N: usize = 128;
-                static P: [core::sync::atomic::AtomicU64; N] =
-                    [const { core::sync::atomic::AtomicU64::new(0) }; N];
-                static C: [core::sync::atomic::AtomicU64; N] =
-                    [const { core::sync::atomic::AtomicU64::new(0) }; N];
-                static CUR: core::sync::atomic::AtomicUsize =
-                    core::sync::atomic::AtomicUsize::new(0);
-                let tid = tk.pid() as u64;
-                let packed = (tid << 32) | ((sys & 0xff) << 24) | ((fd as u64 & 0xff) << 16) | (segs as u64 & 0xffff);
-                for i in 0..N {
-                    if P[i].load(core::sync::atomic::Ordering::Relaxed) == packed
-                        && C[i].load(core::sync::atomic::Ordering::Relaxed) == charge as u64
-                    {
-                        return;
-                    }
-                }
-                let idx = CUR.fetch_add(1, core::sync::atomic::Ordering::Relaxed) % N;
-                P[idx].store(packed, core::sync::atomic::Ordering::Relaxed);
-                C[idx].store(charge as u64, core::sync::atomic::Ordering::Relaxed);
-            }
-            let name = sock
-                .bound_name
-                .lock()
-                .clone()
-                .unwrap_or_else(|| String::from("?"));
-            let peer = sock
-                .dgram_peer
-                .lock()
-                .clone()
-                .unwrap_or_else(|| String::from("-"));
-            let comm = tk.comm();
-            let name_s = core::str::from_utf8(&comm[..])
-                .unwrap_or("")
-                .trim_end_matches('\0');
-            let _ = writeln!(
-                out,
-                "upark: tid {} {} sys={} fd={} name={} peer={} segs={} charge={} wq={}/{}",
-                tk.pid(),
-                name_s,
-                sys,
-                fd,
-                key_shown(&name),
-                key_shown(&peer),
-                segs,
-                charge,
-                wq_woken,
-                wq_total
-            );
-        }
-    });
-    if !out.is_empty() {
-        let mut rest = out.as_str();
-        while !rest.is_empty() {
-            let mut cut = rest.len().min(240);
-            if cut < rest.len() {
-                // ohc47: boundary backoff BEFORE the rfind slice (a
-                // multi-byte char straddling cut panics rest[..cut]).
-                while cut > 0 && !rest.is_char_boundary(cut) {
-                    cut -= 1;
-                }
-                if let Some(nl) = rest[..cut].rfind('\n') {
-                    if nl + 1 > 0 {
-                        cut = nl + 1;
-                    }
-                }
-            }
-            let (chunk, tail) = rest.split_at(cut);
-            crate::pr_info!("{}", chunk);
-            rest = tail;
-        }
-    }
-}
 
 /// 118th param-sender hunt: resolve the connected PEER of a unix-socket
 /// File as a strong Arc (None = not a unix socket / no live peer). Read
