@@ -17,10 +17,25 @@ use alloc::sync::Arc;
 use alloc::string::String;
 use alloc::borrow::ToOwned;
 use alloc::vec::Vec;
+use crate::sync::deferred_arc::{
+    drain_batch, DeferredArc, DeferredArcInner, DeferredFree, DeferredPtr, DeferredWeak,
+};
 use crate::sync::spinlock::Spinlock;
+use core::marker::PhantomData;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicPtr, AtomicUsize, Ordering};
 use crate::fs::inode::Inode;
+use crate::fs::inode::IArc;
 use crate::fs::mount::MntFlags;
+
+/// The deferred-release strong reference to a dentry. The LAST release
+/// parks the inner allocation in DENTRY_RET_DENTRY; the real free
+/// happens in a reader-quiescent drain (INV-VFS-WALK-4). Layout- and
+/// API-compatible with alloc::sync::Arc, so the raw adopt edges keep
+/// their arithmetic.
+pub type DArc = DeferredArc<Dentry>;
+/// The deferred-release weak reference to a dentry (std semantics:
+/// upgrade() fails once the strong count is zero).
+pub type DWeak = DeferredWeak<Dentry>;
 
 /// Dentry state flags
 ///
@@ -74,7 +89,7 @@ pub enum DentryState {
 /// it transparently switches to `root` (the mounted filesystem's root dentry).
 pub struct VfsMountInternal {
     /// Root dentry of the mounted filesystem
-    pub root: Arc<Dentry>,
+    pub root: DArc,
     /// Mount flags (interior-mutable: mount(2) with MS_REMOUNT updates them
     /// in place while concurrent lookups read them on other CPUs)
     pub flags: Spinlock<MntFlags>,
@@ -98,7 +113,7 @@ pub struct VfsMountInternal {
 static MOUNT_SEQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 impl VfsMountInternal {
-    pub fn new(root: Arc<Dentry>, flags: MntFlags) -> Self {
+    pub fn new(root: DArc, flags: MntFlags) -> Self {
         Self {
             root,
             flags: Spinlock::new(flags),
@@ -180,15 +195,29 @@ static DENTRY_SLOW_READ: Spinlock<()> = Spinlock::new(());
 /// add_child displacement / clear / rehome) whose last strong reference
 /// may still be racing a banked reader — parked until a drain observes
 /// every reader bank at zero.
-static DENTRY_RET_DENTRY: Spinlock<Vec<Arc<Dentry>>> = Spinlock::new(Vec::new());
+static DENTRY_RET_DENTRY: Spinlock<Vec<DeferredPtr<Dentry>>> =
+    Spinlock::new(Vec::new());
 
 /// Inodes swapped out of a dentry's inode slot (set_inode / clear_inode)
 /// — same parking discipline.
-static DENTRY_RET_INODE: Spinlock<Vec<Arc<Inode>>> = Spinlock::new(Vec::new());
+pub(crate) static DENTRY_RET_INODE: Spinlock<Vec<DeferredPtr<Inode>>> =
+    Spinlock::new(Vec::new());
 
 /// Drain give-up counter (dfx observability, FdTable discipline): a
 /// drain that could not observe all banks at zero within its spin budget
 /// defers the retired drop to the next writer.
+/// Park threshold: when the queues grow past this many pending frees,
+/// the parking release attempts a drain (bounded memory, amortized
+/// scan cost).
+pub(crate) const DEFERRED_DRAIN_THRESHOLD: usize = 256;
+
+/// Re-entrancy guard: the drain itself drops parked objects, and a
+/// cascade release (a freed dentry's child map) parks more inners —
+/// the threshold nudge and the Weak notify must NOT re-enter the
+/// drain (DENTRY_SLOW_READ is held; the drain's own loop picks the
+/// cascades up). Set under the slow lock.
+static DRAIN_ACTIVE: AtomicBool = AtomicBool::new(false);
+
 pub static DENTRY_DRAIN_DEFERS: AtomicUsize = AtomicUsize::new(0);
 
 /// Walk-scoped reader claim. `acquire()` bumps this CPU's bank (SeqCst —
@@ -236,13 +265,66 @@ impl Drop for WalkClaim {
 /// Park a detached dentry until a reader-quiescent drain (see the
 /// protocol comment above). Called by the child-map mutators with the
 /// removed Arc in hand.
-fn retire_dentry_arc(a: Arc<Dentry>) {
-    DENTRY_RET_DENTRY.lock_irqsave().push(a);
+fn retire_dentry_arc(a: DArc) {
+    drop(a);
+}
+
+/// INV-VFS-WALK-4: the last release of a Dentry parks the inner
+/// allocation; the drain (reader-bank quiescent) runs the real free.
+impl DeferredFree for Dentry {
+    fn defer_free(inner: *mut DeferredArcInner<Dentry>) {
+        let n = {
+            let mut v = DENTRY_RET_DENTRY.lock_irqsave();
+            v.push(DeferredPtr(inner, PhantomData));
+            v.len()
+        };
+        if n >= DEFERRED_DRAIN_THRESHOLD {
+            dentry_drain_if_quiescent(true);
+        }
+    }
+    fn weak_released_notify() {
+        dentry_drain_if_quiescent(true);
+    }
+}
+
+/// DeferredFree plumbing for Inode (the impl lives in inode.rs, which
+/// is forbid(unsafe): the raw-queue access stays here).
+pub(crate) fn inode_defer_free(inner: *mut DeferredArcInner<Inode>) {
+    let n = {
+        let mut v = DENTRY_RET_INODE.lock_irqsave();
+        v.push(DeferredPtr(inner, PhantomData));
+        v.len()
+    };
+    if n >= DEFERRED_DRAIN_THRESHOLD {
+        dentry_drain_if_quiescent(true);
+    }
+}
+
+pub(crate) fn inode_weak_notify() {
+    dentry_drain_if_quiescent(true);
+}
+
+/// How many deferred (parked) releases are pending right now.
+pub fn pending_deferred_releases() -> usize {
+    DENTRY_RET_DENTRY.lock_irqsave().len()
+        + DENTRY_RET_INODE.lock_irqsave().len()
+}
+
+/// Run the quiescent drain until the queues stop shrinking (bounded
+/// passes — parked inners with live user Weaks legitimately stay).
+pub fn drain_now_for_test() {
+    for _ in 0..16 {
+        let before = pending_deferred_releases();
+        dentry_drain_if_quiescent(true);
+        if pending_deferred_releases() >= before {
+            break;
+        }
+    }
 }
 
 /// Park a swapped-out inode (set_inode / clear_inode).
-fn retire_inode_arc(a: Arc<Inode>) {
-    DENTRY_RET_INODE.lock_irqsave().push(a);
+pub(crate) fn retire_inode_arc(a: IArc) {
+    drop(a);
 }
 
 /// (stat-2x lane) Park a replaced big-memo table (a banked walk reader
@@ -265,6 +347,19 @@ static DENTRY_RET_MEMO: Spinlock<Vec<alloc::boxed::Box<BigMemoTable>>> =
 /// pre-check). Called by the mutators after every retire and (cheaply)
 /// when their retired lists have grown past the drain threshold.
 pub fn dentry_drain_if_quiescent(parked: bool) {
+    // A re-entrant call (a cascade nudge from inside the drop pass)
+    // would self-deadlock on DENTRY_SLOW_READ; the running drain's
+    // loop owns the work.
+    if DRAIN_ACTIVE.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    // (the flag is cleared on every exit path below)
+    let result = drain_quiescent_inner(parked);
+    DRAIN_ACTIVE.store(false, Ordering::Release);
+    let _ = result;
+}
+
+fn drain_quiescent_inner(parked: bool) {
     if !parked {
         // Cheap emptiness check first: most lookups/mutations park
         // nothing and most drains find a previous drain already took
@@ -310,15 +405,44 @@ pub fn dentry_drain_if_quiescent(parked: bool) {
     }
     {
         let _slow = DENTRY_SLOW_READ.lock_irqsave();
-        let taken_d = core::mem::take(&mut *DENTRY_RET_DENTRY.lock_irqsave());
-        let taken_i = core::mem::take(&mut *DENTRY_RET_INODE.lock_irqsave());
-        let taken_m = core::mem::take(&mut *DENTRY_RET_MEMO.lock_irqsave());
-        // Drops run inside the slow-lock scope: any cascade (a dentry's
-        // child map / inode slot releasing further Arcs) cannot race a
-        // banked reader, which by the scan above cannot exist now.
-        drop(taken_d);
-        drop(taken_i);
-        drop(taken_m);
+        // INV-VFS-WALK-4: every parked inner is freed here, under the
+        // slow lock, once no bank is held — the quiescence guarantee
+        // that makes the walk's raw mirrors sound by construction.
+        // Cascades (a freed dentry's child map releasing child DArcs)
+        // re-park their own inners; loop until a full pass frees
+        // nothing. Parked inners whose user Weaks are still alive are
+        // carried back (std semantics: the free waits for the last
+        // Weak; their later Weak release nudges the drain again).
+        loop {
+            let taken_d = core::mem::take(&mut *DENTRY_RET_DENTRY.lock_irqsave());
+            let taken_i = core::mem::take(&mut *DENTRY_RET_INODE.lock_irqsave());
+            let taken_m = core::mem::take(&mut *DENTRY_RET_MEMO.lock_irqsave());
+            // Free what the reader quiescence makes freeable; keep
+            // inners with live user Weaks back. The raw-pointer work
+            // lives in drain_batch (sync/deferred_arc.rs).
+            let (freed_d, keep_d) = drain_batch(
+                taken_d.into_iter().map(|q| q.0).collect(),
+            );
+            let (freed_i, keep_i) = drain_batch(
+                taken_i.into_iter().map(|q| q.0).collect(),
+            );
+            drop(taken_m);
+            if !keep_d.is_empty() {
+                DENTRY_RET_DENTRY
+                    .lock_irqsave()
+                    .extend(keep_d.into_iter().map(|p| DeferredPtr(p, PhantomData)));
+            }
+            if !keep_i.is_empty() {
+                DENTRY_RET_INODE
+                    .lock_irqsave()
+                    .extend(keep_i.into_iter().map(|p| DeferredPtr(p, PhantomData)));
+            }
+            if freed_d == 0 && freed_i == 0 {
+                // Nothing freed this pass: everything parked is held
+                // by live user Weaks — stop.
+                break;
+            }
+        }
     }
 }
 
@@ -334,16 +458,16 @@ pub fn dentry_drain_if_quiescent(parked: bool) {
 /// blocks the deferred-retirement drain that would otherwise free the
 /// target; increment_strong_count + from_raw under that claim is the
 /// audited adopt edge. Both adopt fns and every call site ride it.)
-pub fn dentry_arc_from_raw(p: *const Dentry) -> Arc<Dentry> {
-    crate::fs::edges::arc_adopt(p)
+pub fn dentry_arc_from_raw(p: *const Dentry) -> DArc {
+    crate::fs::edges::darc_adopt(p)
 }
 
 /// Same as [`dentry_arc_from_raw`] for inodes (the inode pointer mirror).
 ///
 /// # Safety
 /// See [`dentry_arc_from_raw`]; `p` non-null, loaded under a claim.
-pub fn inode_arc_from_raw(p: *const Inode) -> Arc<Inode> {
-    crate::fs::edges::arc_adopt(p)
+pub fn inode_arc_from_raw(p: *const Inode) -> IArc {
+    crate::fs::edges::iarc_adopt(p)
 }
 
 /// FNV-1a over the component bytes — the memo slot key.
@@ -480,11 +604,11 @@ pub struct Dentry {
     /// dentry name (last component, e.g. "null" not "/dev/null")
     pub name: Spinlock<String>,
     /// parent directory entry
-    pub parent: Spinlock<Option<Arc<Dentry>>>,
+    pub parent: Spinlock<Option<DArc>>,
     /// child dentries (name -> dentry mapping)
-    pub children: Spinlock<BTreeMap<String, Arc<Dentry>>>,
+    pub children: Spinlock<BTreeMap<String, DArc>>,
     /// associated inode
-    pub inode: Spinlock<Option<Arc<Inode>>>,
+    pub inode: Spinlock<Option<IArc>>,
     /// If this dentry is a mount point, points to the mount descriptor.
     /// None means this dentry is not a mount point.
     pub vfsmount: Spinlock<Option<Arc<VfsMountInternal>>>,
@@ -495,7 +619,7 @@ pub struct Dentry {
     /// `build_path()` cross the mount boundary: a mounted fs root has no
     /// `parent` pointer, so without this hop paths of entries inside a
     /// mount lose the mountpoint prefix (chdir("/proc") stored cwd="/").
-    mountpoint: Spinlock<Option<alloc::sync::Weak<Dentry>>>,
+    mountpoint: Spinlock<Option<DWeak>>,
     /// dentry state
     pub state: Spinlock<DentryState>,
     /// dentry flags
@@ -604,8 +728,8 @@ impl Dentry {
     /// filesystems whose content changes exclusively through VFS
     /// mutations (ext4) — dynamic filesystems (procfs/devfs/sysfs)
     /// change without them and must never memo.
-    pub fn memo_negative(self: &Arc<Self>, name: &str, parent_gen: u64) {
-        let mut guard = self.children.lock();
+    pub fn memo_negative(d: &DArc, name: &str, parent_gen: u64) {
+        let mut guard = d.children.lock();
         if let Some(existing) = guard.get(name) {
             if existing.is_negative() {
                 // Refresh the stamp so a mutation that happened between
@@ -615,7 +739,7 @@ impl Dentry {
             // Positive child: the file exists — nothing to memo.
             return;
         }
-        if self.neg_count.load(Ordering::Acquire) >= Self::NEG_MEMO_CAP {
+        if d.neg_count.load(Ordering::Acquire) >= Self::NEG_MEMO_CAP {
             // Evict one negative child (first found) to keep the bound.
             let victim = guard
                 .iter()
@@ -624,42 +748,44 @@ impl Dentry {
             match victim {
                 Some(v) => {
                     guard.remove(&v);
-                    self.neg_count.fetch_sub(1, Ordering::AcqRel);
+                    d.neg_count.fetch_sub(1, Ordering::AcqRel);
                     // (gap-fs lane) map mutation — retire memo slots
                     // stamped with the older version.
-                    self.children_ver.fetch_add(1, Ordering::Release);
+                    d.children_ver.fetch_add(1, Ordering::Release);
                 }
                 None => {
                     // Counter drift (evictions raced): cap refused this
                     // insert; the next probe re-runs the fs lookup.
-                    self.neg_count
+                    d.neg_count
                         .store(0, Ordering::Release);
                     return;
                 }
             }
         }
-        let d = Arc::new(Dentry::new(alloc::string::String::from(name)));
-        d.set_parent(self.clone());
+        // The parent Arc, captured before the child shadows the name.
+        let parent = d.clone();
+        let d = DArc::new(Dentry::new(alloc::string::String::from(name)));
+        d.set_parent(parent.clone());
         d.negative.store(true, Ordering::Release);
         d.neg_gen.store(parent_gen, Ordering::Release);
         guard.insert(alloc::string::String::from(name), d);
         // (stat-2x lane) negative children count toward the big-table
         // threshold — their lookups should ride the tier-2 memo too.
-        self.big_memo_ensure_locked(&mut guard);
-        self.neg_count.fetch_add(1, Ordering::AcqRel);
+        parent.big_memo_ensure_locked(&mut guard);
+        parent.neg_count.fetch_add(1, Ordering::AcqRel);
         // (gap-fs lane) map mutation — invalidate memo slots stamped
         // with the older version (a slot could otherwise keep serving a
         // hit for a name whose map entry changed under it).
-        self.children_ver.fetch_add(1, Ordering::Release);
+        parent.children_ver.fetch_add(1, Ordering::Release);
     }
 
     /// Set parent directory entry
-    pub fn set_parent(&self, parent: Arc<Dentry>) {
+    pub fn set_parent(&self, parent: DArc) {
         *self.parent.lock() = Some(parent);
     }
 
     /// Set inode
-    pub fn set_inode(&self, inode: Arc<Inode>) {
+    pub fn set_inode(&self, inode: IArc) {
         let old = {
             let mut slot = self.inode.lock();
             // Publish the mirror first: a concurrent banked reader sees
@@ -667,7 +793,7 @@ impl Dentry {
             // replace below, then by its retire until the drain) or the
             // new one (held by the slot) — both valid under the claim.
             self.inode_ptr
-                .store(Arc::as_ptr(&inode) as *mut Inode, Ordering::Release);
+                .store(inode.as_ptr() as *mut Inode, Ordering::Release);
             slot.replace(inode)
         };
         // (perf-path lane) stamp the icache generation this Arc was made
@@ -707,7 +833,7 @@ impl Dentry {
 
     /// Lock-free inode read for standalone callers: claim, load the
     /// mirror, take a strong reference, release.
-    pub fn get_inode_fast(&self) -> Option<Arc<Inode>> {
+    pub fn get_inode_fast(&self) -> Option<IArc> {
         let claim = WalkClaim::acquire();
         let p = self.inode_ptr.load(Ordering::Acquire);
         let out = if p.is_null() {
@@ -733,7 +859,7 @@ impl Dentry {
     }
 
     /// Get inode
-    pub fn get_inode(&self) -> Option<Arc<Inode>> {
+    pub fn get_inode(&self) -> Option<IArc> {
         self.inode.lock().clone()
     }
 
@@ -767,7 +893,7 @@ impl Dentry {
     /// prefix — chdir("/proc") must store cwd="/proc", not "/").
     pub fn build_path_rooted(
         &self,
-        stop: Option<&Arc<Dentry>>,
+        stop: Option<&DArc>,
     ) -> Option<alloc::string::String> {
         let mut components: alloc::vec::Vec<alloc::string::String> = alloc::vec::Vec::new();
         let name = self.get_name();
@@ -787,7 +913,7 @@ impl Dentry {
         // carry the mountpoint prefix. Without this hop, build_path() on
         // the procfs root returned "/" and chdir("/proc") silently stored
         // cwd="/" — cd appeared to have no effect (pwd and ls still saw /).
-        let mut current: Option<Arc<Dentry>> = match self.parent.lock().clone() {
+        let mut current: Option<DArc> = match self.parent.lock().clone() {
             Some(p) => Some(p),
             // `self` is a filesystem root; a mount root climbs from its
             // mountpoint, the global root contributes nothing.
@@ -855,7 +981,7 @@ impl Dentry {
     }
 
     /// Look up a child dentry by name. Returns None if not found.
-    pub fn lookup_child(&self, name: &str) -> Option<Arc<Dentry>> {
+    pub fn lookup_child(&self, name: &str) -> Option<DArc> {
         self.children.lock().get(name).cloned()
     }
 
@@ -887,7 +1013,7 @@ impl Dentry {
             // Arc's map reference keeps the child alive under the claim
             // after our clone drops.
             let c = self.lookup_child(name)?;
-            return Some(Arc::as_ptr(&c));
+            return Some(c.as_ptr());
         }
         let bytes = name.as_bytes();
         let h = child_name_hash(bytes);
@@ -925,12 +1051,12 @@ impl Dentry {
             }
             c
         };
-        child.map(|c| Arc::as_ptr(&c))
+        child.map(|c| c.as_ptr())
     }
 
     /// Lock-free child read for standalone callers: claim, memo/locked
     /// lookup, take a strong reference, release.
-    pub fn lookup_child_fast(&self, name: &str) -> Option<Arc<Dentry>> {
+    pub fn lookup_child_fast(&self, name: &str) -> Option<DArc> {
         let claim = WalkClaim::acquire();
         let out = match self.lookup_child_walk(&claim, name) {
             Some(p) => {
@@ -948,7 +1074,7 @@ impl Dentry {
     /// the plain-field writes race only readers, which the per-slot
     /// seqlock guards. (stat-2x lane) Refills BOTH tiers: the inline
     /// slot and, when the big table exists, its slot for this name.
-    fn refill_memo_locked(&self, name: &str, child: &Arc<Dentry>) {
+    fn refill_memo_locked(&self, name: &str, child: &DArc) {
         if name.len() > CHILD_MEMO_NAME_MAX {
             return;
         }
@@ -974,7 +1100,7 @@ impl Dentry {
             d.hash = h;
             d.name_len = name.len() as u8;
             d.name[..name.len()].copy_from_slice(name.as_bytes());
-            d.child = Arc::as_ptr(child);
+            d.child = child.as_ptr();
         }
         slot.seq.store((s | 1) + 1, Ordering::Release); // even — leave
 
@@ -1006,7 +1132,7 @@ impl Dentry {
                 d.hash = h;
                 d.name_len = name.len() as u8;
                 d.name[..name.len()].copy_from_slice(name.as_bytes());
-                d.child = Arc::as_ptr(child);
+                d.child = child.as_ptr();
             }
             bslot.seq.store((s | 1) + 1, Ordering::Release); // even — leave
         }
@@ -1023,7 +1149,7 @@ impl Dentry {
     /// banked reader may still hold the old base pointer mid-read).
     fn big_memo_ensure_locked(
         &self,
-        guard: &mut crate::sync::spinlock::SpinlockGuard<'_, BTreeMap<String, Arc<Dentry>>>,
+        guard: &mut crate::sync::spinlock::SpinlockGuard<'_, BTreeMap<String, DArc>>,
     ) {
         if guard.len() < CHILD_MEMO_BIG_MIN {
             return;
@@ -1070,7 +1196,7 @@ impl Dentry {
     }
 
     /// Add a child dentry. If a child with the same name exists, it is replaced.
-    pub fn add_child(&self, name: String, child: Arc<Dentry>) {
+    pub fn add_child(&self, name: String, child: DArc) {
         // lb-lane hunt (OH /storage invisibility): pid 1's early tmpfs
         // mounts (/mnt, /mnt/data, /storage — mounted rc=0 at ~1.2 s) are
         // invisible to pid 1 itself by 4.8 s (mkdir under /mnt -> EROFS,
@@ -1147,7 +1273,7 @@ impl Dentry {
     /// cached ramdisk names must not shadow the moved-in filesystem's
     /// root — lookups fall back to the new root inode's directory ops).
     pub fn clear_children(&self) {
-        let old: Vec<Arc<Dentry>> = {
+        let old: Vec<DArc> = {
             let mut guard = self.children.lock();
             core::mem::take(&mut *guard).into_values().collect()
         };
@@ -1166,8 +1292,8 @@ impl Dentry {
     /// attached UNDER the moved root (/proc, /dev, ... — children of the
     /// moved mount's root dentry) must survive the root dentry swap, or
     /// the new root loses its /proc and /dev entirely.
-    pub fn rehome_children_into(&self, into: &Arc<Dentry>) {
-        let moving: Vec<(String, Arc<Dentry>)> = self.children.lock().iter().map(|(k, v)| {
+    pub fn rehome_children_into(&self, into: &DArc) {
+        let moving: Vec<(String, DArc)> = self.children.lock().iter().map(|(k, v)| {
             (k.clone(), v.clone())
         }).collect();
         {
@@ -1239,14 +1365,14 @@ impl Dentry {
     /// Record the mountpoint dentry on a mounted filesystem's ROOT dentry
     /// (the reverse edge of `set_mount`'s mountpoint→root link, held Weak
     /// to avoid an Arc cycle). Set by vfs_mount()/vfs_move_mount().
-    pub fn set_mountpoint_back(&self, mountpoint: Arc<Dentry>) {
-        *self.mountpoint.lock() = Some(Arc::downgrade(&mountpoint));
+    pub fn set_mountpoint_back(&self, mountpoint: DArc) {
+        *self.mountpoint.lock() = Some(DWeak::new_from_arc(&mountpoint));
     }
 
     /// The mountpoint this fs-root dentry is mounted on, if any (see
     /// set_mountpoint_back). Used by ancestry walks that must cross mount
     /// boundaries upward (MS_REC bind cloning).
-    pub fn get_mountpoint_back(&self) -> Option<Arc<Dentry>> {
+    pub fn get_mountpoint_back(&self) -> Option<DArc> {
         self.mountpoint.lock().as_ref().and_then(|w| w.upgrade())
     }
 
@@ -1257,7 +1383,7 @@ impl Dentry {
 
     /// The mountpoint dentry this filesystem root is mounted at, if this
     /// is a mounted root and the mountpoint dentry is still alive.
-    pub fn mountpoint_dentry(&self) -> Option<Arc<Dentry>> {
+    pub fn mountpoint_dentry(&self) -> Option<DArc> {
         self.mountpoint.lock().as_ref().and_then(|w| w.upgrade())
     }
 
@@ -1307,8 +1433,8 @@ impl Dentry {
 }
 
 /// Create root directory entry
-pub fn make_root_dentry() -> Option<Arc<Dentry>> {
-    let dentry = Arc::new(Dentry::new("/".to_owned()));
+pub fn make_root_dentry() -> Option<DArc> {
+    let dentry = DArc::new(Dentry::new("/".to_owned()));
     // Note: Arc returns &T when dereferenced
     // For now, we'll return the Arc directly - the caller can call set_hashed if needed
     Some(dentry)
@@ -1368,7 +1494,7 @@ impl DentryCacheStats {
 /// Hash table bucket
 struct DentryHashBucket {
     /// dentry pointer
-    dentry: Option<Arc<Dentry>>,
+    dentry: Option<DArc>,
     /// hash key (for quick comparison)
     key: u64,
     /// parent inode number (for hash collision disambiguation)
@@ -1449,7 +1575,7 @@ fn dentry_hash(name: &str, parent_ino: u64) -> u64 {
 
 /// Look up in Dentry cache
 ///
-pub fn dcache_lookup(name: &str, parent_ino: u64) -> Option<Arc<Dentry>> {
+pub fn dcache_lookup(name: &str, parent_ino: u64) -> Option<DArc> {
     // Ensure cache is initialized
     dcache_init();
 
@@ -1488,7 +1614,7 @@ pub fn dcache_lookup(name: &str, parent_ino: u64) -> Option<Arc<Dentry>> {
 
 /// Add Dentry to cache
 ///
-pub fn dcache_add(dentry: Arc<Dentry>, parent_ino: u64) {
+pub fn dcache_add(dentry: DArc, parent_ino: u64) {
     // Ensure cache is initialized
     dcache_init();
 

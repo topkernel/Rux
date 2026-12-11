@@ -17,10 +17,18 @@
 // discipline (same shape as INV-EXT4-ATIME).)
 #![forbid(unsafe_code)]
 use alloc::sync::Arc;
+use crate::fs::dentry::DArc;
 use crate::errno::Errno;
+use crate::fs::dentry::{inode_defer_free, inode_weak_notify};
+use crate::sync::deferred_arc::{DeferredArc, DeferredArcInner, DeferredFree};
 use crate::sync::spinlock::Spinlock;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use crate::fs::buffer::FileBuffer;
+
+/// The deferred-release strong reference to an inode — the twin of
+/// dentry.rs's DArc (INV-VFS-WALK-4): the last release parks, the
+/// reader-quiescent drain frees.
+pub type IArc = DeferredArc<Inode>;
 
 /// Inode number type
 pub type Ino = u64;
@@ -182,7 +190,7 @@ pub struct INodeOps {
     pub lookup: Option<fn(&Inode, &[u8]) -> Result<Ino, Errno>>,
 
     /// Create regular file
-    pub create: Option<fn(&Inode, &[u8], InodeMode) -> Result<Arc<Inode>, Errno>>,
+    pub create: Option<fn(&Inode, &[u8], InodeMode) -> Result<IArc, Errno>>,
 
     /// Create hard link
     /// Arguments: (dir, name, target_inode)
@@ -193,16 +201,16 @@ pub struct INodeOps {
 
     /// Create symbolic link
     /// Arguments: (dir, name, target_path)
-    pub symlink: Option<fn(&Inode, &[u8], &[u8]) -> Result<Arc<Inode>, Errno>>,
+    pub symlink: Option<fn(&Inode, &[u8], &[u8]) -> Result<IArc, Errno>>,
 
     /// Create directory
-    pub mkdir: Option<fn(&Inode, &[u8], InodeMode) -> Result<Arc<Inode>, Errno>>,
+    pub mkdir: Option<fn(&Inode, &[u8], InodeMode) -> Result<IArc, Errno>>,
 
     /// Remove empty directory
     pub rmdir: Option<fn(&Inode, &[u8]) -> i32>,
 
     /// Create device node (mknod)
-    pub mknod: Option<fn(&Inode, &[u8], InodeMode, u64) -> Result<Arc<Inode>, Errno>>,
+    pub mknod: Option<fn(&Inode, &[u8], InodeMode, u64) -> Result<IArc, Errno>>,
 
     /// Rename file/directory
     /// Arguments: (old_dir, old_name, new_dir, new_name)
@@ -292,7 +300,7 @@ pub struct INodeOps {
     /// Instantiate a VFS Inode from (parent_inode, name, child_ino).
     /// Called by dentry-based path_lookup after op_lookup returns the inode number.
     /// Each filesystem implements this to create a fully populated VFS Inode.
-    pub iget: Option<fn(&Inode, &[u8], Ino) -> Result<Arc<Inode>, Errno>>,
+    pub iget: Option<fn(&Inode, &[u8], Ino) -> Result<IArc, Errno>>,
 
     // ==================== Inode Lifecycle ====================
 
@@ -339,8 +347,8 @@ impl INodeOps {
         dir: &Inode,
         name: &[u8],
         mode: InodeMode,
-        unsupported: Result<Arc<Inode>, Errno>,
-    ) -> Result<Arc<Inode>, Errno> {
+        unsupported: Result<IArc, Errno>,
+    ) -> Result<IArc, Errno> {
         match self.create {
             Some(f) => f(dir, name, mode),
             None => unsupported,
@@ -369,8 +377,8 @@ impl INodeOps {
         dir: &Inode,
         name: &[u8],
         target: &[u8],
-        unsupported: Result<Arc<Inode>, Errno>,
-    ) -> Result<Arc<Inode>, Errno> {
+        unsupported: Result<IArc, Errno>,
+    ) -> Result<IArc, Errno> {
         match self.symlink {
             Some(f) => f(dir, name, target),
             None => unsupported,
@@ -383,8 +391,8 @@ impl INodeOps {
         dir: &Inode,
         name: &[u8],
         mode: InodeMode,
-        unsupported: Result<Arc<Inode>, Errno>,
-    ) -> Result<Arc<Inode>, Errno> {
+        unsupported: Result<IArc, Errno>,
+    ) -> Result<IArc, Errno> {
         match self.mkdir {
             Some(f) => f(dir, name, mode),
             None => unsupported,
@@ -406,8 +414,8 @@ impl INodeOps {
         name: &[u8],
         mode: InodeMode,
         dev: u64,
-        unsupported: Result<Arc<Inode>, Errno>,
-    ) -> Result<Arc<Inode>, Errno> {
+        unsupported: Result<IArc, Errno>,
+    ) -> Result<IArc, Errno> {
         match self.mknod {
             Some(f) => f(dir, name, mode, dev),
             None => unsupported,
@@ -519,8 +527,8 @@ impl INodeOps {
         parent: &Inode,
         name: &[u8],
         ino: Ino,
-        unsupported: Result<Arc<Inode>, Errno>,
-    ) -> Result<Arc<Inode>, Errno> {
+        unsupported: Result<IArc, Errno>,
+    ) -> Result<IArc, Errno> {
         match self.iget {
             Some(f) => f(parent, name, ino),
             None => unsupported,
@@ -655,7 +663,7 @@ pub struct Inode {
     pub size: AtomicU64,
     /// Device number (for device inodes)
     pub rdev: u64,
-    /// Device number (atomic mirror — settable through an Arc<Inode> for
+    /// Device number (atomic mirror — settable through an IArc for
     /// retyped device nodes created by mknod on non-devfs filesystems)
     pub rdev_atomic: AtomicU64,
     /// Owner user ID
@@ -739,7 +747,7 @@ pub struct Inode {
 
 impl Drop for Inode {
     fn drop(&mut self) {
-        // R20-FS4: reclaim filesystem-private data when the last Arc<Inode>
+        // R20-FS4: reclaim filesystem-private data when the last IArc
         // goes away. Every filesystem stashed ownership in raw form
         // (ext4: Box<Ext4Inode> in `sb`; rootfs/devfs: Arc<Node> in
         // `private_data`) and provided a destroy_inode hook for exactly
@@ -974,7 +982,7 @@ impl Inode {
 
     /// Create regular file in this directory
     #[inline]
-    pub fn op_create(&self, name: &[u8], mode: InodeMode) -> Result<Arc<Inode>, Errno> {
+    pub fn op_create(&self, name: &[u8], mode: InodeMode) -> Result<IArc, Errno> {
         if let Some(ops) = self.ops {
             if let Some(create_fn) = ops.create {
                 return create_fn(self, name, mode);
@@ -985,7 +993,7 @@ impl Inode {
 
     /// Create directory in this directory
     #[inline]
-    pub fn op_mkdir(&self, name: &[u8], mode: InodeMode) -> Result<Arc<Inode>, Errno> {
+    pub fn op_mkdir(&self, name: &[u8], mode: InodeMode) -> Result<IArc, Errno> {
         if let Some(ops) = self.ops {
             if let Some(mkdir_fn) = ops.mkdir {
                 return mkdir_fn(self, name, mode);
@@ -1029,7 +1037,7 @@ impl Inode {
 
     /// Create symbolic link
     #[inline]
-    pub fn op_symlink(&self, name: &[u8], target: &[u8]) -> Result<Arc<Inode>, Errno> {
+    pub fn op_symlink(&self, name: &[u8], target: &[u8]) -> Result<IArc, Errno> {
         if let Some(ops) = self.ops {
             if let Some(symlink_fn) = ops.symlink {
                 return symlink_fn(self, name, target);
@@ -1187,7 +1195,7 @@ impl InodeCacheStats {
 
 /// One cached inode.
 struct InodeCacheEntry {
-    inode: Arc<Inode>,
+    inode: IArc,
     /// LRU timestamp (for eviction)
     access_time: u64,
 }
@@ -1318,7 +1326,7 @@ fn inode_hash(ino: Ino, fs_id: u64) -> u64 {
 
 /// Lookup in Inode cache
 ///
-pub fn icache_lookup(ino: Ino, fs_id: u64) -> Option<Arc<Inode>> {
+pub fn icache_lookup(ino: Ino, fs_id: u64) -> Option<IArc> {
     // Ensure cache is initialized
     icache_init();
 
@@ -1375,7 +1383,7 @@ fn icache_entry_has_dirty_pages(inode: &Inode) -> bool {
 fn icache_entry_evictable(entry: &InodeCacheEntry) -> bool {
     // The cache holds one of possibly several Arc references; an entry
     // with another holder is an open file's or a dentry's inode.
-    Arc::strong_count(&entry.inode) == 1 && !icache_entry_has_dirty_pages(&entry.inode)
+    entry.inode.strong_count() == 1 && !icache_entry_has_dirty_pages(&entry.inode)
 }
 
 /// The least recently used entry of the bucket that may go.
@@ -1399,7 +1407,7 @@ fn icache_lru_evictable(bucket: &InodeHashBucket) -> Option<usize> {
 
 /// Add Inode to cache
 ///
-pub fn icache_add(inode: Arc<Inode>) {
+pub fn icache_add(inode: IArc) {
     // Ensure cache is initialized
     icache_init();
 
@@ -1567,4 +1575,18 @@ pub fn icache_flush() {
     inner.count = 0;
     // (perf-path lane) full flush — every identity mapping changed.
     ICACHE_REGEN.fetch_add(1, Ordering::Relaxed);
+}
+
+/// INV-VFS-WALK-4: the last release of an Inode parks the inner
+/// allocation in DENTRY_RET_INODE; the reader-quiescent drain (same
+/// discipline as dentries) runs the real free. File closes and icache
+/// evictions — the non-mutator release paths — can no longer free
+/// under a live WalkClaim.
+impl DeferredFree for Inode {
+    fn defer_free(inner: *mut DeferredArcInner<Inode>) {
+        inode_defer_free(inner);
+    }
+    fn weak_released_notify() {
+        inode_weak_notify();
+    }
 }

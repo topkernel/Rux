@@ -44,7 +44,7 @@ use crate::sync::spinlock::Spinlock;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::fs::superblock::{SuperBlock, SuperBlockFlags, FileSystemType};
-use crate::fs::inode::{Inode, InodeMode, Ino, INodeOps};
+use crate::fs::inode::{Inode, InodeMode, Ino, INodeOps, IArc};
 use crate::fs::mount::{VfsMount, MntFlags};
 use crate::errno;
 
@@ -1536,7 +1536,7 @@ pub fn is_mounted() -> bool {
 
 /// Create a VFS inode for the procfs root directory.
 /// Called during mount to set up the root dentry's inode.
-pub fn create_root_inode() -> alloc::sync::Arc<Inode> {
+pub fn create_root_inode() -> IArc {
     let sb = match get_procfs_sb() {
         Some(sb) => sb,
         None => {
@@ -1544,7 +1544,7 @@ pub fn create_root_inode() -> alloc::sync::Arc<Inode> {
             let mut inode = Inode::new(1, InodeMode::new(InodeMode::S_IFDIR | 0o555));
             inode.fs_id = crate::fs::inode::FS_ID_PROCFS;
             inode.ops = Some(&PROCFS_INODE_OPS);
-            return alloc::sync::Arc::new(inode);
+            return IArc::new(inode);
         }
     };
     let root_node = sb.root_node.clone();
@@ -1557,7 +1557,7 @@ pub fn create_root_inode() -> alloc::sync::Arc<Inode> {
     inode.fs_id = crate::fs::inode::FS_ID_PROCFS;
     inode.ops = Some(&PROCFS_INODE_OPS);
     inode.private_data = Some(alloc::sync::Arc::as_ptr(&root_node) as *mut u8);
-    alloc::sync::Arc::new(inode)
+    IArc::new(inode)
 }
 
 /// List /proc directory
@@ -2074,7 +2074,7 @@ fn procfs_readlink(inode: &Inode, buf: &mut [u8]) -> isize {
 
 /// ProcFS iget: instantiate a VFS Inode from (parent_inode, name, child_ino).
 // SAFETY: VFS callback contract; pointers are valid for the scope of this block
-fn procfs_iget(parent: &Inode, name: &[u8], ino: Ino) -> Result<Arc<Inode>, errno::Errno> {
+fn procfs_iget(parent: &Inode, name: &[u8], ino: Ino) -> Result<IArc, errno::Errno> {
     // PID directory parent: creating inode for files inside /proc/[pid]/
     if parent.private_data.is_none() && pid::is_valid_pid(parent.ino) {
         let pid_val = parent.ino;
@@ -2110,7 +2110,7 @@ fn procfs_iget(parent: &Inode, name: &[u8], ino: Ino) -> Result<Arc<Inode>, errn
                     inode.fs_id = crate::fs::inode::FS_ID_PROCFS;
                     inode.ops = Some(&crate::fs::vfs::PROCFS_DIR_OPS);
                     inode.private_data = Some(pid_val as usize as *mut u8);
-                    return Ok(Arc::new(inode));
+                    return Ok(IArc::new(inode));
                 }
                 // /proc/[pid]/attr directory: synthetic SELinux label
                 // directory (exec/current/fscreate live at
@@ -2121,7 +2121,7 @@ fn procfs_iget(parent: &Inode, name: &[u8], ino: Ino) -> Result<Arc<Inode>, errn
                     inode.fs_id = crate::fs::inode::FS_ID_PROCFS;
                     inode.ops = Some(&PROCFS_INODE_OPS);
                     // private_data None + is_attr_dir(ino) drives lookups.
-                    return Ok(Arc::new(inode));
+                    return Ok(IArc::new(inode));
                 }
                 // /proc/[pid]/task directory: per-thread subdirectory.
                 // MUST be served here: this first iget branch returns for
@@ -2138,7 +2138,7 @@ fn procfs_iget(parent: &Inode, name: &[u8], ino: Ino) -> Result<Arc<Inode>, errn
                     inode.ops = Some(&PROCFS_INODE_OPS);
                     // private_data None + is_task_dir(ino) drives lookups
                     // and readdir below.
-                    return Ok(Arc::new(inode));
+                    return Ok(IArc::new(inode));
                 }
                 // /proc/[pid]/fdinfo directory: per-descriptor status
                 // files; private_data None + is_fdinfo_dir(ino) drives
@@ -2147,7 +2147,7 @@ fn procfs_iget(parent: &Inode, name: &[u8], ino: Ino) -> Result<Arc<Inode>, errn
                     let mut inode = Inode::new(ino, InodeMode::new(InodeMode::S_IFDIR | 0o555));
                     inode.fs_id = crate::fs::inode::FS_ID_PROCFS;
                     inode.ops = Some(&PROCFS_INODE_OPS);
-                    return Ok(Arc::new(inode));
+                    return Ok(IArc::new(inode));
                 }
                 // /proc/[pid]/ns directory (U1c): synthetic directory whose
                 // children are the six namespace magic links; lookups and
@@ -2157,7 +2157,7 @@ fn procfs_iget(parent: &Inode, name: &[u8], ino: Ino) -> Result<Arc<Inode>, errn
                     inode.fs_id = crate::fs::inode::FS_ID_PROCFS;
                     inode.ops = Some(&PROCFS_NS_DIR_OPS);
                     inode.private_data = Some(pid_val as usize as *mut u8);
-                    return Ok(Arc::new(inode));
+                    return Ok(IArc::new(inode));
                 }
                 // /proc/[pid]/fd/<N> symlink: readlink resolves through
                 // pid::generate_fd_link (decoded from the ino).
@@ -2170,7 +2170,7 @@ fn procfs_iget(parent: &Inode, name: &[u8], ino: Ino) -> Result<Arc<Inode>, errn
                     inode.ops = Some(&PROCFS_INODE_OPS);
                     // private_data None + ino encodes (pid, fd); handled by
                     // procfs_readlink below.
-                    return Ok(Arc::new(inode));
+                    return Ok(IArc::new(inode));
                 }
                 return Err(errno::Errno::NoSuchFileOrDirectory);
             }
@@ -2221,7 +2221,7 @@ fn procfs_iget(parent: &Inode, name: &[u8], ino: Ino) -> Result<Arc<Inode>, errn
         let (uid, gid) = pid::owner_of(pid_val);
         inode.uid.store(uid, Ordering::Relaxed);
         inode.gid.store(gid, Ordering::Relaxed);
-        return Ok(Arc::new(inode));
+        return Ok(IArc::new(inode));
     }
 
     // Parent is the /proc/[pid]/task directory: a numeric name is a
@@ -2237,7 +2237,7 @@ fn procfs_iget(parent: &Inode, name: &[u8], ino: Ino) -> Result<Arc<Inode>, errn
                 let mut inode = Inode::new(tid, mode);
                 inode.fs_id = crate::fs::inode::FS_ID_PROCFS;
                 inode.ops = Some(&PROCFS_INODE_OPS);
-                return Ok(Arc::new(inode));
+                return Ok(IArc::new(inode));
             }
         }
         return Err(errno::Errno::NoSuchFileOrDirectory);
@@ -2294,7 +2294,7 @@ fn procfs_iget(parent: &Inode, name: &[u8], ino: Ino) -> Result<Arc<Inode>, errn
             let uid = t.cred().uid;
             inode.uid.store(uid, core::sync::atomic::Ordering::Release);
         }
-        return Ok(Arc::new(inode));
+        return Ok(IArc::new(inode));
     }
 
     // Parent is the /proc/[pid]/fdinfo directory: build the per-fd status
@@ -2328,7 +2328,7 @@ fn procfs_iget(parent: &Inode, name: &[u8], ino: Ino) -> Result<Arc<Inode>, errn
         inode.fs_id = crate::fs::inode::FS_ID_PROCFS;
         inode.ops = Some(&PROCFS_INODE_OPS);
         inode.private_data = Some(raw_ptr);
-        return Ok(Arc::new(inode));
+        return Ok(IArc::new(inode));
     }
 
     let parent_node = crate::fs::edges::privdata_ref::<ProcFSNode>(parent).ok_or(errno::Errno::NotADirectory)?;
@@ -2348,7 +2348,7 @@ fn procfs_iget(parent: &Inode, name: &[u8], ino: Ino) -> Result<Arc<Inode>, errn
                 inode.uid.store(uid, Ordering::Relaxed);
                 inode.gid.store(gid, Ordering::Relaxed);
                 // private_data for PID dirs is set lazily when accessed
-                return Ok(Arc::new(inode));
+                return Ok(IArc::new(inode));
             }
         }
         return Err(errno::Errno::NoSuchFileOrDirectory);
@@ -2377,8 +2377,8 @@ fn procfs_iget(parent: &Inode, name: &[u8], ino: Ino) -> Result<Arc<Inode>, errn
     let mut inode = Inode::new(child.ino, mode);
     inode.fs_id = crate::fs::inode::FS_ID_PROCFS;  // icache isolation (VFS-H8)
     inode.ops = Some(&PROCFS_INODE_OPS);
-    inode.private_data = Some(Arc::as_ptr(&child) as *mut u8);
-    Ok(Arc::new(inode))
+    inode.private_data = Some(alloc::sync::Arc::as_ptr(&child) as *mut u8);
+    Ok(IArc::new(inode))
 }
 
 /// ProcFS file content structure (stored in File's private_data)
@@ -3065,13 +3065,13 @@ fn procfs_ns_dir_iget(
     _parent: &Inode,
     _name: &[u8],
     ino: Ino,
-) -> Result<Arc<Inode>, errno::Errno> {
+) -> Result<IArc, errno::Errno> {
     let mut inode = Inode::new(ino, InodeMode::new(InodeMode::S_IFLNK | 0o777));
     inode.fs_id = crate::fs::inode::FS_ID_PROCFS;
     inode.ops = Some(&PROCFS_INODE_OPS);
     // private_data None + ino encodes (pid, kind); handled by
     // procfs_readlink / procfs_getattr.
-    Ok(Arc::new(inode))
+    Ok(IArc::new(inode))
 }
 
 /// Readdir of the ns directory: ".", ".." and the six kind links.
@@ -3164,11 +3164,11 @@ pub fn procfs_fd_dir_iget(
     _parent: &Inode,
     _name: &[u8],
     ino: Ino,
-) -> Result<Arc<Inode>, errno::Errno> {
+) -> Result<IArc, errno::Errno> {
     let mut inode = Inode::new(ino, InodeMode::new(InodeMode::S_IFLNK | 0o777));
     inode.fs_id = crate::fs::inode::FS_ID_PROCFS;
     inode.ops = Some(&PROCFS_INODE_OPS);
-    Ok(Arc::new(inode))
+    Ok(IArc::new(inode))
 }
 
 static PROCFS_NS_DIR_OPS: INodeOps = INodeOps {

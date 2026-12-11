@@ -31,6 +31,7 @@
 // rows read the watch under the group's lock; close is the single
 // reclaim (INV-FS-FILEPRIV-1 cell discipline).)
 use alloc::collections::VecDeque;
+use crate::fs::inode::IArc;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
@@ -425,7 +426,7 @@ pub fn notify_file(file: &File, mask: u32) {
     if inode.mode.is_directory() {
         mask |= IN_ISDIR;
     }
-    let (parent, name, unlinked): (Option<Arc<Inode>>, Option<Vec<u8>>, bool) = match &dentry {
+    let (parent, name, unlinked): (Option<IArc>, Option<Vec<u8>>, bool) = match &dentry {
         Some(d) => {
             let name = d.get_name();
             let parent_inode = d.parent.lock().clone().and_then(|p| p.get_inode());

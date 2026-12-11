@@ -44,7 +44,7 @@ use core::sync::atomic::Ordering;
 
 use crate::errno;
 use crate::fs::inode::file_type;
-use crate::fs::inode::{Inode, InodeMode, Ino, INodeOps, VfsDirEntry};
+use crate::fs::inode::{Inode, InodeMode, Ino, INodeOps, VfsDirEntry, IArc};
 use crate::fs::superblock::{FileSystemType, SuperBlock};
 use crate::sched::cgroup::{self, CgroupIattr, CgroupNode, LIMIT_MAX};
 
@@ -630,7 +630,7 @@ fn cgroup_root_required() -> Result<(), i32> {
 }
 
 /// Build the VFS inode for the cgroupfs root directory.
-pub fn create_root_inode() -> Arc<Inode> {
+pub fn create_root_inode() -> IArc {
     let root = match cgroup::cgroup_root() {
         Some(r) => r,
         None => {
@@ -651,7 +651,7 @@ pub fn create_root_inode() -> Arc<Inode> {
 // ============================================================================
 
 /// Build a directory inode for a cgroup node.
-fn make_dir_inode(node: Arc<CgroupNode>) -> Arc<Inode> {
+fn make_dir_inode(node: Arc<CgroupNode>) -> IArc {
     let mut inode = Inode::new(
         ino_of_dir(&node),
         InodeMode::new(InodeMode::S_IFDIR | 0o755),
@@ -662,11 +662,11 @@ fn make_dir_inode(node: Arc<CgroupNode>) -> Arc<Inode> {
     // SAFETY: the Arc keeps the node alive for the inode's lifetime (and
     // nodes are never freed anyway — see sched::cgroup lifetime docs).
     inode.private_data = Some(leak_ino_data(node, CgroupFileKind::Dir));
-    Arc::new(inode)
+    IArc::new(inode)
 }
 
 /// Build a control-file inode.
-fn make_file_inode(node: Arc<CgroupNode>, kind: CgroupFileKind) -> Arc<Inode> {
+fn make_file_inode(node: Arc<CgroupNode>, kind: CgroupFileKind) -> IArc {
     let writable = CONTROL_FILES
         .iter()
         .find(|(_, k, _)| *k == kind)
@@ -682,7 +682,7 @@ fn make_file_inode(node: Arc<CgroupNode>, kind: CgroupFileKind) -> Arc<Inode> {
     apply_iattr(&inode, &node, kind);
     // SAFETY: see make_dir_inode.
     inode.private_data = Some(leak_ino_data(node, kind));
-    Arc::new(inode)
+    IArc::new(inode)
 }
 
 /// The chmod/chown slot of one inode of `node`: the directory is the
@@ -801,7 +801,7 @@ fn cgroupfs_lookup(dir: &Inode, name: &[u8]) -> Result<Ino, errno::Errno> {
 
 /// cgroupfs mkdir: create a child cgroup.
 // SAFETY: VFS callback contract; pointers are valid for the scope of this block
-fn cgroupfs_mkdir(dir: &Inode, name: &[u8], mode: InodeMode) -> Result<Arc<Inode>, errno::Errno> {
+fn cgroupfs_mkdir(dir: &Inode, name: &[u8], mode: InodeMode) -> Result<IArc, errno::Errno> {
     let data = ino_data(dir).ok_or(errno::Errno::NotADirectory)?;
     let name_str = core::str::from_utf8(name)
         .map_err(|_| errno::Errno::InvalidArgument.as_neg_i32())?;
@@ -898,7 +898,7 @@ fn cgroupfs_readdir(inode: &Inode) -> Option<Vec<VfsDirEntry>> {
 
 /// cgroupfs iget: instantiate the VFS inode for (parent, name, ino).
 // SAFETY: VFS callback contract; pointers are valid for the scope of this block
-fn cgroupfs_iget(parent: &Inode, name: &[u8], ino: Ino) -> Result<Arc<Inode>, errno::Errno> {
+fn cgroupfs_iget(parent: &Inode, name: &[u8], ino: Ino) -> Result<IArc, errno::Errno> {
     let data = ino_data(parent).ok_or(errno::Errno::NotADirectory)?;
 
     // Control file?

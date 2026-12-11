@@ -27,6 +27,8 @@
 #![forbid(unsafe_code)]
 use alloc::string::String;
 use alloc::sync::Arc;
+use crate::fs::dentry::DArc;
+use crate::fs::inode::IArc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
@@ -175,7 +177,7 @@ pub struct MountNamespace {
     /// global VFS root (CLONE_NEWNS does not move "/" — it only private-
     /// copies the mount table). Reserved as the pivot_root bookkeeping
     /// anchor; path_lookup still walks the shared dentry tree.
-    pub root: Spinlock<Option<Arc<crate::fs::dentry::Dentry>>>,
+    pub root: Spinlock<Option<DArc>>,
     /// Private copy of the mount table. Copy-on-write: modifications after
     /// CLONE_NEWNS only touch this Vec, never the parent's.
     pub mounts: Spinlock<Vec<MountEntry>>,
@@ -1275,7 +1277,7 @@ pub fn build_ns_file(
         ),
     );
     inode.fs_id = crate::fs::inode::FS_ID_PROCFS;
-    file.set_inode(Arc::new(inode));
+    file.set_inode(IArc::new(inode));
 
     // Keep the namespace alive for the fd's lifetime.
     ns_fd_register(handle);
@@ -1434,7 +1436,7 @@ fn reanchor_root_for_mnt_ns(task: &mut Task, ns: &Arc<MountNamespace>) {
         .or_else(|| global_root.clone());
     // Pivoted ⇔ the ns root anchor is not the global VFS root.
     let ns_is_pivoted = match (&ns_root, &global_root) {
-        (Some(n), Some(g)) => !Arc::ptr_eq(n, g),
+        (Some(n), Some(g)) => !DArc::ptr_eq(&n, &g),
         // No global root recorded (pre-boot): treat as non-pivoted.
         (Some(_), None) => false,
         (None, _) => false,
@@ -1444,7 +1446,7 @@ fn reanchor_root_for_mnt_ns(task: &mut Task, ns: &Arc<MountNamespace>) {
         let pivot_root = ns_root.unwrap();
         let same_root = fs
             .root_dentry()
-            .map(|rd| Arc::ptr_eq(&rd, &pivot_root))
+            .map(|rd| DArc::ptr_eq(&rd, &pivot_root))
             .unwrap_or(false);
         if !same_root {
             let path = pivot_root.build_path();

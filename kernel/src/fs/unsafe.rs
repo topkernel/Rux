@@ -17,13 +17,16 @@
 //! only the VFS-generic edges.
 
 use crate::fs::file::File;
+use alloc::sync::Arc;
+use crate::fs::dentry::DArc;
+use crate::fs::inode::IArc;
 use crate::fs::inode::Inode;
 
 /// INV-FS-PRIVDATA-1: `inode.private_data`, when `Some(p)`, is a raw
 /// pointer to the filesystem-private object that the inode's own
 /// filesystem installed at inode creation (iget/create sites, in-tree),
 /// and it stays valid with unchanged shape until the inode's
-/// `destroy_inode` hook reclaims it at the final `Arc<Inode>` drop.
+/// `destroy_inode` hook reclaims it at the final `IArc` drop.
 /// The returned borrow is tied to the `&Inode` it came from — the
 /// shared Arc the caller holds — so it cannot outlive the inode whose
 /// Drop is the single reclaim site.
@@ -147,7 +150,7 @@ pub(crate) fn file_privdata_ref_mut<T>(file: &File) -> Option<&mut T> {
 }
 
 
-/// INV-FS-FILEINODE-1: `File::inode` is an `UnsafeCell<Option<Arc<Inode>>>`
+/// INV-FS-FILEINODE-1: `File::inode` is an `UnsafeCell<Option<IArc>>`
 /// installed once at open/create time and immutable for the open file
 /// description's lifetime (the Arc keeps the Inode alive; swaps happen
 /// only through rename-with-replace, which installs a NEW cell value at
@@ -164,7 +167,7 @@ pub(crate) fn file_inode(file: &File) -> Option<&crate::fs::inode::Inode> {
 /// cell ONCE, before the File is published to any fd table (the
 /// constructor sites: open/create/procfs-memfile synth). No reader
 /// exists at install time by construction.
-pub(crate) fn file_inode_install(file: &File, inode: alloc::sync::Arc<crate::fs::inode::Inode>) {
+pub(crate) fn file_inode_install(file: &File, inode: IArc) {
     // SAFETY: INV-FS-FILEINODE-2 — pre-publication exclusive write.
     unsafe { *file.inode.get() = Some(inode) };
 }
@@ -201,17 +204,24 @@ pub(crate) fn privdata_ref_leaked<T>(inode: &Inode) -> Option<&'static T> {
 
 /// The Arc-clone twin of [`file_inode`] (INV-FS-FILEINODE-1): takes a
 /// strong reference for storage beyond the call.
-pub(crate) fn file_inode_arc(file: &File) -> Option<alloc::sync::Arc<crate::fs::inode::Inode>> {
+pub(crate) fn file_inode_arc(file: &File) -> Option<IArc> {
     // SAFETY: INV-FS-FILEINODE-1 (write-once cell); the clone is an
     // ordinary Arc read.
     unsafe { (*file.inode.get()).clone() }
 }
 
-// Helper only used by file_inode (Arc<Inode> -> &Inode).
+// Helper only used by file_inode (IArc -> &Inode).
 trait AsDerefRefExt<T> {
     fn as_deref_ref(&self) -> Option<&T>;
 }
 impl<T> AsDerefRefExt<T> for Option<alloc::sync::Arc<T>> {
+    fn as_deref_ref(&self) -> Option<&T> {
+        self.as_ref().map(|a| &**a)
+    }
+}
+impl<T: crate::sync::deferred_arc::DeferredFree> AsDerefRefExt<T>
+    for Option<crate::sync::deferred_arc::DeferredArc<T>>
+{
     fn as_deref_ref(&self) -> Option<&T> {
         self.as_ref().map(|a| &**a)
     }
@@ -474,6 +484,26 @@ pub(crate) fn cell_clear(c: &core::cell::UnsafeCell<Option<*mut u8>>) {
 /// the caller holds the protocol's claim (walk claim / pending-retire
 /// blocking), so increment_strong_count on the live allocation is
 /// race-free and from_raw hands back the extra reference.
+/// INV-FS-RAWADOPT-1 for the deferred-release fs Arcs: the inner
+/// layout is the repr(C) twin of ArcInner (strong@0/weak@8/data@16),
+/// so the same increment lands on the strong word and from_raw
+/// reconstructs the DeferredArc.
+pub(crate) fn darc_adopt(p: *const crate::fs::dentry::Dentry) -> crate::fs::dentry::DArc {
+    // SAFETY: INV-FS-RAWADOPT-1 (layout-twin increment + reconstruct).
+    unsafe {
+        alloc::sync::Arc::increment_strong_count(p);
+        crate::fs::dentry::DArc::from_raw(p)
+    }
+}
+
+pub(crate) fn iarc_adopt(p: *const crate::fs::inode::Inode) -> crate::fs::inode::IArc {
+    // SAFETY: INV-FS-RAWADOPT-1 (layout-twin increment + reconstruct).
+    unsafe {
+        alloc::sync::Arc::increment_strong_count(p);
+        crate::fs::inode::IArc::from_raw(p)
+    }
+}
+
 pub(crate) fn arc_adopt<T>(p: *const T) -> alloc::sync::Arc<T> {
     // SAFETY: INV-FS-RAWADOPT-1.
     unsafe {
@@ -735,7 +765,7 @@ pub(crate) fn file_privdata_cell_clear(file: &File) {
 /// INV-FS-FILEINODE-3: the File::dentry cell — installed once at
 /// open_tree/attach time and immutable for the description's lifetime
 /// (same discipline as INV-FS-FILEINODE-1). Clones the Arc out.
-pub(crate) fn file_dentry_arc(file: &File) -> Option<alloc::sync::Arc<crate::fs::dentry::Dentry>> {
+pub(crate) fn file_dentry_arc(file: &File) -> Option<DArc> {
     // SAFETY: INV-FS-FILEINODE-3 (write-once cell).
     unsafe { (*file.dentry.get()).clone() }
 }
@@ -744,6 +774,15 @@ pub(crate) fn file_dentry_arc(file: &File) -> Option<alloc::sync::Arc<crate::fs:
 /// RE-STASH the original (from_raw + clone + into_raw: the stashed
 /// count is untouched, the caller gets a fresh owning Arc). Provenance:
 /// the pointer owns exactly one strong count for the object's life.
+/// INV-FS-RAWADOPT-1 for the deferred fs Arcs: increment + reconstruct.
+pub(crate) fn darc_clone_leak(p: *const crate::fs::dentry::Dentry) -> crate::fs::dentry::DArc {
+    // SAFETY: same protocol as arc_clone_leak, layout-twin inner.
+    unsafe {
+        alloc::sync::Arc::increment_strong_count(p);
+        crate::fs::dentry::DArc::from_raw(p)
+    }
+}
+
 pub(crate) fn arc_clone_leak<T>(p: *const T) -> alloc::sync::Arc<T> {
     // SAFETY: INV-FS-RAWTAKE-3 (the count round-trip documented above);
     // from_raw/into_raw are the unsafe ops — the clone and the return

@@ -28,7 +28,7 @@ use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
 use crate::errno;
 use crate::fs::debugfs::DebugFsNode;
-use crate::fs::inode::{file_type, Ino, Inode, InodeMode, INodeOps, VfsDirEntry};
+use crate::fs::inode::{file_type, Ino, Inode, InodeMode, INodeOps, VfsDirEntry, IArc};
 use crate::fs::mount::{MntFlags, VfsMount};
 use crate::fs::superblock::{FileSystemType, SuperBlock};
 use crate::sync::spinlock::Spinlock;
@@ -318,7 +318,7 @@ pub fn mount_at(mountpoint: &str) -> Result<(), i32> {
 /// tracing answered 0640), and the two trees' objects collided in the
 /// (ino, fs_id)-keyed icache, whose convergence pass then swapped live
 /// dentry inodes across trees at runtime.
-pub fn create_root_inode() -> Arc<Inode> {
+pub fn create_root_inode() -> IArc {
     let root = match tracefs_root() {
         Some(r) => r,
         None => {
@@ -328,7 +328,7 @@ pub fn create_root_inode() -> Arc<Inode> {
             let mut inode = Inode::new(1, InodeMode::new(InodeMode::S_IFDIR | 0o755));
             inode.fs_id = FS_ID_TRACEFS;
             inode.ops = Some(&TRACEFS_INODE_OPS);
-            return Arc::new(inode);
+            return IArc::new(inode);
         }
     };
     inode_singleton(1, || {
@@ -347,7 +347,7 @@ pub fn create_root_inode() -> Arc<Inode> {
 }
 
 /// (vfs-alias lane) The per-instance inode singleton table: (ino ->
-/// Arc<Inode>), ONE Inode object per tracefs node for ALL mounts.
+/// IArc), ONE Inode object per tracefs node for ALL mounts.
 ///
 /// This table — not the global icache — is the identity source: the
 /// global icache is (ino, fs_id)-keyed with fixed capacity, its
@@ -362,20 +362,20 @@ pub fn create_root_inode() -> Arc<Inode> {
 /// live for the boot (the node tree itself is static; ~600 inodes on
 /// the fullest tracefs boots), the same lifetime model as the
 /// ext4/rootfs inode caches.
-static INODE_TABLE: Spinlock<BTreeMap<u64, Arc<Inode>>> = Spinlock::new(BTreeMap::new());
+static INODE_TABLE: Spinlock<BTreeMap<u64, IArc>> = Spinlock::new(BTreeMap::new());
 
 /// Get or create the singleton Inode for `ino`. `build` runs only when
 /// no object exists; a racing builder adopts the winner's object and
 /// drops its own (Inode::drop runs the destroy_inode hook, reclaiming
 /// the fresh private_data Box — INV-FS-PRIVDATA-1's idempotent take).
-fn inode_singleton<F: FnOnce() -> Inode>(ino: u64, build: F) -> Arc<Inode> {
+fn inode_singleton<F: FnOnce() -> Inode>(ino: u64, build: F) -> IArc {
     {
         let table = INODE_TABLE.lock();
         if let Some(existing) = table.get(&ino) {
             return existing.clone();
         }
     }
-    let fresh = Arc::new(build());
+    let fresh = IArc::new(build());
     let mut table = INODE_TABLE.lock();
     if let Some(existing) = table.get(&ino) {
         // A racer inserted between our check and this lock: adopt its
@@ -444,7 +444,7 @@ fn tracefs_iget(
     parent: &Inode,
     name: &[u8],
     _ino: Ino,
-) -> Result<Arc<Inode>, errno::Errno> {
+) -> Result<IArc, errno::Errno> {
     let parent_entry = entry_of(parent).ok_or(errno::Errno::NotADirectory)?;
     let node = resolve_child(&parent_entry.node, name)
         .ok_or(errno::Errno::NoSuchFileOrDirectory)?;

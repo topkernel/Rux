@@ -9,7 +9,7 @@
 
 //! Dentry cache unit test
 use crate::fs::dentry;
-use alloc::sync::Arc;
+use crate::fs::dentry::DArc;
 use alloc::format;
 use alloc::string::String;
 use super::{test_pass, test_fail, test_group_start};
@@ -18,7 +18,7 @@ pub fn test_dcache() {
     test_group_start("Dentry cache");
 
     // Test 1: Basic cache operations
-    let dentry1 = Arc::new(dentry::Dentry::new(String::from("test1.txt")));
+    let dentry1 = DArc::new(dentry::Dentry::new(String::from("test1.txt")));
     dentry::dcache_add(dentry1.clone(), 1);
     let result1 = dentry::dcache_lookup("test1.txt", 1);
     if result1.is_some() {
@@ -38,7 +38,7 @@ pub fn test_dcache() {
     dentry::dcache_flush();
     for i in 0..100 {
         let name = format!("file_{}.txt", i);
-        let dentry = Arc::new(dentry::Dentry::new(name));
+        let dentry = DArc::new(dentry::Dentry::new(name));
         dentry::dcache_add(dentry, 100);
     }
     let (count, size) = dentry::dcache_stats();
@@ -60,7 +60,7 @@ pub fn test_dcache() {
     // Test 5: Hash collision handling
     for i in 0..20 {
         let name = format!("collision_{}.txt", i);
-        let dentry = Arc::new(dentry::Dentry::new(name));
+        let dentry = DArc::new(dentry::Dentry::new(name));
         dentry::dcache_add(dentry, 200);
     }
     let mut success_count = 0;

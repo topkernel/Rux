@@ -2452,7 +2452,7 @@ pub fn socket_of_arc(file: &Arc<File>) -> Option<Arc<Socket>> {
     }
 
     // SAFETY: private_data was set during socket creation from
-    // Arc::as_ptr(&socket). The Arc is owned by SOCKET_TABLE (one strong
+    // socket.as_ptr(). The Arc is owned by SOCKET_TABLE (one strong
     // count). We increment the strong count so the returned Arc is an independent
     // reference.
     crate::net::file_arc::<Socket>(file)

@@ -38,6 +38,8 @@
 // the name cells are parent-children-lock serialized (set_name's
 // contract); read_at/reserve_page rows ride the page's own lock.)
 use crate::errno;
+use crate::fs::dentry::DArc;
+use crate::fs::inode::IArc;
 use crate::fs::inode::{file_type, setattr_attr, Inode, InodeMode, Ino, INodeOps, VfsDirEntry};
 use crate::fs::superblock::{FileSystemType, FsContext, SuperBlock, SuperBlockFlags};
 use alloc::boxed::Box;
@@ -1003,7 +1005,7 @@ static TMPFS_INSTANCES: Spinlock<TmpfsInstances> =
 /// Create a new independent tmpfs instance and return its root VFS inode.
 /// Called by `mount::do_mount("tmpfs")`. `data` is the mount(2) options
 /// string ("size=32M,mode=700,..."); None = defaults (unlimited).
-pub fn create_mount_instance(data: Option<&str>) -> Arc<Inode> {
+pub fn create_mount_instance(data: Option<&str>) -> IArc {
     create_mount_instance_root(data, RootAttrs::DEFAULT)
 }
 
@@ -1012,7 +1014,7 @@ pub fn create_mount_instance(data: Option<&str>) -> Arc<Inode> {
 /// the instance-backed pseudo-filesystems (devpts, securityfs, configfs,
 /// mqueue) keep the default root (devpts' own `mode=`/`gid=` describe the
 /// pty nodes, not the root).
-pub fn create_mount_instance_root(data: Option<&str>, root: RootAttrs) -> Arc<Inode> {
+pub fn create_mount_instance_root(data: Option<&str>, root: RootAttrs) -> IArc {
     let instance = TMPFS_INSTANCE_COUNTER.fetch_add(1, Ordering::AcqRel);
     let sb = Box::new(TmpfsSuperBlock::new(instance, parse_size_pages(data)));
     let sb_ptr = Box::into_raw(sb) as *mut TmpfsSuperBlock; // leaked: mount lifetime
@@ -1032,8 +1034,8 @@ pub fn create_mount_instance_root(data: Option<&str>, root: RootAttrs) -> Arc<In
 /// (identity tag for statfs magic dispatch — see MQUEUE_INODE_OPS).
 /// Valid only immediately after create_mount_instance, while the Arc
 /// is still uniquely owned.
-pub fn tag_mount_instance_type(root: &mut Arc<Inode>, ops: &'static INodeOps) {
-    match Arc::get_mut(root) {
+pub fn tag_mount_instance_type(root: &mut IArc, ops: &'static INodeOps) {
+    match root.get_mut() {
         Some(inode) => inode.ops = Some(ops),
         None => crate::println!("tmpfs: instance root already shared; type tag skipped"),
     }
@@ -1041,7 +1043,7 @@ pub fn tag_mount_instance_type(root: &mut Arc<Inode>, ops: &'static INodeOps) {
 
 /// Build the VFS inode view of a tmpfs node (shared by mount, iget and
 /// memfd_create).
-pub(crate) fn tmpfs_make_inode(node: &Arc<TmpfsNode>) -> Arc<Inode> {
+pub(crate) fn tmpfs_make_inode(node: &Arc<TmpfsNode>) -> IArc {
     let mut inode = Inode::new(node.ino, InodeMode::new(*node.mode.lock()));
     inode.fs_id = node.fs_id;
     inode.size.store(node.file_size(), Ordering::Release);
@@ -1061,7 +1063,7 @@ pub(crate) fn tmpfs_make_inode(node: &Arc<TmpfsNode>) -> Arc<Inode> {
     } else {
         &TMPFS_INODE_OPS
     });
-    Arc::new(inode)
+    IArc::new(inode)
 }
 
 /// The first inode number of the kernel's internal tmpfs instance; the
@@ -1226,7 +1228,7 @@ fn tmpfs_lookup(dir: &Inode, name: &[u8]) -> Result<Ino, errno::Errno> {
 }
 
 // SAFETY: VFS callback contract — pointers are valid for the call.
-fn tmpfs_create(dir: &Inode, name: &[u8], mode: InodeMode) -> Result<Arc<Inode>, errno::Errno> {
+fn tmpfs_create(dir: &Inode, name: &[u8], mode: InodeMode) -> Result<IArc, errno::Errno> {
     // rux:tmpfsop kind=0: the lat_fs tmpfs-gap campaign's timing point.
     let t0 = if crate::trace::EVENT_TMPOP.armed() { crate::drivers::timer::read_time() } else { 0 };
     let node = node_of(dir)?;
@@ -1253,7 +1255,7 @@ fn tmpfs_create(dir: &Inode, name: &[u8], mode: InodeMode) -> Result<Arc<Inode>,
 }
 
 // SAFETY: VFS callback contract — pointers are valid for the call.
-fn tmpfs_mkdir(dir: &Inode, name: &[u8], mode: InodeMode) -> Result<Arc<Inode>, errno::Errno> {
+fn tmpfs_mkdir(dir: &Inode, name: &[u8], mode: InodeMode) -> Result<IArc, errno::Errno> {
     let t0 = if crate::trace::EVENT_TMPOP.armed() { crate::drivers::timer::read_time() } else { 0 };
     let node = node_of(dir)?;
     if !node.is_dir() {
@@ -1276,7 +1278,7 @@ fn tmpfs_mkdir(dir: &Inode, name: &[u8], mode: InodeMode) -> Result<Arc<Inode>, 
 }
 
 // SAFETY: VFS callback contract — pointers are valid for the call.
-fn tmpfs_symlink(dir: &Inode, name: &[u8], target: &[u8]) -> Result<Arc<Inode>, errno::Errno> {
+fn tmpfs_symlink(dir: &Inode, name: &[u8], target: &[u8]) -> Result<IArc, errno::Errno> {
     let node = node_of(dir)?;
     if !node.is_dir() {
         return Err(errno::Errno::NotADirectory);
@@ -1290,7 +1292,7 @@ fn tmpfs_symlink(dir: &Inode, name: &[u8], target: &[u8]) -> Result<Arc<Inode>, 
 
     let link = sb.new_node(name.to_vec(), TmpfsType::SymbolicLink);
     // link is exclusively owned here (not yet in the tree).
-    crate::fs::edges::raw_mut(Arc::as_ptr(&link) as *mut TmpfsNode).link_target =
+    crate::fs::edges::raw_mut(alloc::sync::Arc::as_ptr(&link) as *mut TmpfsNode).link_target =
         Some(target.to_vec());
     node.add_child(link.clone());
     Ok(tmpfs_make_inode(&link))
@@ -1302,7 +1304,7 @@ fn tmpfs_mknod(
     name: &[u8],
     mode: InodeMode,
     dev: u64,
-) -> Result<Arc<Inode>, errno::Errno> {
+) -> Result<IArc, errno::Errno> {
     let node = node_of(dir)?;
     if !node.is_dir() {
         return Err(errno::Errno::NotADirectory);
@@ -1660,7 +1662,7 @@ fn tmpfs_readdir(inode: &Inode) -> Option<Vec<VfsDirEntry>> {
 }
 
 // SAFETY: VFS callback contract — pointers are valid for the call.
-fn tmpfs_iget(parent: &Inode, name: &[u8], ino: Ino) -> Result<Arc<Inode>, errno::Errno> {
+fn tmpfs_iget(parent: &Inode, name: &[u8], ino: Ino) -> Result<IArc, errno::Errno> {
     let node = node_of(parent)?;
     if !node.is_dir() {
         return Err(errno::Errno::NotADirectory);
@@ -1695,7 +1697,7 @@ fn tmpfs_destroy_inode(inode: &mut Inode) {
 /// tmpfs regular-file read: page-granular, zero-fill holes, update f_pos.
 fn tmpfs_file_read(file: &crate::fs::File, buf: &mut [u8]) -> isize {
     // SAFETY: inode/private_data installed by tmpfs_make_inode; the File
-    // holds an Arc<Inode> keeping the node reference alive.
+    // holds an IArc keeping the node reference alive.
     {
 
     let inode = match crate::fs::edges::file_inode(file) {
@@ -1863,7 +1865,7 @@ pub fn is_tmpfs_file(file: &crate::fs::File) -> bool {
 /// /run/user/*/dc/shm) came back with wrong content.
 ///
 /// SAFETY: inode/private_data installed by tmpfs_make_inode; the File
-/// holds an Arc<Inode> keeping the node reference alive.
+/// holds an IArc keeping the node reference alive.
 fn tmpfs_file_read_at(file: &crate::fs::File, offset: u64, buf: &mut [u8]) -> isize {
     {
 
@@ -2067,7 +2069,7 @@ pub(crate) fn parse_devpts_opts(data: Option<&str>) -> Result<DevptsOpts, i32> {
 /// options and the ptmx node at its root (devpts_fill_super,
 /// mknod_ptmx). The node has the mount's ptmxmode and belongs to the
 /// mounting task.
-pub fn create_devpts_instance(data: Option<&str>) -> Result<Arc<Inode>, i32> {
+pub fn create_devpts_instance(data: Option<&str>) -> Result<IArc, i32> {
     let opts = parse_devpts_opts(data)?;
     let mut root = create_mount_instance(data);
     tag_mount_instance_type(&mut root, &DEVPTS_INODE_OPS);
@@ -2115,7 +2117,7 @@ fn devpts_opts_of(inode: &Inode) -> Option<DevptsOpts> {
 /// root is `root`. Its name is the index, its device 136:index; its
 /// owner is the task that opens the master and its mode the mount's
 /// mode=, unless the mount set uid= or gid=.
-pub(crate) fn devpts_pty_new(root: &Inode, index: u32) -> Result<Arc<Inode>, errno::Errno> {
+pub(crate) fn devpts_pty_new(root: &Inode, index: u32) -> Result<IArc, errno::Errno> {
     let opts = devpts_opts_of(root).ok_or(errno::Errno::NoSuchDevice)?;
     let (fsuid, fsgid) = opener_ids();
     let (uid, gid) = (opts.uid.unwrap_or(fsuid), opts.gid.unwrap_or(fsgid));
@@ -2145,17 +2147,17 @@ pub(crate) fn devpts_pty_kill(root: &Inode, index: u32) {
 /// a node outside — /dev/ptmx — and the instance is then the devpts
 /// mounted at "pts" in the same directory (devpts_ptmx_path). None is
 /// the reference's ENODEV.
-pub(crate) fn devpts_acquire(file: &crate::fs::File) -> Option<(Arc<crate::fs::dentry::Dentry>, Arc<Inode>)> {
+pub(crate) fn devpts_acquire(file: &crate::fs::File) -> Option<(DArc, IArc)> {
     use crate::fs::dentry::Dentry;
 
     /// Whether the dentry is a node of a devpts instance.
-    fn in_devpts(dentry: &Arc<Dentry>) -> bool {
+    fn in_devpts(dentry: &DArc) -> bool {
         dentry.get_inode()
             .is_some_and(|inode| inode.ops.is_some_and(|ops| core::ptr::eq(ops, &DEVPTS_INODE_OPS)))
     }
     /// The dentry as the root of a mounted instance: a ptmx in a
     /// directory below the root is not the master of the instance.
-    fn instance_root(dentry: Arc<Dentry>) -> Option<(Arc<Dentry>, Arc<Inode>)> {
+    fn instance_root(dentry: DArc) -> Option<(DArc, IArc)> {
         if !in_devpts(&dentry) || dentry.mountpoint_dentry().is_none() {
             return None;
         }

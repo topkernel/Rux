@@ -13,6 +13,8 @@
 //! - `struct file_operations`: File operation function pointers
 
 use crate::errno;
+use crate::fs::inode::IArc;
+use crate::fs::dentry::DArc;
 use crate::fs::inode::Inode;
 use crate::fs::dentry::Dentry;
 use alloc::sync::Arc;
@@ -319,7 +321,7 @@ pub(crate) fn verify_arc_inner_layout() {
     );
     let probe = Arc::new(File::new(FileFlags::new(0)));
     // read-only probe of the live Arc the function constructed.
-    let strong = (Arc::as_ptr(&probe) as *const core::sync::atomic::AtomicUsize)
+    let strong = (alloc::sync::Arc::as_ptr(&probe) as *const core::sync::atomic::AtomicUsize)
         .wrapping_sub(2);
     // probe is a live Arc; the word read is the refcount itself
     // under verification.
@@ -376,9 +378,9 @@ pub struct File {
     /// File position
     pub pos: Spinlock<u64>,
     /// Associated inode
-    pub inode: UnsafeCell<Option<Arc<Inode>>>,
+    pub inode: UnsafeCell<Option<IArc>>,
     /// Associated dentry
-    pub dentry: UnsafeCell<Option<Arc<Dentry>>>,
+    pub dentry: UnsafeCell<Option<DArc>>,
     /// File operation functions
     pub ops: UnsafeCell<Option<&'static FileOps>>,
     /// Private data (for device-specific data)
@@ -488,7 +490,7 @@ impl File {
     /// are therefore race-free. The private_data cell adds ONE
     /// mutation: the close-path take (INV-FS-FILEPRIV-1). Every cell
     /// accessor row rides this contract.)
-    pub fn set_inode(&self, inode: Arc<Inode>) {
+    pub fn set_inode(&self, inode: IArc) {
         // Lease/open bookkeeping: every File that gains an inode is an
         // open file description on that inode (the F_SETLEASE grant
         // checks and lease-break blocking consult these counts).
@@ -499,7 +501,7 @@ impl File {
     }
 
     /// Set dentry
-    pub fn set_dentry(&self, dentry: Arc<Dentry>) {
+    pub fn set_dentry(&self, dentry: DArc) {
         crate::fs::edges::cell_assign(&self.dentry, Some(dentry));
     }
 
@@ -509,7 +511,7 @@ impl File {
     /// written at open/creation time before the File is published to an
     /// fd table and is not mutated afterwards, so a shared read through
     /// a shared `&self` borrow is race-free.
-    pub fn get_dentry(&self) -> Option<&Arc<Dentry>> {
+    pub fn get_dentry(&self) -> Option<&DArc> {
         // SAFETY: no write to the cell after publication (see doc).
         crate::fs::edges::cell_ref(&self.dentry).as_ref()
     }
@@ -531,7 +533,7 @@ impl File {
     /// Same cell discipline as get_ops: the inode cell is written at
     /// open/creation time before the File is published to an fd table and
     /// is not mutated afterwards.
-    pub fn get_inode(&self) -> Option<&Arc<Inode>> {
+    pub fn get_inode(&self) -> Option<&IArc> {
         // SAFETY: no write to the cell after publication (see doc), so a
         // shared read through the shared &self borrow is race-free.
         crate::fs::edges::cell_ref(&self.inode).as_ref()

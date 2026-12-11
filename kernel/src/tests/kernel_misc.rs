@@ -18,6 +18,7 @@
 //! sysrq's destructive triggers.
 
 use alloc::sync::Arc;
+use crate::fs::dentry::DArc;
 use core::sync::atomic::Ordering;
 use core::sync::atomic::AtomicBool;
 
@@ -234,7 +235,7 @@ pub fn test_kernel_misc() {
     crate::test_assert!(peer.readers() == 2, "fifo: reader count 2");
     // peer_for is a registry: the same inode hands back the SAME peer.
     let again = crate::fs::fifo::peer_for(0xF1F0, 1);
-    crate::test_assert!(Arc::ptr_eq(&peer, &again), "fifo: registry identity");
+    crate::test_assert!(alloc::sync::Arc::ptr_eq(&peer, &again), "fifo: registry identity");
     // Close through the FIFO_OPS close slot (the per-open Arc is
     // consumed there, the counters drop back).
     if let Ok(mut f) = ro {

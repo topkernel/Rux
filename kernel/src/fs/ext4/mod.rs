@@ -33,6 +33,9 @@ pub mod htree;
 pub mod htree_write;
 
 use crate::sync::spinlock::Spinlock;
+use alloc::sync::Arc;
+use crate::fs::dentry::DArc;
+use crate::fs::inode::IArc;
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::string::ToString;
@@ -1443,7 +1446,7 @@ pub fn ext4_instance_from_id(fs_id: u64) -> Option<&'static Ext4FileSystem> {
 pub fn resolve_writeback_inode(
     fs_id: u64,
     ino: u64,
-) -> Option<alloc::sync::Arc<crate::fs::inode::Inode>> {
+) -> Option<IArc> {
     if let Some(inode) = crate::fs::inode::icache_lookup(ino, fs_id) {
         return Some(inode);
     }
@@ -1743,11 +1746,11 @@ pub fn ext4_shutdown_sync() -> Result<(), i32> {
 
 /// Create a VFS inode for the ext4 root directory (inode 2).
 /// Called during mount to set up the root dentry's inode.
-pub fn create_root_inode() -> alloc::sync::Arc<Inode> {
+pub fn create_root_inode() -> IArc {
     let fallback = || {
         let mut inode = Inode::new(2, InodeMode::new(InodeMode::S_IFDIR | 0o755));
         inode.ops = Some(&EXT4_INODE_OPS);
-        alloc::sync::Arc::new(inode)
+        IArc::new(inode)
     };
     match mounted_ext4_fs() {
         Some(fs) => match fs.read_inode(2) {
@@ -1839,7 +1842,7 @@ pub fn read_file_from_mounted(path: &str) -> Option<alloc::vec::Vec<u8>> {
 /// # Returns
 /// - `Ok(inode)`: VFS inode of the created file
 /// - `Err(errno)`: Error code
-pub fn create_file(path: &str, mode: u32) -> Result<alloc::sync::Arc<Inode>, i32> {
+pub fn create_file(path: &str, mode: u32) -> Result<IArc, i32> {
     // GLOBAL_EXT4_FS stores the mount's instance (INV-EXT4-GLOBALFS);
     // resolve through the audited edge.
     let fs = mounted_ext4_fs().ok_or(errno::Errno::IOError.as_neg_i32())?;
@@ -1851,7 +1854,7 @@ pub(crate) fn create_file_on(
     fs: &'static Ext4FileSystem,
     path: &str,
     mode: u32,
-) -> Result<alloc::sync::Arc<Inode>, i32> {
+) -> Result<IArc, i32> {
     // Every ext4 entry point starts here (see PENDING_REAPS).
     flush_pending_reaps();
 
@@ -3160,7 +3163,7 @@ pub static EXT4_INODE_OPS: INodeOps = INodeOps {
 ///
 /// Reads the child inode from disk using the parent's filesystem pointer.
 // SAFETY: VFS callback contract; pointers are valid for the scope of this block
-fn ext4_iget(parent: &Inode, _name: &[u8], ino: Ino) -> Result<alloc::sync::Arc<Inode>, errno::Errno> {
+fn ext4_iget(parent: &Inode, _name: &[u8], ino: Ino) -> Result<IArc, errno::Errno> {
     let fs = get_ext4_fs_from_inode(parent).map_err(errno::Errno::from_neg_i32)?;
 
     // Read child inode from disk
@@ -3181,13 +3184,13 @@ fn ext4_iget(parent: &Inode, _name: &[u8], ino: Ino) -> Result<alloc::sync::Arc<
 pub fn iget_by_ino(
     base: &Inode,
     ino: u64,
-) -> Result<alloc::sync::Arc<Inode>, errno::Errno> {
+) -> Result<IArc, errno::Errno> {
     ext4_iget(base, b"", ino)
 }
 
 /// Wrapper for ext4_mkdir to match VFS signature
 // SAFETY: VFS callback contract; pointers are valid for the scope of this block
-fn ext4_mkdir_wrapper(dir: &Inode, name: &[u8], mode: InodeMode) -> Result<alloc::sync::Arc<Inode>, errno::Errno> {
+fn ext4_mkdir_wrapper(dir: &Inode, name: &[u8], mode: InodeMode) -> Result<IArc, errno::Errno> {
     flush_pending_reaps();
     let _ext4_guard = EXT4_BIG_LOCK.lock();
     let fs = get_ext4_fs_rw_from_inode(dir)?;
@@ -3272,7 +3275,7 @@ fn ext4_rmdir_wrapper(dir: &Inode, name: &[u8]) -> i32 {
 
 /// Wrapper for ext4_create to match VFS signature
 // SAFETY: VFS callback contract; pointers are valid for the scope of this block
-fn ext4_create_wrapper(dir: &Inode, name: &[u8], mode: InodeMode) -> Result<alloc::sync::Arc<Inode>, errno::Errno> {
+fn ext4_create_wrapper(dir: &Inode, name: &[u8], mode: InodeMode) -> Result<IArc, errno::Errno> {
     flush_pending_reaps();
     let _ext4_guard = EXT4_BIG_LOCK.lock();
     let fs = get_ext4_fs_rw_from_inode(dir)?;
@@ -3290,7 +3293,7 @@ fn ext4_create_wrapper(dir: &Inode, name: &[u8], mode: InodeMode) -> Result<allo
 
 /// Wrapper for ext4_mknod to match VFS signature (device/FIFO nodes).
 // SAFETY: VFS callback contract; pointers are valid for the scope of this block
-fn ext4_mknod_wrapper(dir: &Inode, name: &[u8], mode: InodeMode, dev: u64) -> Result<alloc::sync::Arc<Inode>, errno::Errno> {
+fn ext4_mknod_wrapper(dir: &Inode, name: &[u8], mode: InodeMode, dev: u64) -> Result<IArc, errno::Errno> {
     let _ext4_guard = EXT4_BIG_LOCK.lock();
     let fs = get_ext4_fs_rw_from_inode(dir)?;
     let new_ino = namei::ext4_mknod(fs, dir.ino as u32, name, mode.bits() as u16, dev)?;
@@ -3307,7 +3310,7 @@ fn ext4_mknod_wrapper(dir: &Inode, name: &[u8], mode: InodeMode, dev: u64) -> Re
 
 /// Wrapper for ext4_symlink to match VFS signature
 // SAFETY: VFS callback contract; pointers are valid for the scope of this block
-fn ext4_symlink_wrapper(dir: &Inode, name: &[u8], target: &[u8]) -> Result<alloc::sync::Arc<Inode>, errno::Errno> {
+fn ext4_symlink_wrapper(dir: &Inode, name: &[u8], target: &[u8]) -> Result<IArc, errno::Errno> {
     let _ext4_guard = EXT4_BIG_LOCK.lock();
     let fs = get_ext4_fs_rw_from_inode(dir)?;
     let new_ino = namei::ext4_symlink(fs, dir.ino as u32, name, target)?;
@@ -3442,7 +3445,7 @@ fn get_ext4_fs_rw_from_inode(inode: &Inode) -> Result<&'static Ext4FileSystem, i
 /// INV-EXT4-SBRES-1 (unsafe-slim L4): `inode.sb`, when `Some(p)`, is a
 /// `Box::into_raw(Box::new(ext4_inode.clone()))` installed by
 /// create_vfs_inode[_in] and reclaimed by ext4_destroy_inode at the
-/// final Arc<Inode> drop — the only take-site. The borrow is tied to
+/// final IArc drop — the only take-site. The borrow is tied to
 /// the `&Inode` it came from, so it cannot outlive the inode whose
 /// Drop reclaims the box. Every read of the cached on-disk inode goes
 /// through this helper (or the `_mut` twin below) — the ONE audited
@@ -3685,7 +3688,7 @@ fn ext4_readdir_fill(
 ///
 /// This helper function creates a VFS inode structure from an ext4 inode,
 /// properly setting up the inode_operations and private data.
-pub fn create_vfs_inode(ino: u32, ext4_inode: &inode::Ext4Inode) -> alloc::sync::Arc<Inode> {
+pub fn create_vfs_inode(ino: u32, ext4_inode: &inode::Ext4Inode) -> IArc {
     let fs = mounted_ext4_fs().expect("create_vfs_inode: no mounted ext4 instance");
     create_vfs_inode_in(fs, ino, ext4_inode)
 }
@@ -3697,7 +3700,7 @@ pub fn create_vfs_inode_in(
     fs: &Ext4FileSystem,
     ino: u32,
     ext4_inode: &inode::Ext4Inode,
-) -> alloc::sync::Arc<Inode> {
+) -> IArc {
     // The instance's identity word (fs_id / private_data storage): the
     // reference itself is the liveness proof; only its ADDRESS is stored
     // (never dereferenced through those fields — see get_ext4_fs_from_inode
@@ -3772,7 +3775,7 @@ pub fn create_vfs_inode_in(
         }
     }
 
-    alloc::sync::Arc::new(inode)
+    IArc::new(inode)
 }
 
 /// Mount a SECOND ext4/ext2 instance (loop-backed scratch filesystem).
@@ -3887,7 +3890,7 @@ fn loop_instance_invalidate_locked(disk: &crate::drivers::blkdev::GenDisk) {
 pub fn mount_loop_instance(
     disk: &'static blkdev::GenDisk,
     read_only: bool,
-) -> Result<(alloc::sync::Arc<Inode>, bool), i32> {
+) -> Result<(IArc, bool), i32> {
     // SUPERBLOCK REUSE (reference get_tree_bdev/sget shape): a mount of
     // a device that already has a LIVE instance reuses it. Linux's sget
     // searches for an existing superblock by bdev BEFORE reading one —

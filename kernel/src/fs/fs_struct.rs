@@ -14,6 +14,7 @@
 extern crate alloc;
 
 use core::sync::atomic::{AtomicU32, Ordering};
+use crate::fs::dentry::DArc;
 use crate::sync::rwlock::RwSpinlock;
 use crate::fs::dentry::Dentry;
 use alloc::sync::Arc;
@@ -39,11 +40,11 @@ pub struct FsStruct {
     /// mount (its mountpoint back-edge is updated by the move), so it
     /// stays valid — getters below REGENERATE the string from the
     /// dentry when one is recorded.
-    cwd_dentry: RwSpinlock<Option<Arc<Dentry>>>,
+    cwd_dentry: RwSpinlock<Option<DArc>>,
 
     /// The chroot jail root as a dentry (None = not chrooted / the
     /// global root). Same self-healing rationale as cwd_dentry.
-    root_dentry: RwSpinlock<Option<Arc<Dentry>>>,
+    root_dentry: RwSpinlock<Option<DArc>>,
 
     /// put_old recorded by this process's last pivot_root(2) (jail-style
     /// pivot stacks no real mount — see sys_pivot_root). The post-pivot
@@ -118,14 +119,14 @@ impl FsStruct {
     /// Set the cwd from a resolved lookup: records BOTH the physical
     /// (mount-crossing) path string and the dentry it was built from.
     /// `dentry` None falls back to string-only.
-    pub fn set_cwd_with_dentry(&self, path: &[u8], dentry: Option<Arc<Dentry>>) {
+    pub fn set_cwd_with_dentry(&self, path: &[u8], dentry: Option<DArc>) {
         *self.cwd_dentry.write() = dentry;
         *self.cwd.write() = alloc::vec::Vec::from(path);
     }
 
     /// The recorded cwd dentry, if any (mount-aware: the dentry after
     /// follow_mount crossings).
-    pub fn cwd_dentry(&self) -> Option<Arc<Dentry>> {
+    pub fn cwd_dentry(&self) -> Option<DArc> {
         self.cwd_dentry.read().clone()
     }
 
@@ -173,13 +174,13 @@ impl FsStruct {
     /// root dentry (used by getcwd to compute root-relative paths and
     /// to detect a cwd outside the jail) alongside the prefix string
     /// that path_lookup interprets absolute paths against.
-    pub fn set_root_with_dentry(&self, path: &[u8], dentry: Option<Arc<Dentry>>) {
+    pub fn set_root_with_dentry(&self, path: &[u8], dentry: Option<DArc>) {
         *self.root_dentry.write() = dentry;
         *self.root.write() = alloc::vec::Vec::from(path);
     }
 
     /// The recorded chroot root dentry, if any.
-    pub fn root_dentry(&self) -> Option<Arc<Dentry>> {
+    pub fn root_dentry(&self) -> Option<DArc> {
         self.root_dentry.read().clone()
     }
 

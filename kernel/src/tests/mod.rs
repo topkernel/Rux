@@ -211,6 +211,7 @@ pub mod printk_format;
 pub mod ext4_parse;
 #[cfg(feature = "unit-test")]
 pub mod vfs_edges;
+pub mod walk_claim_release;
 #[cfg(all(feature = "unit-test", feature = "riscv64"))]
 pub mod syscall_dispatch_probe;
 #[cfg(all(feature = "unit-test", feature = "riscv64"))]

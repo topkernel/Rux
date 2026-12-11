@@ -44,6 +44,8 @@
 //!   and the sleep is undone before the caller re-runs.
 
 use crate::list::ListHead;
+use crate::fs::dentry::DArc;
+use crate::fs::inode::IArc;
 use crate::process::task::Task;
 
 // ---------------------------------------------------------------------------
@@ -205,7 +207,7 @@ pub fn pidfd_data_of(file: &crate::fs::File) -> Option<&'static crate::fs::pidfd
 #[inline]
 pub fn file_inode_set_pre_publish(
     file: &crate::fs::File,
-    inode: alloc::sync::Arc<crate::fs::inode::Inode>,
+    inode: IArc,
 ) {
     // SAFETY: INV-SYSC-7 — fresh, unpublished File; the plain cell
     // store races nothing and skips lease bookkeeping on purpose.

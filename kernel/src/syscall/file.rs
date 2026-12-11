@@ -8,6 +8,9 @@
 
 
 use super::*;
+use alloc::sync::Arc;
+use crate::fs::dentry::DArc;
+use crate::fs::inode::IArc;
 use crate::arch::uaccess::strncpy_from_user;
 
 /// Maximum path length (PATH_MAX)
@@ -2058,7 +2061,7 @@ fn sys_mount_inner(args: SyscallArgs, ph: &mut MntPhases) -> i64 {
     // table by the canonical alias string — the string walk could flag
     // an unrelated topmost mount in the MAIN namespace (ub2404 journald
     // 209/STDOUT regression: /dev+/run went EROFS, 2026-11-15).
-    let mut rewritten_dentry: Option<alloc::sync::Arc<crate::fs::dentry::Dentry>> = None;
+    let mut rewritten_dentry: Option<DArc> = None;
     let target = match ph.t(5, || crate::fs::vfs::path_lookup(target, 0)) {
         Ok(vp) => {
             let rewritten = match vp.dentry.as_ref() {
@@ -3549,7 +3552,7 @@ pub(crate) fn fill_statfs_for_inode(inode: &crate::fs::inode::Inode, buf: &mut S
 /// MntFlags — statvfs().f_flag is how userspace observes mount_setattr
 /// results (LTP mount_setattr01). Paths on the root overlay (no mount
 /// object) keep f_flags 0.
-fn statfs_flags_of_dentry(d: &alloc::sync::Arc<crate::fs::dentry::Dentry>) -> Option<u64> {
+fn statfs_flags_of_dentry(d: &DArc) -> Option<u64> {
     use crate::fs::mount::MntFlags;
     let m = crate::fs::vfs::vfs_governing_mount_of(d)?;
     let bits = m.flags.lock().bits();
@@ -4665,13 +4668,13 @@ pub fn sys_sync(_args: SyscallArgs) -> i64 {
 /// (documented limitation).
 
 /// Resolve a path (or fd) to its inode for xattr operations.
-fn xattr_inode_by_path(path: &str, follow: bool) -> Result<alloc::sync::Arc<crate::fs::inode::Inode>, i32> {
+fn xattr_inode_by_path(path: &str, follow: bool) -> Result<IArc, i32> {
     let flags = if follow { 0 } else { crate::fs::vfs::LOOKUP_NOFOLLOW };
     let vpath = crate::fs::vfs::path_lookup(path, flags)?;
     vpath.inode.ok_or(-(errno::ENOENT as i32))
 }
 
-fn xattr_inode_by_fd(fd: u64) -> Result<alloc::sync::Arc<crate::fs::inode::Inode>, i32> {
+fn xattr_inode_by_fd(fd: u64) -> Result<IArc, i32> {
     // SAFETY: fd comes from the syscall args; get_file_fd validates it.
     let file = crate::fs::get_file_fd(fd as usize)
         .ok_or(-(errno::EBADF as i32))?;
@@ -4956,7 +4959,7 @@ fn xattrat_resolve(
     dirfd: i32,
     path_ptr: u64,
     at_flags: u32,
-) -> Result<alloc::sync::Arc<crate::fs::inode::Inode>, i64> {
+) -> Result<IArc, i64> {
     const AT_EMPTY_PATH: u32 = 0x1000;
     const AT_SYMLINK_NOFOLLOW: u32 = 0x100;
     if at_flags & !(AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW) != 0 {
@@ -5206,7 +5209,7 @@ pub fn sys_fchown(args: SyscallArgs) -> i64 {
 /// chowns its O_PATH node fd through this route (udev-node.c
 /// node_permissions_apply, gdmr22's EBADF).
 fn fchown_file_core(file: &alloc::sync::Arc<crate::fs::file::File>, uid: u32, gid: u32) -> i64 {
-    // SAFETY: inode.get() points to an Option<Arc<Inode>> initialized during file open.
+    // SAFETY: inode.get() points to an Option<IArc> initialized during file open.
     let inode_opt = file.get_inode();
     match inode_opt.as_ref() {
         Some(inode) => {
@@ -5577,7 +5580,7 @@ pub fn sys_name_to_handle_at(args: SyscallArgs) -> i64 {
     } else {
         name_to_handle_walk(dfd, path_ptr, flags)
     };
-    let inode: alloc::sync::Arc<crate::fs::inode::Inode> = match walked {
+    let inode: IArc = match walked {
         Ok(i) => i,
         Err(e) => return e,
     };
@@ -5650,7 +5653,7 @@ fn name_to_handle_walk(
     dfd: i32,
     path_ptr: *const u8,
     flags: u32,
-) -> Result<alloc::sync::Arc<crate::fs::inode::Inode>, i64> {
+) -> Result<IArc, i64> {
     const AT_SYMLINK_FOLLOW: u32 = 0x400; // uapi/fcntl.h
     let full = match super::file::resolve_user_path(dfd, path_ptr) {
         Ok(p) => p,
@@ -5694,7 +5697,7 @@ pub fn sys_open_by_handle_at(args: SyscallArgs) -> i64 {
         Some(ft) => ft,
         None => return -(errno::EBADF as i64),
     };
-    let base_inode: alloc::sync::Arc<crate::fs::inode::Inode> = if mount_fd == -100 {
+    let base_inode: IArc = if mount_fd == -100 {
         // AT_FDCWD: the current directory's filesystem (LTP passes
         // AT_FDCWD while chdir'd into the target mount).
         let cwd = crate::fs::vfs::get_cwd_user();
@@ -5785,7 +5788,7 @@ pub fn sys_open_by_handle_at(args: SyscallArgs) -> i64 {
     // Build the file like file_opendir does (no path, inode direct).
     let file_flags = crate::fs::file::FileFlags::new(flags);
     let file = alloc::sync::Arc::new(crate::fs::File::new(file_flags));
-    file.set_inode(alloc::sync::Arc::clone(&inode));
+    file.set_inode(IArc::clone(&inode));
     // Inode ops callbacks are well-defined for this Arc; the safe
     // dispatch wrapper (InodeOps::call_get_file_ops) keeps the
     // VFS-callback contract in one place.
@@ -5929,7 +5932,7 @@ pub fn sys_copy_file_range(args: SyscallArgs) -> i64 {
         // Same-inode overlapping ranges: the copy would corrupt its own
         // source (LTP "overlaping range"; Linux rejects with EINVAL).
         if let (Some(ii), Some(oi)) = (in_file.get_inode(), out_file.get_inode()) {
-            if alloc::sync::Arc::ptr_eq(ii, oi) {
+            if IArc::ptr_eq(ii, oi) {
                 let len_u = len as u64;
                 let (a0, a1) = (cur_in as u64, (cur_in as u64) + len_u);
                 let (b0, b1) = (cur_out as u64, (cur_out as u64) + len_u);
@@ -6283,7 +6286,7 @@ pub fn sys_open_tree(args: SyscallArgs) -> i64 {
 
     // AT_RECURSIVE: record the submount clones now, materialize them
     // inside the root when move_mount attaches (MountFd::submounts).
-    let probe_root = alloc::sync::Arc::new(crate::fs::dentry::Dentry::new(
+    let probe_root = DArc::new(crate::fs::dentry::Dentry::new(
         alloc::string::String::from("/"),
     ));
     let (submounts, submount_src_base) = if flags & AT_RECURSIVE != 0 {

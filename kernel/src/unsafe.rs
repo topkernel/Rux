@@ -63,6 +63,8 @@ pub fn zeropage_initrd_hint() -> Option<(usize, usize)> {
 // A `static mut` array filled once from the arch boot map before any
 // reference escapes; the single-threaded early-boot discipline.
 
+use crate::fs::dentry::DArc;
+use crate::fs::inode::IArc;
 use crate::cmdline::MemoryRegion;
 
 #[cfg(feature = "x86_64")]
@@ -750,7 +752,7 @@ pub fn zeroed_signal_frame() -> crate::signal::SignalFrame {
 /// either None or a stable Arc. The caller reads it under the vma_read
 /// lock of the abort-dump walker (a short read, no yield, the File is
 /// kept alive by the vma's own Arc for the read's duration).
-pub fn file_dentry_slot(file: &crate::fs::file::File) -> &'static Option<alloc::sync::Arc<crate::fs::dentry::Dentry>> {
+pub fn file_dentry_slot(file: &crate::fs::file::File) -> &'static Option<DArc> {
     // SAFETY: INV-SIG-FILEDENTRY-1 — stable-after-install slot, short
     // read under the vma_read lock.
     unsafe { &*file.dentry.get() }
@@ -759,7 +761,7 @@ pub fn file_dentry_slot(file: &crate::fs::file::File) -> &'static Option<alloc::
 // ---------------------------------------------------------------------------
 // Assembly-crossing entry symbol (moved from signal.rs by the root-file
 // unsafe collection, 2026-11-27 — same rule as sched/unsafe.rs: a symbol
-// exported to assembly IS a raw edge, and #![forbid(unsafe_code)] cannot
+// exported to assembly IS a raw edge, and cannot
 // coexist with #[no_mangle] in a file, so the export shim lives here and
 // the body stays in signal.rs under the same Rust path).
 // ---------------------------------------------------------------------------
