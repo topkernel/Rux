@@ -400,6 +400,8 @@ pub mod sysfs_attr_notify;
 #[cfg(feature = "unit-test")]
 pub mod ipc_shm_rmid;
 #[cfg(feature = "unit-test")]
+pub mod shm_attach_pair;
+#[cfg(feature = "unit-test")]
 pub mod ext4_truncate_size;
 #[cfg(feature = "unit-test")]
 pub mod pty_packet;
@@ -886,6 +888,7 @@ pub fn run_all_tests() {
     test_group_start("sysfs_attr_notify");
     sysfs_attr_notify::test_sysfs_attr_notify();
     ipc_shm_rmid::test_ipc_shm_rmid();
+    shm_attach_pair::test_shm_attach_pair();
     ext4_truncate_size::test_ext4_truncate_size();
     test_group_start("pty_packet");
     pty_packet::test_pty_packet_mode();

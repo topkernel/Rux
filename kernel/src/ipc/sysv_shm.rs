@@ -1081,6 +1081,55 @@ pub fn sys_shmat(args: [u64; 6]) -> i64 {
     attach_addr as i64
 }
 
+/// The records `sys_shmdt(shmaddr)` removes, in address order, with the id
+/// of their segment (the reference's ksys_shmdt). `None` when no attachment
+/// was made at `shmaddr`.
+///
+/// A whole attachment starts at its attach address with offset 0; mprotect
+/// and munmap split it into fragments whose offsets are their distances
+/// from that address. The first shared memory record whose offset equals
+/// its distance from `shmaddr` is therefore a fragment of the attachment
+/// made at `shmaddr`: it names the segment and its size. The records that
+/// follow are fragments of the same attachment as long as they lie within
+/// that size of `shmaddr` and carry the same distance as their offset.
+/// Another attachment of the same segment is not a fragment: its offset is
+/// 0 and its distance from `shmaddr` is not.
+pub(crate) fn shmdt_pieces(
+    vmas: &crate::mm::vma::VmaManager,
+    shmaddr: usize,
+) -> Option<(i32, alloc::vec::Vec<(usize, usize)>)> {
+    let mut shmid = 0;
+    let mut size = 0;
+    let mut pieces: alloc::vec::Vec<(usize, usize)> = alloc::vec::Vec::new();
+    // The records that start at shmaddr or later.
+    for vma in vmas.iter_after(VirtAddr::new(shmaddr.saturating_sub(PAGE_SIZE))) {
+        let start = vma.start().as_usize();
+        let end = vma.end().as_usize();
+        if !pieces.is_empty() && end - shmaddr > size {
+            break;
+        }
+        if vma.vma_type() != VmaType::SharedMemory
+            || vma.file_fd() < 0
+            || start < shmaddr
+            || start - shmaddr != vma.offset()
+        {
+            continue;
+        }
+        if pieces.is_empty() {
+            shmid = vma.file_fd();
+            size = ((vma.file_size() as usize) + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+        } else if vma.file_fd() != shmid {
+            continue;
+        }
+        pieces.push((start, end));
+    }
+    if pieces.is_empty() {
+        None
+    } else {
+        Some((shmid, pieces))
+    }
+}
+
 /// sys_shmdt — Detach shared memory segment (NR 197)
 pub fn sys_shmdt(args: [u64; 6]) -> i64 {
     let shmaddr = args[0] as usize;
@@ -1098,20 +1147,24 @@ pub fn sys_shmdt(args: [u64; 6]) -> i64 {
         None => return -(errno::EINVAL as i64),
     };
 
-    // Find the VMA at shmaddr and get shm_id
+    // The reference's ksys_shmdt: the records of the attachment made at
+    // shmaddr (whole, or the fragments an mprotect or a munmap left of
+    // it) and the segment they belong to. Until 2026-12-13 this took the
+    // record that contained shmaddr and removed all of it: with two
+    // attachments of one segment merged into one record (the merge rule
+    // of Vma::can_merge), the first detach of the pair removed the other
+    // thread's attachment too (LTP shm_test).
+    let pieces: alloc::vec::Vec<(usize, usize)>;
     let shm_id;
-    let vma_size;
     {
         let vma_mgr = addr_space.vma_read();
-        let vma = match vma_mgr.find(VirtAddr::new(shmaddr)) {
-            Some(v) => v,
+        match shmdt_pieces(&vma_mgr, shmaddr) {
+            Some((id, found)) => {
+                shm_id = id;
+                pieces = found;
+            }
             None => return -(errno::EINVAL as i64),
-        };
-        if vma.vma_type() != VmaType::SharedMemory {
-            return -(errno::EINVAL as i64);
         }
-        shm_id = vma.file_fd();
-        vma_size = vma.end().as_usize() - vma.start().as_usize();
     }
 
     // Decrement nattch and check for deferred destruction BEFORE munmap,
@@ -1125,7 +1178,9 @@ pub fn sys_shmdt(args: [u64; 6]) -> i64 {
         Some(i) => i,
         None => {
             // Segment already gone, just unmap
-            let _ = addr_space.munmap(VirtAddr::new(shmaddr), vma_size);
+            for (start, end) in &pieces {
+                let _ = addr_space.munmap(VirtAddr::new(*start), end - start);
+            }
             return 0;
         }
     };
@@ -1147,7 +1202,9 @@ pub fn sys_shmdt(args: [u64; 6]) -> i64 {
     }
 
     // munmap handles both VMA removal and page table unmapping
-    let _ = addr_space.munmap(VirtAddr::new(shmaddr), vma_size);
+    for (start, end) in &pieces {
+        let _ = addr_space.munmap(VirtAddr::new(*start), end - start);
+    }
 
     // Free slot after munmap (slot lock already released)
     if should_free {

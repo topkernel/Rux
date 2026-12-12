@@ -566,11 +566,19 @@ impl Vma {
         {
             return false;
         }
-        // Backing continuity: for file-backed mappings the new VMA must
-        // start exactly where this one's file extent ends; anonymous
-        // mappings have no backing, so any (contiguous) offset is fine.
+        // Backing continuity: a mapping with a backing object merges only
+        // where its offset continues this one's extent (the reference's
+        // can_vma_merge_after and _before test `vm_pgoff + pages == pgoff`
+        // for every mapping that has a file); anonymous mappings have no
+        // backing, so any (contiguous) offset is fine. A shared memory
+        // attachment is a mapping of its segment at offset 0, every
+        // attachment in its own right. Until 2026-12-13 the test was
+        // skipped for the type: two adjacent attachments of one segment
+        // became one record, and the first shmdt() of the pair removed
+        // the whole record, the other thread's attachment included (LTP
+        // shm_test, a thread dead one page before the end of its segment).
         match self.vma_type {
-            VmaType::Anonymous | VmaType::SharedMemory => true,
+            VmaType::Anonymous => true,
             _ => {
                 let self_pages = (self.end.as_usize() - self.start.as_usize()) / PAGE_SIZE;
                 self.offset + self_pages * PAGE_SIZE == other.offset
