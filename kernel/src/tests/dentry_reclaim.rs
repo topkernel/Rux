@@ -24,6 +24,7 @@ use crate::fs::dentry::{self, ChunkQueue, Dentry};
 use alloc::string::String;
 use crate::fs::file::{close_file_fd, FileFlags};
 use crate::fs::vfs;
+use crate::net::unix::{parse_sockaddr_un, UnixAddr};
 
 const NAME: &str = "fs: dentries and inodes come back when nothing uses them";
 const MP: &str = "/tmp/dentry-reclaim";
@@ -74,6 +75,126 @@ fn reclaim_all() -> usize {
         total += dentry::shrink_unused_dentries(want, 16 * want).0;
     }
     total
+}
+
+/// A sockaddr_un naming a filesystem path (family, then the path and its
+/// NUL).
+fn path_name(path: &str) -> UnixAddr {
+    let mut raw = alloc::vec![0u8; 2 + path.len() + 1];
+    raw[0] = 1; // AF_UNIX
+    raw[2..2 + path.len()].copy_from_slice(path.as_bytes());
+    parse_sockaddr_un(&raw).unwrap_or(UnixAddr { key: String::new() })
+}
+
+/// A stream socket bound (and listening) at `path`, the reclaim pass, a
+/// connect to the path, the accept, and one byte sent: (the node was
+/// there after the bind, its dentry left in the pass, the connect
+/// succeeded, the byte's length as the accepted side's FIONREAD sees it,
+/// what the pass said about the socket's dentry).
+fn socket_across_reclaim(
+    path: &str,
+) -> (bool, bool, bool, Result<usize, i32>, String) {
+    const VERDICTS: [&str; 10] = [
+        "removed", "mount point", "no parent", "in use", "has children", "no lookup",
+        "referenced", "no park room", "not in map", "bad name",
+    ];
+    use crate::net::unix::{
+        unix_accept, unix_bind, unix_connect, unix_inq_len, unix_install_accepted, unix_listen,
+        unix_send, unix_socket_create, unix_socket_from_fd,
+    };
+    const SOCK_STREAM: i32 = 1;
+    let parent = dentry_at(MP);
+    let has_node = |name: &str| {
+        // (in a block: this lookup's Arc must not keep the dentry alive
+        // into the pass below)
+        parent
+            .as_ref()
+            .is_some_and(|p| p.lookup_child(name).is_some())
+    };
+    let leaf = path.rsplit('/').next().unwrap_or("");
+    let lfd = match unix_socket_create(SOCK_STREAM, 0) {
+        Ok(fd) => fd,
+        Err(_) => return (false, false, false, Err(-22), String::new()),
+    };
+    let listener = unix_socket_from_fd(lfd);
+    let name = path_name(path);
+    let bound = listener
+        .as_ref()
+        .is_some_and(|s| unix_bind(s, &name).is_ok() && unix_listen(s, 4).is_ok())
+        && has_node(leaf);
+    // (in a block: this lookup's Arc must not keep the dentry alive)
+    let holders = {
+        parent
+            .as_ref()
+            .and_then(|p| p.lookup_child(leaf))
+            .map(|d| Arc::strong_count(&d))
+            .unwrap_or(0)
+    };
+    let verdicts_before = dentry::dentry_reclaim_verdicts();
+    reclaim_all();
+    let sock_left = !has_node(leaf);
+    let said: Vec<String> = dentry::dentry_reclaim_verdicts()
+        .iter()
+        .zip(verdicts_before.iter())
+        .enumerate()
+        .filter(|(_, (a, b))| a != b)
+        .map(|(i, (a, b))| format!("{} +{}", VERDICTS[i], a - b))
+        .collect();
+    let cfd = unix_socket_create(SOCK_STREAM, 0).unwrap_or(usize::MAX);
+    let connected = listener.is_some()
+        && unix_socket_from_fd(cfd).is_some_and(|c| unix_connect(&c, &name, true).is_ok());
+    let queued = match listener
+        .as_ref()
+        .filter(|_| connected)
+        .map(|s| unix_accept(s))
+    {
+        Some(Ok(child)) => {
+            let afd = unix_install_accepted(&child, 0);
+            let sent = unix_socket_from_fd(cfd).map(|c| {
+                unix_send(
+                    &c,
+                    alloc::vec![7u8],
+                    alloc::vec::Vec::new(),
+                    None,
+                    None,
+                    true,
+                    None,
+                )
+            });
+            let len = unix_inq_len(&child);
+            if let Ok(afd) = afd {
+                // SAFETY: the descriptor was installed for this task above.
+                unsafe {
+                    close_file_fd(afd);
+                }
+            }
+            match sent {
+                Some(Ok(1)) => len,
+                _ => Err(-5),
+            }
+        }
+        Some(Err(e)) => Err(e),
+        None => Err(-22),
+    };
+    for fd in [lfd, cfd] {
+        if fd != usize::MAX {
+            // SAFETY: the descriptors were installed for this task above.
+            unsafe {
+                close_file_fd(fd);
+            }
+        }
+    }
+    (
+        bound,
+        sock_left,
+        connected,
+        queued,
+        format!(
+            "{} holders before the pass; the pass: {}",
+            holders,
+            said.join(", ")
+        ),
+    )
 }
 
 /// Push onto the list's storage the way fs/dentry.rs does: a queue with
@@ -312,6 +433,90 @@ pub fn test_dentry_reclaim() {
     check!("dentry reclaim: the closed file's dentries go too",
         after_close >= 2 && dentry::dentry_live_count() <= live_after + 1,
         "{} removed, {} live", after_close, dentry::dentry_live_count());
+
+    // ---- a tmpfs file keeps its content, mode and number across it ----
+    // The inode object went with the dentry (nothing held it); the path
+    // resolves to an inode built again from the filesystem's own node.
+    let keep = format!("{}/keep", MP);
+    let kept: &[u8] = b"kept across the reclaim\n";
+    let kfd = match vfs::file_open(
+        &keep,
+        FileFlags::O_WRONLY | FileFlags::O_CREAT | FileFlags::O_TRUNC,
+        0o600,
+    ) {
+        Ok(fd) => fd,
+        Err(e) => {
+            test_fail(
+                "dentry reclaim: a file with content is made",
+                &format!("errno {}", -e),
+            );
+            return;
+        }
+    };
+    let wrote = vfs::file_write(kfd, kept, kept.len());
+    // SAFETY: the descriptor was installed for this task above.
+    unsafe {
+        close_file_fd(kfd);
+    }
+    let chmod = vfs::vfs_chmod(&keep, 0o640);
+    let keep_ino = ino_at(&keep);
+    reclaim_all();
+    let keep_gone = dentry_at(MP).is_some_and(|m| m.lookup_child("keep").is_none());
+    let mut buf = [0u8; 64];
+    let buf_len = buf.len();
+    let read = match vfs::file_open(&keep, FileFlags::O_RDONLY, 0) {
+        Ok(fd) => {
+            let r = vfs::file_read(fd, &mut buf, buf_len);
+            // SAFETY: the descriptor was installed for this task above.
+            unsafe {
+                close_file_fd(fd);
+            }
+            r
+        }
+        Err(e) => Err(e),
+    };
+    let keep_now = dentry_at(&keep).and_then(|d| d.get_inode());
+    check!(
+        "dentry reclaim: a tmpfs file keeps its content, mode and inode number",
+        wrote == Ok(kept.len())
+            && chmod.is_ok()
+            && keep_gone
+            && read == Ok(kept.len())
+            && buf[..kept.len()] == *kept
+            && keep_now.as_ref().is_some_and(|i| i.ino == keep_ino)
+            && keep_now
+                .as_ref()
+                .is_some_and(|i| i.mode.bits() & 0o7777 == 0o640),
+        "written {:?}, chmod {:?}, the dentry left {}, read {:?}, inode {} then {}, mode {:o}",
+        wrote,
+        chmod,
+        keep_gone,
+        read,
+        keep_ino,
+        keep_now.as_ref().map(|i| i.ino).unwrap_or(0),
+        keep_now
+            .as_ref()
+            .map(|i| i.mode.bits() & 0o7777)
+            .unwrap_or(0)
+    );
+
+    // ---- a socket bound to a path stays reachable across it -------------
+    // The socket pins the node's inode and nothing else: its dentry is
+    // the parent's alone, so the pass takes it. A connect by path then
+    // finds the node again and, through its identity, this socket.
+    let sock_path = format!("{}/sock", MP);
+    let (bound, sock_left, connected, queued, said) = socket_across_reclaim(&sock_path);
+    check!(
+        "dentry reclaim: a socket bound to a path is reached again after its dentry's reclaim",
+        bound && sock_left && connected && queued == Ok(1),
+        "bound {}, its dentry left {}, connect by path {}, one byte queued on the accepted side {:?}; {}",
+        bound,
+        sock_left,
+        connected,
+        queued,
+        said
+    );
+    let _ = vfs::vfs_unlink(&sock_path);
 
     // ---- a mount point keeps its dentry ----------------------------------
     let mnt_path = format!("{}/mnt", MP);

@@ -2466,6 +2466,12 @@ c5b10999c2cc	kernel/src/syscall/edges.rs	pt_walk_writable_phys	455	ptr-ops	INV:I
 8b8991593be0	kernel/src/syscall/edges.rs	pt_walk_writable_phys	482	ptr-ops	INV:INV-SYSC-8
 f9047ce4cd64	kernel/src/syscall/edges.rs	file_write_page	509	ptr-ops	INV:INV-SYSC-8
 c60d1b097b57	kernel/src/syscall/edges.rs	arch_map_user_page	528		INV:INV-SYSC-8
+76b6608d5da8	kernel/src/tests/dentry_reclaim.rs	make_tree	56		INV:INV-TESTHARNESS-1
+3ddd78f2e35a	kernel/src/tests/dentry_reclaim.rs	socket_across_reclaim	167		INV:INV-TESTHARNESS-1
+ff566d139d80	kernel/src/tests/dentry_reclaim.rs	socket_across_reclaim	182		INV:INV-TESTHARNESS-1
+3adca17fe8f7	kernel/src/tests/dentry_reclaim.rs	test_dentry_reclaim	429		INV:INV-TESTHARNESS-1
+9ce6a7946ffe	kernel/src/tests/dentry_reclaim.rs	test_dentry_reclaim	458		INV:INV-TESTHARNESS-1
+77ff88b70e8f	kernel/src/tests/dentry_reclaim.rs	test_dentry_reclaim	471		INV:INV-TESTHARNESS-1
 af25785e5d2e	kernel/src/tests/fair_timeline.rs	walk_keys	47	ptr-ops,layout-meta	INV:INV-TESTHARNESS-1
 0dc38ba947c3	kernel/src/tests/fair_timeline.rs	walk_keys	55		INV:INV-TESTHARNESS-1
 5cebcb36bf58	kernel/src/tests/fair_timeline.rs	audit	66		INV:INV-TESTHARNESS-1
@@ -2516,7 +2522,6 @@ c20584d48b87	kernel/src/tests/mkdir_unlink.rs	test_rmdir	95		INV:INV-TESTHARNESS
 98693563d5c8	kernel/src/tests/mkdir_unlink.rs	test_rmdir	97		INV:INV-TESTHARNESS-1
 8971a83c7789	kernel/src/tests/mkdir_unlink.rs	test_unlink	163		INV:INV-TESTHARNESS-1
 faa3b2f6a714	kernel/src/tests/mkdir_unlink.rs	test_unlink	165		INV:INV-TESTHARNESS-1
-c25695ff9966	kernel/src/tests/mod.rs	setup_boot_task_fdtable	402		INV:INV-TESTHARNESS-1
 2bf1d1271dec	kernel/src/tests/net_pins.rs	test_net_pins	59	ptr-ops	INV:INV-TESTHARNESS-1
 0a4e76b160d1	kernel/src/tests/net_pins.rs	test_net_pins	166		INV:INV-TESTHARNESS-1
 cfce9e7aeebe	kernel/src/tests/network.rs	test_skb_push_pull	111	ptr-ops	INV:INV-TESTHARNESS-1
@@ -2533,15 +2538,6 @@ bc4b9ec58446	kernel/src/tests/safety_primitives.rs	test_safety_primitives	53		IN
 6129a9005500	kernel/src/tests/scheduler.rs	test_scheduler	50		INV:INV-TESTHARNESS-1
 51fd2f996967	kernel/src/tests/scheduler.rs	test_scheduler	58		INV:INV-TESTHARNESS-1
 640d5429f129	kernel/src/tests/signal.rs	test_signal	54	ffi	INV:INV-TESTHARNESS-1
-1f8c8d913625	kernel/src/tests/small_alloc.rs	test_small_alloc	62	volatile,ptr-ops	INV:INV-TESTHARNESS-1
-6c621e727c68	kernel/src/tests/small_alloc.rs	test_small_alloc	80	volatile,ptr-ops	INV:INV-TESTHARNESS-1
-157268bf1c0a	kernel/src/tests/small_alloc.rs	test_small_alloc	110	volatile,ptr-ops	INV:INV-TESTHARNESS-1
-58318bba352d	kernel/src/tests/small_alloc.rs	test_small_alloc	133	volatile,ptr-ops	INV:INV-TESTHARNESS-1
-ba9e6ebb59ba	kernel/src/tests/small_alloc.rs	test_small_alloc	161	volatile,ptr-ops	INV:INV-TESTHARNESS-1
-94a639cfd05c	kernel/src/tests/small_alloc.rs	test_small_alloc	186	volatile,ptr-ops	INV:INV-TESTHARNESS-1
-08dbe0bdadc9	kernel/src/tests/small_alloc.rs	test_small_alloc	194	volatile,ptr-ops	INV:INV-TESTHARNESS-1
-08dd2fe3238b	kernel/src/tests/small_alloc.rs	test_small_alloc	230	volatile,ptr-ops	INV:INV-TESTHARNESS-1
-caa4e48c7f55	kernel/src/tests/small_alloc.rs	test_small_alloc	286	volatile,ptr-ops	INV:INV-TESTHARNESS-1
 8aef099ec2fe	kernel/src/tests/syscall_file.rs	test_sys_read_write	129		INV:INV-TESTHARNESS-1
 b8a5f5031cba	kernel/src/tests/syscall_file.rs	test_sys_read_write	173		INV:INV-TESTHARNESS-1
 58baa776c257	kernel/src/tests/syscall_file.rs	test_sys_lseek	266		INV:INV-TESTHARNESS-1
@@ -2599,3 +2595,13 @@ e4e71a982618	kernel/src/arch/unsafe.rs	this_cpu_word_or	12357	asm	INV:INV-PCPU-4
 90e68056d1e1	kernel/src/arch/unsafe.rs	this_cpu_word_fetch_add	12417	asm	INV:INV-PCPU-4
 df96afeef5ba	kernel/src/arch/unsafe.rs	per_cpu_word	12444	asm,ptr-ops	INV:INV-PCPU-4
 640d900d3010	kernel/src/arch/unsafe.rs	per_cpu_word_store	12465	asm,ptr-ops	INV:INV-PCPU-4
+b1bc0c4f1f3b	kernel/src/tests/small_alloc.rs	test_small_alloc	63	volatile,ptr-ops	INV:INV-TESTHARNESS-1
+b2e6465abda9	kernel/src/tests/small_alloc.rs	test_small_alloc	81	volatile,ptr-ops	INV:INV-TESTHARNESS-1
+d00428e86dc3	kernel/src/tests/small_alloc.rs	test_small_alloc	111	volatile,ptr-ops	INV:INV-TESTHARNESS-1
+9ecc0d1bf73e	kernel/src/tests/small_alloc.rs	test_small_alloc	134	volatile,ptr-ops	INV:INV-TESTHARNESS-1
+78ac16298970	kernel/src/tests/small_alloc.rs	test_small_alloc	162	volatile,ptr-ops	INV:INV-TESTHARNESS-1
+0b426f2b878f	kernel/src/tests/small_alloc.rs	test_small_alloc	187	volatile,ptr-ops	INV:INV-TESTHARNESS-1
+55bea03cf179	kernel/src/tests/small_alloc.rs	test_small_alloc	195	volatile,ptr-ops	INV:INV-TESTHARNESS-1
+768dd95f08f1	kernel/src/tests/small_alloc.rs	test_small_alloc	231	volatile,ptr-ops	INV:INV-TESTHARNESS-1
+b0d70c63a041	kernel/src/tests/small_alloc.rs	test_small_alloc	374	volatile,ptr-ops	INV:INV-TESTHARNESS-1
+9b86dc51c7d9	kernel/src/tests/mod.rs	setup_boot_task_fdtable	569		INV:INV-TESTHARNESS-1
