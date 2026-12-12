@@ -723,6 +723,31 @@ impl WalkClaim {
     }
 }
 
+/// Break the child->parent strong edge at drop and queue the parent for
+/// an ITERATIVE release (see PARENT_DROP_QUEUE). Without this, a deep
+/// orphaned-parent chain drops recursively with a stack frame per level
+/// and blows small stacks (open14: IST1 double fault).
+impl Drop for Dentry {
+    fn drop(&mut self) {
+        DENTRY_LIVE.fetch_sub(1, Ordering::Relaxed);
+        // (reclaim) The inode slot's reference goes with the object. When
+        // the inode cache is its only other holder, the inode can leave
+        // the cache now: note the key for the next processing point
+        // (`dentry_process_inode_releases`); this runs under the drain's
+        // locks, where the inode's destructor must not run.
+        if let Some(inode) = self.inode.lock().as_ref() {
+            dentry_note_inode_release(inode.ino, inode.fs_id);
+        }
+        let parent = self.parent.lock().take();
+        if let Some(p) = parent {
+            PARENT_DROP_QUEUE.lock().push(p);
+        }
+        // Attempt a drain; if one is already running in this call tree it
+        // owns our push (its loop drains until empty).
+        drain_parent_drops();
+    }
+}
+
 impl Drop for WalkClaim {
     fn drop(&mut self) {
         if self.cpu != usize::MAX {
@@ -1035,6 +1060,43 @@ fn memo_slot_read(
     }
 }
 
+/// Parent-edge teardown queue. Dropping a dentry releases its strong
+/// parent Arc; on a nested directory tree that walks the ENTIRE ancestor
+/// chain recursively — LTP open14 builds 100 nested directories with an
+/// unlinked-while-open tmpfile at every level, and the close-time teardown
+/// blew the 8 KiB IST1 stack at ~100 drop frames (double fault on the
+/// guard page). Instead of recursing, a dropped dentry detaches its
+/// parent edge and queues it; a single drain loop releases the whole
+/// chain with O(1) stack.
+static PARENT_DROP_QUEUE: Spinlock<Vec<Arc<Dentry>>> = Spinlock::new(Vec::new());
+static PARENT_DROP_DRAINING: AtomicBool = AtomicBool::new(false);
+
+/// The queued parent count (unit tests + diagnostics).
+pub fn parent_drop_queue_len() -> usize {
+    PARENT_DROP_QUEUE.lock().len()
+}
+
+pub fn drain_parent_drops() {
+    if PARENT_DROP_DRAINING
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        // Already draining in this call tree: our push will be drained by
+        // the active loop before it returns (it loops until the queue is
+        // empty, so nested pushes cannot be stranded).
+        return;
+    }
+    loop {
+        let next = PARENT_DROP_QUEUE.lock().pop();
+        let Some(d) = next else { break };
+        // Dropping `d` runs Dentry::drop, which pushes ITS parent and
+        // re-enters here — the guard above turns the nested call into a
+        // plain push and this loop picks it up.
+        drop(d);
+    }
+    PARENT_DROP_DRAINING.store(false, Ordering::Release);
+}
+
 /// Directory entry
 ///
 #[repr(C)]
@@ -1121,20 +1183,6 @@ pub struct Dentry {
     /// leaves it one more round on the reclaim list (the reference's
     /// DCACHE_REFERENCED).
     referenced: AtomicBool,
-}
-
-impl Drop for Dentry {
-    fn drop(&mut self) {
-        DENTRY_LIVE.fetch_sub(1, Ordering::Relaxed);
-        // (reclaim) The inode slot's reference goes with the object. When
-        // the inode cache is its only other holder, the inode can leave
-        // the cache now: note the key for the next processing point
-        // (`dentry_process_inode_releases`); this runs under the drain's
-        // locks, where the inode's destructor must not run.
-        if let Some(inode) = self.inode.lock().as_ref() {
-            dentry_note_inode_release(inode.ino, inode.fs_id);
-        }
-    }
 }
 
 impl Dentry {
@@ -1247,6 +1295,11 @@ impl Dentry {
     /// Set parent directory entry
     pub fn set_parent(&self, parent: Arc<Dentry>) {
         *self.parent.lock() = Some(parent);
+    }
+
+    /// Clone the parent Arc (unit tests + diagnostics).
+    pub fn parent_arc(&self) -> Option<alloc::sync::Arc<Dentry>> {
+        self.parent.lock().clone()
     }
 
     /// Set inode
