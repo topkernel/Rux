@@ -5952,3 +5952,64 @@ same host (medians, µs; every row and band is in the report).
   clock_gettime 86 and 82 against 91 and 82, write 71 and 76 against
   68 and 68, nanosleep p99 1.06 against 1.29 and 2.15 ms; tick 99.5
   on both; no deadlock report, no task dump on the final kernel.
+
+## Re-landing round (2026-12-12/13): a revert of a merge had taken
+## thirteen fixes and instrument removals out of main's tree (irqstack
+## lane)
+
+Evidence: `7701d9924` reverted a merge of origin/main into the
+panic-restore line. A revert of a merge restores the first parent's
+tree, so the thirteen commits the merge had brought in stayed in
+main's history and left its tree. The boots and the unit suites of
+that tree were green (3203 and 3318 tests, the stock OH boot at the
+lock screen). What they did not reach: the LTP list stopped after 473
+of 1795 tests with two kernel panics, `SCHEDULE-HOLDOUT ...
+(clamped)`, then `PREEMPT-UNDERFLOW`, then `spinlock released by
+non-holder: HOLDER-MIGRATED` on `LOOPS[0].file` while a test formatted
+a loop device; PASS 264 against 294 on the same tests the day before.
+Report: `docs/test/2026-12-12-revert-dropped-cleanup-line.md`.
+
+What is back, the commits in their original order on `c771c20f3`:
+
+1. **A raw-lock bracket left open across a sleep stops the machine at
+   its producer.** `schedule()` entered with a preempt-count base
+   above zero panics and names the sleeping site. The clamp it carried
+   (`preempt_count_repair`) destroyed the open bracket for every later
+   task on the CPU, whose paired unlock then underflowed: the
+   fanotify, ftruncate and fallocate wedge family. The clamp was a
+   self-heal on a per-CPU count, where the reference's per-task clamp
+   has no counterpart.
+2. **The loop driver's spinlock no longer spans the backing file's
+   I/O.** The binding is cloned out under the lock. The panic above
+   was this lock, held across a write that slept.
+3. **A deep orphaned dentry chain drops iteratively**, through a
+   worklist instead of one stack frame per level (open14 and openat03
+   double faulted on small stacks).
+4. **Less code in the hot paths, none of it a mechanism the reference
+   has.** 8484 lines removed and 2005 added over 24 files: the census
+   decoders, the budgeted hunt writers, the stall reporters and their
+   healer, the mutex anti-starve timer, the sleepsnap and socksnap
+   drivers are gone (`sync/futex.rs` 6026 to 2735 lines,
+   `ipc/binder.rs` 10408 to 8291).
+
+Measured after the re-landing, the kernel before it in brackets (one
+boot of each; the kernel before it is main with the dentry reclaim
+round and without the cleanup line): unit suites 3206 (3203) and 3321
+(3318); the LTP list of 1795 tests with 0 kernel panics (2 in the
+first 473), PASS 1095 (1097 on 2026-12-11; the three that differ are
+older defects, each rerun alone on three kernels); pbench, debug
+kernels, in µs: null call 0.050 (0.050), clock_gettime 0.070 (0.070),
+context switch 0.235 (0.240), fork + exec 84.9 (86.2), fork + exit
+46.5 (49.5), append 0.731 (0.902), open + close 0.721 (0.862), open +
+cached read + close 1.042 (1.122), mkdir + rmdir 41.5 (57.0), unlink
+11.2 (13.8), write + fsync 6685 (6825), sleep of 1 ms 3.52 (4.43): no
+row slower, the largest gain 27 percent (mkdir + rmdir). Tier 1 on
+three boots of the stock OH image: idle share 96.9 and 95.9 in two,
+90.3 in one, the control boot of the kernel before it 92.3; the first
+boot had less going on in its window (0.05 forks per second against
+0.07); context switches 2957 to 3035 per second (2919); the syscall
+row is out of band on both kernels (the trace ring overruns; a defect
+of the tool, open). The stock OH boot of 1800 s on the release kernel reached the lock screen and still showed it at 1798 s (no allocation failure, no panic, no deadlock report, one hard-lockup report at 120 s in `kmalloc` under `epoll_wait` that ended by itself: open, with the report).
+
+The two shared memory defects the LTP list showed on the way, both
+older than the dentry reclaim round, are the next round.

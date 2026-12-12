@@ -4,6 +4,40 @@ This document records important changes and fixes to the Rux kernel.
 
 ## [Unreleased]
 
+### 2026-12-13: the thirteen commits of the cleanup line are in main's tree again
+
+`7701d9924` (2026-12-11 22:57) reverted a merge of origin/main into
+the panic-restore line. A revert of a merge restores the first parent's
+tree, so the thirteen commits that merge had brought in left main's
+tree while staying in its history: for a day every lane could see them
+as ancestors of main. What had gone: the stop at `schedule()` entered
+with a raw-lock bracket still open across a sleep (`19556ee69`), the
+loop driver's binding that no longer holds its spinlock across the
+backing file's I/O (`b21aa0415`), the dentry parent chain's iterative
+drop (`ed3397614`), the tmpfs userdata copy of `pa_boot`, the boot
+progress stamp, the segfault line, the removal of the census decoders,
+the stall reporters, the mutex anti-starve timer and the sleepsnap
+family.
+
+The LTP list on main found it: two kernel panics in the first 473
+tests, `spinlock released by non-holder: HOLDER-MIGRATED` on
+`LOOPS[0].file` while a test formatted a loop device, and the tests
+behind the dead device failing in a row.
+
+The thirteen commits are landed again in their original order on
+`c771c20f3`, with their `cherry picked from` lines. The dentry file's
+two destructors (the reclaim round's and `ed3397614`'s) are one. Gate:
+builds on three architectures, unit suites 3206 of 3206 (x86_64) and
+3321 of 3321 (riscv64), the riscv64 boot, three stock OH boots to the
+lock screen at 23.8 s with no allocation failure, the walk reproducer
+in both modes, the LTP list of 1795 tests with 0 kernel panics (PASS
+1095 against 1097 on 2026-12-11; the three tests that differ were run
+alone on three kernels and are older defects, none of this
+re-landing), Tier 1 on three boots, pbench within 2 percent of the
+kernel before on every row. The stock OH boot of 1800 s reached the lock screen and kept it. Report:
+`docs/test/2026-12-12-revert-dropped-cleanup-line.md`. The two shared
+memory defects the LTP list showed on the way are the next entry.
+
 ### 2026-12-12: dentries and inodes are reclaimable, the kernel heap has a reclaim engine; the stock OH boot survives its directory walk
 
 The stock OH boot died on `main` since 4de46184a (12-11): init's

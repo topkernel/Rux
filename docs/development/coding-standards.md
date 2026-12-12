@@ -1597,6 +1597,17 @@ Rules:
    in one configuration is re-tested in the others before it is pushed
    (4de46184a, 2026-12-11: it fixed the debug/trace configuration and
    broke the stock flow).
+9. A revert of a merge commit removes everything the merge brought in,
+   not only what was wrong with the merge. Before such a revert, list
+   what the merge brought (`git log <first parent>..<merge>^2`) and
+   plan to land it again; after it, check each of those commits by
+   content (are the lines it added still in the tree?), because the
+   commits stay in the history and ancestry answers that they are
+   there. 7701d9924 (2026-12-11 22:57) reverted a merge this way and
+   took 13 commits of the cleanup and fix line out of main's tree for
+   a day: the loop driver's spinlock panic that `b21aa0415` had fixed
+   came back, and the LTP scan of 2026-12-12 found it. Report:
+   `docs/test/2026-12-12-revert-dropped-cleanup-line.md`.
 
 Review for:
 - [ ] One functional point per commit, each builds?
@@ -1605,6 +1616,8 @@ Review for:
 - [ ] Any -A staging or cross-session stash?
 - [ ] A revert verified as a change (boot of the resulting tree), not
       only as the absence of the reverted code?
+- [ ] A merge reverted: is what it brought in listed, is each of those
+      changes checked by content, and is it landed again?
 
 ## 12. Language and documentation
 
