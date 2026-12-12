@@ -72,10 +72,15 @@ extern "C" fn kswapd_fn(_arg: *mut core::ffi::c_void) -> i32 {
         // Clear wake flag before checking watermarks
         KSWAPD_WAKE.store(false, Ordering::Release);
 
-        // Check if any zone is below high watermark
+        // Check if any zone is below high watermark, or the kernel heap
+        // is below its own (the dentries and inodes a lookup made and
+        // nothing uses: buddy_allocator::heap_balance).
         let needs_reclaim = zone_below_high_watermark();
+        let heap_low = super::buddy_allocator::heap_below_watermark(
+            super::zone::WMARK_HIGH,
+        );
 
-        if !needs_reclaim {
+        if !needs_reclaim && !heap_low {
             // Nothing to do — sleep.
             if let Some(current) = crate::sched::current() {
                 current.set_state(
@@ -90,7 +95,21 @@ extern "C" fn kswapd_fn(_arg: *mut core::ffi::c_void) -> i32 {
 
         // Reclaim pages at the requested order
         let order = KSWAPD_ORDER.load(Ordering::Relaxed) as i32;
-        let reclaimed = balance_pgdat(order);
+        let reclaimed = if needs_reclaim { balance_pgdat(order) } else { 0 };
+        // A pass over the kernel heap only: the zones are fine, so the
+        // failure count and the OOM escalation below are not its to feed.
+        if heap_low && !needs_reclaim {
+            super::buddy_allocator::heap_balance();
+            if let Some(current) = crate::sched::current() {
+                current.set_state(
+                    crate::process::task::TaskState::new(
+                        crate::process::task::TaskState::INTERRUPTIBLE,
+                    ),
+                );
+            }
+            crate::sched::schedule();
+            continue;
+        }
 
         // OOM escalation: if reclaim fails repeatedly, invoke OOM killer.
         // Following Linux's kswapd behavior where OOM is triggered when
@@ -197,6 +216,10 @@ extern "C" fn kswapd_fn(_arg: *mut core::ffi::c_void) -> i32 {
         } else if reclaimed > 0 {
             // Reset failure counter on successful reclaim
             KSWAPD_CONSECUTIVE_FAILURES.store(0, Ordering::Relaxed);
+        }
+
+        if heap_low {
+            super::buddy_allocator::heap_balance();
         }
 
         // Always yield after a reclaim pass to avoid starving user processes.

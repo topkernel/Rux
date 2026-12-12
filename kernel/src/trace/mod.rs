@@ -2480,6 +2480,115 @@ tracepoints! {
              \tfield:int cpu;\toffset:32;\tsize:4;\tsigned:1;\n",
     call (comm: &[u8; COMM_LEN], pid: u32, prio: i32, cpu: i32),
     render |args: &[u64; TRACE_ARGS]| { fmt_sched_enqdeq(args) };
+
+    /// vmscan:mm_vmscan_direct_reclaim_begin — a task whose allocation
+    /// failed enters direct reclaim. Rux fires it at the kernel-heap
+    /// slowpath (mm/buddy_allocator.rs: free the dentries and inodes
+    /// nothing uses, then retry); the page allocator's own direct
+    /// reclaim has no record yet. Field set and print fmt are the
+    /// reference host's events/vmscan/mm_vmscan_direct_reclaim_begin.
+    /// `order` is the failed allocation's page order (0 up to one page),
+    /// `gfp_flags` the reference GFP_KERNEL mask: the slowpath only
+    /// runs for allocations that may sleep.
+    EVENT_MM_VMSCAN_DIRECT_RECLAIM_BEGIN / mm_vmscan_direct_reclaim_begin_fmt
+        / trace_mm_vmscan_direct_reclaim_begin :
+        "vmscan", "mm_vmscan_direct_reclaim_begin", 117,
+    print: "\"order=%d gfp_flags=%s\", REC->order, (REC->gfp_flags) ? __print_flags(REC->gfp_flags, \"|\", {( unsigned long)(((((((( gfp_t)(((((1UL))) << (10))|((((1UL))) << (11)))) | (( gfp_t)((((1UL))) << (6))) | (( gfp_t)((((1UL))) << (7))) | (( gfp_t)((((1UL))) << (20)))) | (( gfp_t)((((1UL))) << (1)))) | (( gfp_t)((((1UL))) << (3))) | (( gfp_t)0)) | (( gfp_t)((((1UL))) << (18))) | (( gfp_t)((((1UL))) << (19))) | (( gfp_t)((((1UL))) << (13)))) & ~(( gfp_t)(((((1UL))) << (10))|((((1UL))) << (11))))) | (( gfp_t)((((1UL))) << (10)))), \"GFP_TRANSHUGE\"}, {( unsigned long)((((((( gfp_t)(((((1UL))) << (10))|((((1UL))) << (11)))) | (( gfp_t)((((1UL))) << (6))) | (( gfp_t)((((1UL))) << (7))) | (( gfp_t)((((1UL))) << (20)))) | (( gfp_t)((((1UL))) << (1)))) | (( gfp_t)((((1UL))) << (3))) | (( gfp_t)0)) | (( gfp_t)((((1UL))) << (18))) | (( gfp_t)((((1UL))) << (19))) | (( gfp_t)((((1UL))) << (13)))) & ~(( gfp_t)(((((1UL))) << (10))|((((1UL))) << (11))))), \"GFP_TRANSHUGE_LIGHT\"}, {( unsigned long)((((( gfp_t)(((((1UL))) << (10))|((((1UL))) << (11)))) | (( gfp_t)((((1UL))) << (6))) | (( gfp_t)((((1UL))) << (7))) | (( gfp_t)((((1UL))) << (20)))) | (( gfp_t)((((1UL))) << (1)))) | (( gfp_t)((((1UL))) << (3))) | (( gfp_t)0)), \"GFP_HIGHUSER_MOVABLE\"}, {( unsigned long)(((( gfp_t)(((((1UL))) << (10))|((((1UL))) << (11)))) | (( gfp_t)((((1UL))) << (6))) | (( gfp_t)((((1UL))) << (7))) | (( gfp_t)((((1UL))) << (20)))) | (( gfp_t)((((1UL))) << (1)))), \"GFP_HIGHUSER\"}, {( unsigned long)((( gfp_t)(((((1UL))) << (10))|((((1UL))) << (11)))) | (( gfp_t)((((1UL))) << (6))) | (( gfp_t)((((1UL))) << (7))) | (( gfp_t)((((1UL))) << (20)))), \"GFP_USER\"}, {( unsigned long)(((( gfp_t)(((((1UL))) << (10))|((((1UL))) << (11)))) | (( gfp_t)((((1UL))) << (6))) | (( gfp_t)((((1UL))) << (7)))) | (( gfp_t)((((1UL))) << (22)))), \"GFP_KERNEL_ACCOUNT\"}, {( unsigned long)((( gfp_t)(((((1UL))) << (10))|((((1UL))) << (11)))) | (( gfp_t)((((1UL))) << (6))) | (( gfp_t)((((1UL))) << (7)))), \"GFP_KERNEL\"}, {( unsigned long)((( gfp_t)(((((1UL))) << (10))|((((1UL))) << (11)))) | (( gfp_t)((((1UL))) << (6)))), \"GFP_NOFS\"}, {( unsigned long)((( gfp_t)((((1UL))) << (5)))|(( gfp_t)((((1UL))) << (11)))), \"GFP_ATOMIC\"}, {( unsigned long)((( gfp_t)(((((1UL))) << (10))|((((1UL))) << (11))))), \"GFP_NOIO\"}, {( unsigned long)((( gfp_t)((((1UL))) << (11))) | (( gfp_t)((((1UL))) << (13)))), \"GFP_NOWAIT\"}, {( unsigned long)(( gfp_t)((((1UL))) << (0))), \"GFP_DMA\"}, {( unsigned long)(( gfp_t)((((1UL))) << (2))), \"GFP_DMA32\"}, {( unsigned long)(( gfp_t)(((((1UL))) << (10))|((((1UL))) << (11)))), \"__GFP_RECLAIM\"}, {( unsigned long)(( gfp_t)((((1UL))) << (0))), \"__GFP_DMA\"}, {( unsigned long)(( gfp_t)((((1UL))) << (1))), \"__GFP_HIGHMEM\"}, {( unsigned long)(( gfp_t)((((1UL))) << (2))), \"__GFP_DMA32\"}, {( unsigned long)(( gfp_t)((((1UL))) << (3))), \"__GFP_MOVABLE\"}, {( unsigned long)(( gfp_t)((((1UL))) << (4))), \"__GFP_RECLAIMABLE\"}, {( unsigned long)(( gfp_t)((((1UL))) << (5))), \"__GFP_HIGH\"}, {( unsigned long)(( gfp_t)((((1UL))) << (6))), \"__GFP_IO\"}, {( unsigned long)(( gfp_t)((((1UL))) << (7))), \"__GFP_FS\"}, {( unsigned long)(( gfp_t)((((1UL))) << (8))), \"__GFP_ZERO\"}, {( unsigned long)(( gfp_t)((((1UL))) << (10))), \"__GFP_DIRECT_RECLAIM\"}, {( unsigned long)(( gfp_t)((((1UL))) << (11))), \"__GFP_KSWAPD_RECLAIM\"}, {( unsigned long)(( gfp_t)((((1UL))) << (12))), \"__GFP_WRITE\"}, {( unsigned long)(( gfp_t)((((1UL))) << (13))), \"__GFP_NOWARN\"}, {( unsigned long)(( gfp_t)((((1UL))) << (14))), \"__GFP_RETRY_MAYFAIL\"}, {( unsigned long)(( gfp_t)((((1UL))) << (15))), \"__GFP_NOFAIL\"}, {( unsigned long)(( gfp_t)((((1UL))) << (16))), \"__GFP_NORETRY\"}, {( unsigned long)(( gfp_t)((((1UL))) << (17))), \"__GFP_MEMALLOC\"}, {( unsigned long)(( gfp_t)((((1UL))) << (18))), \"__GFP_COMP\"}, {( unsigned long)(( gfp_t)((((1UL))) << (19))), \"__GFP_NOMEMALLOC\"}, {( unsigned long)(( gfp_t)((((1UL))) << (20))), \"__GFP_HARDWALL\"}, {( unsigned long)(( gfp_t)((((1UL))) << (21))), \"__GFP_THISNODE\"}, {( unsigned long)(( gfp_t)((((1UL))) << (22))), \"__GFP_ACCOUNT\"}, {( unsigned long)(( gfp_t)((((1UL))) << (23))), \"__GFP_ZEROTAGS\"}, {( unsigned long)(( gfp_t)((((1UL))) << (24))), \"__GFP_NO_OBJ_EXT\"}, { 0, ((void *)0) } ) : \"none\"",
+    fields: "\tfield:int order;\toffset:8;\tsize:4;\tsigned:1;\n \
+             \tfield:unsigned long gfp_flags;\toffset:16;\tsize:8;\tsigned:0;\n",
+    call (order: i32, gfp_flags: u64),
+    render |args: &[u64; TRACE_ARGS]| {
+        format!(
+            "order={} gfp_flags={}",
+            args[0] as i32,
+            gfp_flags_text(args[1])
+        )
+    };
+
+    /// vmscan:mm_vmscan_direct_reclaim_end — the same task leaves direct
+    /// reclaim; `nr_reclaimed` counts the dentries its pass freed (the
+    /// inode goes with each). Field set and print fmt are the reference
+    /// host's events/vmscan/mm_vmscan_direct_reclaim_end.
+    EVENT_MM_VMSCAN_DIRECT_RECLAIM_END / mm_vmscan_direct_reclaim_end_fmt
+        / trace_mm_vmscan_direct_reclaim_end :
+        "vmscan", "mm_vmscan_direct_reclaim_end", 118,
+    print: "\"nr_reclaimed=%lu\", REC->nr_reclaimed",
+    fields: "\tfield:unsigned long nr_reclaimed;\toffset:8;\tsize:8;\tsigned:0;\n",
+    call (nr_reclaimed: u64),
+    render |args: &[u64; TRACE_ARGS]| {
+        format!("nr_reclaimed={}", args[0])
+    };
+
+    /// vmscan:mm_shrink_slab_start — one pass of the dentry shrinker
+    /// begins (fs/dentry.rs, shrink_unused_dentries; the inode goes
+    /// with each dentry it frees), from kswapd's heap pass or from
+    /// direct reclaim alike. Field set and print fmt are the reference
+    /// host's events/vmscan/mm_shrink_slab_start. Rux keeps no deferred
+    /// work between passes, so the mapping is: nr_objects_to_shrink and
+    /// total_scan are the entries the pass visits, cache_items the live
+    /// dentries, delta 0, priority 12 (DEF_PRIORITY). `shrink` is the
+    /// pass function and `shr` the address of its counter block, so
+    /// %pS names the shrinker as in the reference.
+    EVENT_MM_SHRINK_SLAB_START / mm_shrink_slab_start_fmt
+        / trace_mm_shrink_slab_start :
+        "vmscan", "mm_shrink_slab_start", 119,
+    print: "\"%pS %p: nid: %d objects to shrink %ld gfp_flags %s cache items %ld delta %lld total_scan %ld priority %d\", REC->shrink, REC->shr, REC->nid, REC->nr_objects_to_shrink, (REC->gfp_flags) ? __print_flags(REC->gfp_flags, \"|\", {( unsigned long)(((((((( gfp_t)(((((1UL))) << (10))|((((1UL))) << (11)))) | (( gfp_t)((((1UL))) << (6))) | (( gfp_t)((((1UL))) << (7))) | (( gfp_t)((((1UL))) << (20)))) | (( gfp_t)((((1UL))) << (1)))) | (( gfp_t)((((1UL))) << (3))) | (( gfp_t)0)) | (( gfp_t)((((1UL))) << (18))) | (( gfp_t)((((1UL))) << (19))) | (( gfp_t)((((1UL))) << (13)))) & ~(( gfp_t)(((((1UL))) << (10))|((((1UL))) << (11))))) | (( gfp_t)((((1UL))) << (10)))), \"GFP_TRANSHUGE\"}, {( unsigned long)((((((( gfp_t)(((((1UL))) << (10))|((((1UL))) << (11)))) | (( gfp_t)((((1UL))) << (6))) | (( gfp_t)((((1UL))) << (7))) | (( gfp_t)((((1UL))) << (20)))) | (( gfp_t)((((1UL))) << (1)))) | (( gfp_t)((((1UL))) << (3))) | (( gfp_t)0)) | (( gfp_t)((((1UL))) << (18))) | (( gfp_t)((((1UL))) << (19))) | (( gfp_t)((((1UL))) << (13)))) & ~(( gfp_t)(((((1UL))) << (10))|((((1UL))) << (11))))), \"GFP_TRANSHUGE_LIGHT\"}, {( unsigned long)((((( gfp_t)(((((1UL))) << (10))|((((1UL))) << (11)))) | (( gfp_t)((((1UL))) << (6))) | (( gfp_t)((((1UL))) << (7))) | (( gfp_t)((((1UL))) << (20)))) | (( gfp_t)((((1UL))) << (1)))) | (( gfp_t)((((1UL))) << (3))) | (( gfp_t)0)), \"GFP_HIGHUSER_MOVABLE\"}, {( unsigned long)(((( gfp_t)(((((1UL))) << (10))|((((1UL))) << (11)))) | (( gfp_t)((((1UL))) << (6))) | (( gfp_t)((((1UL))) << (7))) | (( gfp_t)((((1UL))) << (20)))) | (( gfp_t)((((1UL))) << (1)))), \"GFP_HIGHUSER\"}, {( unsigned long)((( gfp_t)(((((1UL))) << (10))|((((1UL))) << (11)))) | (( gfp_t)((((1UL))) << (6))) | (( gfp_t)((((1UL))) << (7))) | (( gfp_t)((((1UL))) << (20)))), \"GFP_USER\"}, {( unsigned long)(((( gfp_t)(((((1UL))) << (10))|((((1UL))) << (11)))) | (( gfp_t)((((1UL))) << (6))) | (( gfp_t)((((1UL))) << (7)))) | (( gfp_t)((((1UL))) << (22)))), \"GFP_KERNEL_ACCOUNT\"}, {( unsigned long)((( gfp_t)(((((1UL))) << (10))|((((1UL))) << (11)))) | (( gfp_t)((((1UL))) << (6))) | (( gfp_t)((((1UL))) << (7)))), \"GFP_KERNEL\"}, {( unsigned long)((( gfp_t)(((((1UL))) << (10))|((((1UL))) << (11)))) | (( gfp_t)((((1UL))) << (6)))), \"GFP_NOFS\"}, {( unsigned long)((( gfp_t)((((1UL))) << (5)))|(( gfp_t)((((1UL))) << (11)))), \"GFP_ATOMIC\"}, {( unsigned long)((( gfp_t)(((((1UL))) << (10))|((((1UL))) << (11))))), \"GFP_NOIO\"}, {( unsigned long)((( gfp_t)((((1UL))) << (11))) | (( gfp_t)((((1UL))) << (13)))), \"GFP_NOWAIT\"}, {( unsigned long)(( gfp_t)((((1UL))) << (0))), \"GFP_DMA\"}, {( unsigned long)(( gfp_t)((((1UL))) << (2))), \"GFP_DMA32\"}, {( unsigned long)(( gfp_t)(((((1UL))) << (10))|((((1UL))) << (11)))), \"__GFP_RECLAIM\"}, {( unsigned long)(( gfp_t)((((1UL))) << (0))), \"__GFP_DMA\"}, {( unsigned long)(( gfp_t)((((1UL))) << (1))), \"__GFP_HIGHMEM\"}, {( unsigned long)(( gfp_t)((((1UL))) << (2))), \"__GFP_DMA32\"}, {( unsigned long)(( gfp_t)((((1UL))) << (3))), \"__GFP_MOVABLE\"}, {( unsigned long)(( gfp_t)((((1UL))) << (4))), \"__GFP_RECLAIMABLE\"}, {( unsigned long)(( gfp_t)((((1UL))) << (5))), \"__GFP_HIGH\"}, {( unsigned long)(( gfp_t)((((1UL))) << (6))), \"__GFP_IO\"}, {( unsigned long)(( gfp_t)((((1UL))) << (7))), \"__GFP_FS\"}, {( unsigned long)(( gfp_t)((((1UL))) << (8))), \"__GFP_ZERO\"}, {( unsigned long)(( gfp_t)((((1UL))) << (10))), \"__GFP_DIRECT_RECLAIM\"}, {( unsigned long)(( gfp_t)((((1UL))) << (11))), \"__GFP_KSWAPD_RECLAIM\"}, {( unsigned long)(( gfp_t)((((1UL))) << (12))), \"__GFP_WRITE\"}, {( unsigned long)(( gfp_t)((((1UL))) << (13))), \"__GFP_NOWARN\"}, {( unsigned long)(( gfp_t)((((1UL))) << (14))), \"__GFP_RETRY_MAYFAIL\"}, {( unsigned long)(( gfp_t)((((1UL))) << (15))), \"__GFP_NOFAIL\"}, {( unsigned long)(( gfp_t)((((1UL))) << (16))), \"__GFP_NORETRY\"}, {( unsigned long)(( gfp_t)((((1UL))) << (17))), \"__GFP_MEMALLOC\"}, {( unsigned long)(( gfp_t)((((1UL))) << (18))), \"__GFP_COMP\"}, {( unsigned long)(( gfp_t)((((1UL))) << (19))), \"__GFP_NOMEMALLOC\"}, {( unsigned long)(( gfp_t)((((1UL))) << (20))), \"__GFP_HARDWALL\"}, {( unsigned long)(( gfp_t)((((1UL))) << (21))), \"__GFP_THISNODE\"}, {( unsigned long)(( gfp_t)((((1UL))) << (22))), \"__GFP_ACCOUNT\"}, {( unsigned long)(( gfp_t)((((1UL))) << (23))), \"__GFP_ZEROTAGS\"}, {( unsigned long)(( gfp_t)((((1UL))) << (24))), \"__GFP_NO_OBJ_EXT\"}, { 0, ((void *)0) } ) : \"none\", REC->cache_items, REC->delta, REC->total_scan, REC->priority",
+    fields: "\tfield:struct shrinker * shr;\toffset:8;\tsize:8;\tsigned:0;\n \
+             \tfield:void * shrink;\toffset:16;\tsize:8;\tsigned:0;\n \
+             \tfield:int nid;\toffset:24;\tsize:4;\tsigned:1;\n \
+             \tfield:long nr_objects_to_shrink;\toffset:32;\tsize:8;\tsigned:1;\n \
+             \tfield:unsigned long gfp_flags;\toffset:40;\tsize:8;\tsigned:0;\n \
+             \tfield:unsigned long cache_items;\toffset:48;\tsize:8;\tsigned:0;\n \
+             \tfield:unsigned long long delta;\toffset:56;\tsize:8;\tsigned:0;\n \
+             \tfield:unsigned long total_scan;\toffset:64;\tsize:8;\tsigned:0;\n \
+             \tfield:int priority;\toffset:72;\tsize:4;\tsigned:1;\n",
+    call (shr: u64, shrink: u64, nid: i32, nr_objects_to_shrink: i64, gfp_flags: u64,
+          cache_items: u64, delta: u64, total_scan: u64, priority: i32),
+    render |args: &[u64; TRACE_ARGS]| {
+        format!(
+            "{} {:#x}: nid: {} objects to shrink {} gfp_flags {} cache items {} delta {} total_scan {} priority {}",
+            ps_render(args[1]),
+            args[0],
+            args[2] as i32,
+            args[3] as i64,
+            gfp_flags_text(args[4]),
+            args[5],
+            args[6],
+            args[7],
+            args[8] as i32
+        )
+    };
+
+    /// vmscan:mm_shrink_slab_end — the same pass ends. Field set and
+    /// print fmt are the reference host's
+    /// events/vmscan/mm_shrink_slab_end. Mapping (no deferred work):
+    /// unused_scan and new_scan are 0, retval the dentry objects the
+    /// pass freed, total_scan the entries it visited.
+    EVENT_MM_SHRINK_SLAB_END / mm_shrink_slab_end_fmt
+        / trace_mm_shrink_slab_end :
+        "vmscan", "mm_shrink_slab_end", 120,
+    print: "\"%pS %p: nid: %d unused scan count %ld new scan count %ld total_scan %ld last shrinker return val %d\", REC->shrink, REC->shr, REC->nid, REC->unused_scan, REC->new_scan, REC->total_scan, REC->retval",
+    fields: "\tfield:struct shrinker * shr;\toffset:8;\tsize:8;\tsigned:0;\n \
+             \tfield:int nid;\toffset:16;\tsize:4;\tsigned:1;\n \
+             \tfield:void * shrink;\toffset:24;\tsize:8;\tsigned:0;\n \
+             \tfield:long unused_scan;\toffset:32;\tsize:8;\tsigned:1;\n \
+             \tfield:long new_scan;\toffset:40;\tsize:8;\tsigned:1;\n \
+             \tfield:int retval;\toffset:48;\tsize:4;\tsigned:1;\n \
+             \tfield:long total_scan;\toffset:56;\tsize:8;\tsigned:1;\n",
+    call (shr: u64, nid: i32, shrink: u64, unused_scan: i64, new_scan: i64,
+          retval: i32, total_scan: i64),
+    render |args: &[u64; TRACE_ARGS]| {
+        format!(
+            "{} {:#x}: nid: {} unused scan count {} new scan count {} total_scan {} last shrinker return val {}",
+            ps_render(args[2]),
+            args[0],
+            args[1] as i32,
+            args[3] as i64,
+            args[4] as i64,
+            args[6] as i64,
+            args[5] as i32
+        )
+    };
 }
 /// The trace_marker pseudo-event. NOT in EVENTS on purpose: a marker
 /// is not an enable-gated tracepoint (the reference records marker

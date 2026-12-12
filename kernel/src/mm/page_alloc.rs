@@ -220,7 +220,7 @@ pub fn gate_note_deep_pass(freed: u64) {
 /// mask values (the kmem:mm_page_alloc gfp_flags column carries the
 /// reference mask — its print-fmt flag table names those values, not
 /// Rux's internal bits).
-fn gfp_reference_mask(g: GfpFlags) -> u64 {
+pub(crate) fn gfp_reference_mask(g: GfpFlags) -> u64 {
     let mut m = 0u64;
     if g.0 & GfpFlags::GFP_KERNEL.0 != 0 {
         m |= 0xcc0;

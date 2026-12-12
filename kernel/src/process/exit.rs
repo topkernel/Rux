@@ -1169,6 +1169,9 @@ pub fn do_exit(exit_code: i32) -> ! {
     // because we are it and do_exit never returns.
     let dying_pid = cur.pid();
     crate::mm::page_alloc::reclaim_gate_exit_release(dying_pid);
+    // The kernel-heap direct-reclaim gate has the same shape and the
+    // same hazard (mm/buddy_allocator.rs).
+    crate::mm::buddy_allocator::heap_reclaim_gate_exit_release(dying_pid);
 
 
     // R127 wake-drop hunt: the exit-leak detector. A nonzero wq_regs at

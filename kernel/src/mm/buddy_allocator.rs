@@ -361,6 +361,11 @@ pub struct BuddyAllocator {
     /// order-scale fill costs 2^order/64 word RMWs instead of 2^order
     /// per-page `get_mut` iterations under the irqsave lock.
     free_bits: [AtomicU64; FREE_BITMAP_WORDS],
+    /// Pages whose free bit is set: kept by `fill_free_bits` as the bits
+    /// it set minus the bits it cleared, so it always equals the
+    /// bitmap's population count (the zone's nr_free_pages) and the free
+    /// bytes are one load instead of a count over the bitmap.
+    free_pages: AtomicUsize,
     /// Lock for buddy operations
     lock: Spinlock<()>,
 }
@@ -415,6 +420,7 @@ impl BuddyAllocator {
             initialized: AtomicUsize::new(0),
             meta: MetaArray::new(),
             free_bits: [const { AtomicU64::new(0) }; FREE_BITMAP_WORDS],
+            free_pages: AtomicUsize::new(0),
             lock: Spinlock::new(()),
         }
     }
@@ -465,6 +471,7 @@ impl BuddyAllocator {
             self.magic.store(0xDEADBEEF, Ordering::Release);
             self.heap_start.store(base_va, Ordering::Release);
             self.heap_end.store(base_va + size, Ordering::Release);
+            heap_watermarks_set(size);
 
             // Initialize all free lists to empty
             for i in 0..=MAX_ORDER {
@@ -507,7 +514,9 @@ impl BuddyAllocator {
     /// Set/clear the free bits of `npages` pages starting at `page_idx`
     /// (INV-HEAP-3). Word-strided masked RMW: whole words take the
     /// full-mask fast path, at most two partial edge words per call.
-    /// Order-18 (whole-heap) fill = 4096 word ops.
+    /// Order-18 (whole-heap) fill = 4096 word ops. Each RMW adds the
+    /// bits it changed to `free_pages` (a block's stale interior marks
+    /// make `npages` an over-count), once per call.
     fn fill_free_bits(&self, page_idx: usize, npages: usize, free: bool) {
         if npages == 0 {
             return;
@@ -522,6 +531,7 @@ impl BuddyAllocator {
         let last = page_idx + npages; // exclusive
         let mut w = page_idx / 64;
         let end_word = (last + 63) / 64;
+        let mut changed: isize = 0;
         while w < end_word {
             let base = w * 64;
             let lo = if page_idx > base { page_idx - base } else { 0 };
@@ -532,12 +542,26 @@ impl BuddyAllocator {
                 ((1u64 << (hi - lo)) - 1) << lo
             };
             if free {
-                self.free_bits[w].fetch_or(mask, Ordering::Relaxed);
+                let old = self.free_bits[w].fetch_or(mask, Ordering::Relaxed);
+                changed += (mask & !old).count_ones() as isize;
             } else {
-                self.free_bits[w].fetch_and(!mask, Ordering::Relaxed);
+                let old = self.free_bits[w].fetch_and(!mask, Ordering::Relaxed);
+                changed -= (mask & old).count_ones() as isize;
             }
             w += 1;
         }
+        if changed != 0 {
+            // A negative delta wraps: the sum of the deltas is the count.
+            let _ = self.free_pages.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                Some(n.wrapping_add(changed as usize))
+            });
+        }
+    }
+
+    /// Free pages of the heap (exact: see `free_pages`).
+    #[inline]
+    pub fn free_pages(&self) -> usize {
+        self.free_pages.load(Ordering::Relaxed)
     }
 
     /// Fill the INTERIOR pages' `order` bytes for a block (leader is
@@ -1868,14 +1892,409 @@ pub fn dealloc_direct(ptr: *mut u8, layout: Layout) {
 // audited unsafe file (crate::mm::edges, INV-MM-15); these are the safe
 // free-fn twins the trait delegates to.
 
+// ==================== Kernel-heap watermarks and reclaim ====================
+//
+// The fast paths above hand memory out until the heap is full. The
+// reference keeps its allocators short of that point with watermarks:
+// kswapd wakes when free memory drops below the low watermark and
+// reclaims until it is back above the high one (so an allocation made
+// under a spinlock, which must not reclaim itself, still finds memory);
+// an allocation that fails anyway frees what nobody uses and retries
+// (__alloc_pages_slowpath -> __alloc_pages_direct_reclaim ->
+// try_to_free_pages -> shrink_slab -> super_cache_scan: the dentries and
+// inodes nothing references). The kernel heap here gets the same two
+// triggers, over the same objects (fs/dentry.rs,
+// shrink_unused_dentries; the inode goes with its dentry).
+//
+// Until 2026-12-12 nothing freed a dentry: every dentry a lookup made
+// stayed in its parent's child map for the life of the boot and kept
+// its inode in the inode cache. A walk over a large tree grew the heap
+// until it was full and the next allocation failed (the stock OH boot:
+// init's recursive restorecon walk, about 150k files in, heap free=0K,
+// pid 1 killed by the allocation-failure path).
+
+/// Jiffy in which the heap watermark was last checked (0 = never: the
+/// first jiffy of the boot is not 0 by the time the heap is up).
+static HEAP_WMARK_CHECKED: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// The heap's watermarks in bytes, indexed by zone::WMARK_*.
+static HEAP_WMARK: [AtomicUsize; super::zone::NR_WMARK] =
+    [const { AtomicUsize::new(0) }; super::zone::NR_WMARK];
+
+/// Set the heap's watermarks for a heap of `size` bytes
+/// (`init_sized`). The reference scales its zone watermarks with the
+/// square root of the memory size (min 4 MiB, low 5 MiB, high 6 MiB at
+/// 1 GiB) and checks them on every allocation; the heap is checked once
+/// a jiffy (heap_watermark_check), so its band is one sixty-fourth of
+/// the heap (16 / 20 / 24 MiB at 1 GiB) to ride out a jiffy of
+/// allocations between two checks.
+fn heap_watermarks_set(size: usize) {
+    let min = (size / PAGE_SIZE / 64) * PAGE_SIZE;
+    HEAP_WMARK[super::zone::WMARK_MIN].store(min, Ordering::Relaxed);
+    HEAP_WMARK[super::zone::WMARK_LOW].store(min + min / 4, Ordering::Relaxed);
+    HEAP_WMARK[super::zone::WMARK_HIGH].store(min + min / 2, Ordering::Relaxed);
+}
+
+/// The kernel heap's free bytes: the free-page count the allocator
+/// keeps with its bitmap (INV-HEAP-3; exact for every page of the
+/// window). The zone allocator's nr_free() counterpart, one relaxed
+/// load, so every allocation can hold it against a watermark.
+/// (NET_PAGES is not it: that counter is a forensic tally and drifts.)
+pub fn heap_free_bytes() -> usize {
+    if HEAP_ALLOCATOR.initialized.load(Ordering::Acquire) == 0 {
+        return 0;
+    }
+    HEAP_ALLOCATOR.free_pages().saturating_mul(PAGE_SIZE)
+}
+
+/// The free pages counted off the bitmap itself, for tests that check
+/// `heap_free_bytes` against it.
+pub fn heap_free_pages_of_bitmap() -> usize {
+    HEAP_ALLOCATOR
+        .free_bits
+        .iter()
+        .fold(0usize, |n, w| n + w.load(Ordering::Relaxed).count_ones() as usize)
+}
+
+/// One of the kernel heap's watermarks in bytes
+/// (zone::WMARK_MIN / WMARK_LOW / WMARK_HIGH).
+pub fn heap_watermark(level: usize) -> usize {
+    HEAP_WMARK[level].load(Ordering::Relaxed)
+}
+
+/// (unit tests) Set the min watermark in bytes: a test puts the heap in
+/// its band whatever its free bytes, and puts the watermark back.
+#[cfg(feature = "unit-test")]
+pub fn heap_min_watermark_set(bytes: usize) {
+    HEAP_WMARK[super::zone::WMARK_MIN].store(bytes, Ordering::Relaxed);
+}
+
+/// Whether the kernel heap's free bytes are below one of its
+/// watermarks (zone::WMARK_MIN / WMARK_LOW / WMARK_HIGH).
+pub fn heap_below_watermark(level: usize) -> bool {
+    HEAP_ALLOCATOR.initialized.load(Ordering::Acquire) != 0
+        && heap_free_bytes() < HEAP_WMARK[level].load(Ordering::Relaxed)
+}
+
+/// kswapd's wake for the kernel heap, at most once a jiffy on the whole
+/// machine: the first allocation of a jiffy reads the heap's free bytes
+/// (the same wakeup_kswapd the page allocator's fast path does when a
+/// zone drops below its low watermark). Everything else is two relaxed
+/// loads.
+#[inline]
+fn heap_watermark_check() {
+    let now = crate::drivers::timer::get_jiffies();
+    let checked = HEAP_WMARK_CHECKED.load(Ordering::Relaxed);
+    if now == checked {
+        return;
+    }
+    if HEAP_WMARK_CHECKED
+        .compare_exchange(checked, now, Ordering::Relaxed, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    HEAP_WMARK_CHECKS.fetch_add(1, Ordering::Relaxed);
+    if heap_below_watermark(super::zone::WMARK_LOW) {
+        HEAP_WMARK_WAKES.fetch_add(1, Ordering::Relaxed);
+        super::kswapd::wakeup_kswapd(0);
+    }
+}
+
+/// Dentries one pass sets out to remove.
+const HEAP_RECLAIM_WANT: usize = 1024;
+/// How long a pass waits for the readers that hold the parks (a path
+/// walk preempted mid-claim keeps its park until it runs again).
+const HEAP_RECLAIM_DRAIN_NS: u64 = 20_000_000;
+/// Reclaim-list entries one pass looks at at most. The list holds what
+/// is in use too, at its front what has been in use since the boot, so
+/// a pass gets to the unused entries only past them.
+const HEAP_RECLAIM_MAX_VISIT: usize = 65536;
+/// Rounds a direct reclaim runs while it keeps freeing (the reference's
+/// MAX_RECLAIM_RETRIES).
+const HEAP_RECLAIM_MAX_ROUNDS: u32 = 16;
+/// Rounds one kswapd pass over the heap runs.
+const HEAP_BALANCE_MAX_ROUNDS: u32 = 256;
+/// Rounds a direct reclaim may run for an allocation of more than one
+/// page. Such an allocation needs one free block of its order: pages
+/// freed here and there do not make it, and the heap has no compaction,
+/// so the pass goes on while rounds remove something and the block has
+/// not formed. 256 rounds are at most 256,000 dentries, about 700 MiB.
+const HEAP_RECLAIM_HIGH_ORDER_ROUNDS: u32 = 256;
+/// Jiffies a task waits for the direct-reclaim gate without seeing the
+/// holder free anything before it gives up.
+const HEAP_RECLAIM_GATE_WAIT_JIFFIES: u64 = 2 * crate::drivers::timer::HZ;
+
+/// Dentry objects freed by kernel-heap reclaim so far, by kswapd and by
+/// direct reclaimers alike: a waiter's progress witness (the reference's
+/// should_reclaim_retry reads pgsteal the same way).
+pub static HEAP_RECLAIM_FREED: AtomicU64 = AtomicU64::new(0);
+/// Direct reclaim passes entered.
+pub static HEAP_RECLAIM_PASSES: AtomicU64 = AtomicU64::new(0);
+/// Rounds those passes ran.
+pub static HEAP_RECLAIM_ROUNDS: AtomicU64 = AtomicU64::new(0);
+/// Passes that ended without the allocation.
+pub static HEAP_RECLAIM_FAILED: AtomicU64 = AtomicU64::new(0);
+/// Tasks that gave up waiting for the gate.
+pub static HEAP_RECLAIM_GATE_GIVEUP: AtomicU64 = AtomicU64::new(0);
+/// Rounds that removed nothing.
+pub static HEAP_RECLAIM_BARREN_ROUNDS: AtomicU64 = AtomicU64::new(0);
+/// Heap free bytes read by the once-a-jiffy watermark check.
+pub static HEAP_WMARK_CHECKS: AtomicU64 = AtomicU64::new(0);
+/// kswapd wakes asked for by that check.
+pub static HEAP_WMARK_WAKES: AtomicU64 = AtomicU64::new(0);
+/// kswapd passes over the heap (heap_balance), and the rounds they ran.
+pub static HEAP_BALANCE_PASSES: AtomicU64 = AtomicU64::new(0);
+pub static HEAP_BALANCE_ROUNDS: AtomicU64 = AtomicU64::new(0);
+
+/// The jiffy in which a pass last removed nothing (u64::MAX = never).
+/// A heap that sits in its band with nothing to free would otherwise
+/// be scanned by every task that allocates there.
+static HEAP_RECLAIM_BARREN_JIFFY: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// Holder's pid of the kernel-heap direct-reclaim gate (0 = free). One
+/// direct reclaimer at a time: a second failing task retries its
+/// allocation while the holder frees and takes the gate once it is
+/// released. It is the holder's pid and not a flag because do_exit
+/// clears it by identity (heap_reclaim_gate_exit_release).
+static IN_HEAP_RECLAIM: AtomicUsize = AtomicUsize::new(0);
+
+/// do_exit: clear the heap's direct-reclaim gate if the dying task still
+/// holds it (a task killed inside the pass never runs the release).
+pub fn heap_reclaim_gate_exit_release(pid: u32) {
+    let holder = if pid == 0 { usize::MAX } else { pid as usize };
+    let _ = IN_HEAP_RECLAIM.compare_exchange(holder, 0, Ordering::AcqRel, Ordering::Acquire);
+}
+
+/// One pass over the dentry reclaim list: every dentry nothing holds
+/// is removed from its parent until HEAP_RECLAIM_WANT are gone or
+/// HEAP_RECLAIM_MAX_VISIT entries were looked at, then the parks are
+/// drained so the objects are really freed (each takes its inode unless
+/// something else holds the inode). Returns the number of dentries
+/// removed: they are on their way out, and a pass that removed some
+/// found the cache not empty even when a reader still held the parks at
+/// the end of its wait. No allocation on the way: the pass runs to
+/// satisfy one.
+fn dentry_reclaim_round() -> usize {
+    if !crate::fs::dentry::dentry_reclaim_ready() {
+        return 0;
+    }
+    let (shr, shrink) = crate::fs::dentry::dentry_shrinker_ids();
+    let gfp = super::page_alloc::gfp_reference_mask(super::zone::GfpFlags::GFP_KERNEL);
+    let live_before = crate::fs::dentry::dentry_live_count();
+    crate::trace::trace_mm_shrink_slab_start(
+        shr,
+        shrink,
+        0,
+        HEAP_RECLAIM_WANT as i64,
+        gfp,
+        live_before as u64,
+        0,
+        HEAP_RECLAIM_WANT as u64,
+        12,
+    );
+    let (removed, visited) =
+        crate::fs::dentry::shrink_unused_dentries(HEAP_RECLAIM_WANT, HEAP_RECLAIM_MAX_VISIT);
+    // A removal whose drain waited for a reader left its object parked.
+    crate::fs::dentry::dentry_drain_all(HEAP_RECLAIM_DRAIN_NS);
+    let freed = live_before.saturating_sub(crate::fs::dentry::dentry_live_count());
+    crate::trace::trace_mm_shrink_slab_end(
+        shr,
+        0,
+        shrink,
+        0,
+        0,
+        freed as i32,
+        visited as i64,
+    );
+    removed
+}
+
+/// kswapd's pass over the kernel heap (balance_pgdat's loop for the
+/// heap; the shrinker work is shrink_slab's super_cache_scan): free the
+/// dentries nothing uses until the heap is back above its high watermark
+/// or a round frees nothing. Returns the dentry objects freed.
+pub fn heap_balance() -> usize {
+    let mut freed = 0usize;
+    HEAP_BALANCE_PASSES.fetch_add(1, Ordering::Relaxed);
+    for _ in 0..HEAP_BALANCE_MAX_ROUNDS {
+        if !heap_below_watermark(super::zone::WMARK_HIGH) {
+            break;
+        }
+        if crate::process::kthread::kthread_should_stop() {
+            break;
+        }
+        HEAP_BALANCE_ROUNDS.fetch_add(1, Ordering::Relaxed);
+        let round = dentry_reclaim_round();
+        freed += round;
+        if round == 0 {
+            break;
+        }
+    }
+    if freed > 0 {
+        HEAP_RECLAIM_FREED.fetch_add(freed as u64, Ordering::Relaxed);
+    }
+    freed
+}
+
+/// Whether this context may reclaim for its own allocation: task
+/// context with no lock held and interrupts on (the pass runs
+/// destructors, which neither allocate nor touch a disk), the scheduler
+/// up, the reclaim list ready. The reference reclaims for
+/// __GFP_DIRECT_RECLAIM allocations only; a dying task stops here too
+/// (fatal_signal_pending).
+pub(crate) fn heap_reclaim_allowed() -> bool {
+    crate::sched::current().is_some()
+        && crate::interrupt::preempt::preemptible()
+        && crate::arch::cpu::get_interrupts_state()
+        && !crate::sched::current_is_dying()
+        && crate::fs::dentry::dentry_reclaim_ready()
+}
+
+/// Whether the heap is in the band a task that can reclaim does not
+/// take from: at or below the min watermark plus `bytes`. The band is
+/// what the allocations made under a lock (which cannot reclaim) have
+/// to live on; the reference's zone_watermark_fast with mark = min.
+#[inline]
+pub(crate) fn heap_in_band(bytes: usize) -> bool {
+    let min = HEAP_WMARK[super::zone::WMARK_MIN].load(Ordering::Relaxed);
+    HEAP_ALLOCATOR.free_pages() * PAGE_SIZE <= min.saturating_add(bytes)
+}
+
+/// The allocation after the fast paths: free what nobody uses, retry
+/// while that frees something. Same gate shape as the page allocator's
+/// slowpath: one direct reclaimer, the others wait while it frees (and
+/// give up after a bounded wait), and an allocation made by the holder
+/// itself does not reclaim again (PF_MEMALLOC).
+///
+/// `taken` is what the fast path could take: null when the heap is
+/// empty; otherwise memory out of the band when the heap is in it. The
+/// pass runs until the heap is out of its band (it may be nothing to
+/// do: the heap was never in it) or a round removes nothing.
+fn combined_alloc_slow(layout: Layout, taken: *mut u8) -> *mut u8 {
+    if !heap_reclaim_allowed() {
+        // Under a lock, in an interrupt, or before the reclaim list is
+        // up: the band is what such a caller has.
+        return taken;
+    }
+    let pid = crate::process::current_pid();
+    let holder = if pid == 0 { usize::MAX } else { pid as usize };
+    if IN_HEAP_RECLAIM.load(Ordering::Relaxed) == holder {
+        return taken;
+    }
+    let mut freed_last = HEAP_RECLAIM_FREED.load(Ordering::Relaxed);
+    let mut progress_at = crate::drivers::timer::get_jiffies();
+    while !IN_HEAP_RECLAIM
+        .compare_exchange(0, holder, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+    {
+        if crate::sched::current_is_dying() {
+            return taken;
+        }
+        // The holder's frees may already cover this allocation.
+        if !heap_in_band(layout.size()) {
+            let ptr = combined_alloc_fast(layout);
+            if !ptr.is_null() {
+                return ptr;
+            }
+        }
+        // Reclaim is freeing (the holder publishes each round): keep
+        // waiting. No round for a while: the holder is stuck or dying.
+        let freed = HEAP_RECLAIM_FREED.load(Ordering::Relaxed);
+        if freed != freed_last {
+            freed_last = freed;
+            progress_at = crate::drivers::timer::get_jiffies();
+        } else if crate::drivers::timer::get_jiffies() - progress_at > HEAP_RECLAIM_GATE_WAIT_JIFFIES {
+            HEAP_RECLAIM_GATE_GIVEUP.fetch_add(1, Ordering::Relaxed);
+            return taken;
+        }
+        crate::sched::yield_cpu();
+    }
+
+    HEAP_RECLAIM_PASSES.fetch_add(1, Ordering::Relaxed);
+    let pages = layout.size().div_ceil(PAGE_SIZE).max(1);
+    let order = usize::BITS - pages.next_power_of_two().leading_zeros() - 1;
+    let max_rounds = if order == 0 { HEAP_RECLAIM_MAX_ROUNDS } else { HEAP_RECLAIM_HIGH_ORDER_ROUNDS };
+    let gfp = super::page_alloc::gfp_reference_mask(super::zone::GfpFlags::GFP_KERNEL);
+    crate::trace::trace_mm_vmscan_direct_reclaim_begin(order as i32, gfp);
+    let mut taken = taken;
+    let mut freed = 0usize;
+    let mut rounds = 0u32;
+    loop {
+        if taken.is_null() {
+            // Once enough pages are free for this allocation to leave
+            // the heap above its band: take them. They are free and not
+            // adjacent (a multi-page allocation needs one block): go on
+            // freeing.
+            if !heap_in_band(layout.size()) {
+                let ptr = combined_alloc_fast(layout);
+                if !ptr.is_null() {
+                    taken = ptr;
+                    if !heap_in_band(0) {
+                        break;
+                    }
+                }
+            }
+        } else if !heap_in_band(0) {
+            break;
+        }
+        if rounds >= max_rounds || crate::sched::current_is_dying() {
+            break;
+        }
+        // One pass that removes nothing per jiffy: the entries a pass
+        // finds in use come back at the end of the list, so the next
+        // one gets past them.
+        if crate::drivers::timer::get_jiffies() == HEAP_RECLAIM_BARREN_JIFFY.load(Ordering::Relaxed)
+            && !taken.is_null()
+        {
+            break;
+        }
+        let round = dentry_reclaim_round();
+        if round == 0 {
+            HEAP_RECLAIM_BARREN_ROUNDS.fetch_add(1, Ordering::Relaxed);
+            HEAP_RECLAIM_BARREN_JIFFY.store(crate::drivers::timer::get_jiffies(), Ordering::Relaxed);
+            break;
+        }
+        rounds += 1;
+        HEAP_RECLAIM_ROUNDS.fetch_add(1, Ordering::Relaxed);
+        freed += round;
+        // Published as it happens: a task waiting for the gate reads it.
+        HEAP_RECLAIM_FREED.fetch_add(round as u64, Ordering::Relaxed);
+    }
+    // Nothing left to free: the allocation takes what there is.
+    let ptr = if taken.is_null() { combined_alloc_fast(layout) } else { taken };
+    if ptr.is_null() {
+        HEAP_RECLAIM_FAILED.fetch_add(1, Ordering::Relaxed);
+    }
+    crate::trace::trace_mm_vmscan_direct_reclaim_end(freed as u64);
+    IN_HEAP_RECLAIM.store(0, Ordering::Release);
+    ptr
+}
+
 /// Safe twin of `CombinedAllocator`'s `GlobalAlloc::alloc` (INV-MM-15).
 pub(crate) fn combined_alloc(layout: Layout) -> *mut u8 {
+    let ptr = combined_alloc_fast(layout);
+    if !ptr.is_null() && !heap_in_band(layout.size()) {
+        return ptr;
+    }
+    // The fast paths are out of memory, or this allocation came out of
+    // the band above the min watermark: direct reclaim puts the heap
+    // back above it before the task goes on (the reference's
+    // __alloc_pages_slowpath, entered below the mark).
+    combined_alloc_slow(layout, ptr)
+}
+
+/// `combined_alloc` without the slow path: slab region, then the buddy
+/// heap.
+fn combined_alloc_fast(layout: Layout) -> *mut u8 {
     let size = layout.size();
 
     // Opportunistic reclamation of time-deferred frees (see
     // mm/deferred_free.rs): one relaxed load on the fast path; the
     // same allocation churn that fills the pool drains it.
     crate::mm::deferred_free::drain_if_due();
+    // Kernel-heap watermark (kswapd's wake), one check a jiffy.
+    heap_watermark_check();
 
     // Small objects (<= 4096 bytes) try Slab allocator. The align <= 8
     // guard is load-bearing: slab objects are at least 8-aligned (16-byte

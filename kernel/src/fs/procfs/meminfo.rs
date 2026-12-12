@@ -83,6 +83,28 @@ fn heap_kb() -> (u64, u64, u64) {
     (h.heap_size as u64 / 1024, h.used_bytes as u64 / 1024, h.free_bytes as u64 / 1024)
 }
 
+/// Slab memory in kB: (Slab, SReclaimable). Slab is every slab page the
+/// small-object allocator holds; SReclaimable is what the reclaimable
+/// caches hold in them, the dentry objects and the cached inode objects
+/// at their size classes (the attribute maps of those inodes are not
+/// counted). KReclaimable and SUnreclaim follow as the reference derives
+/// them. Both were 0 until 2026-12-12, when nothing in the heap was
+/// reclaimable and there was nothing to report.
+fn slab_kb() -> (u64, u64) {
+    let slab = crate::mm::small_alloc::live_stats_kib().1;
+    let dentry = crate::mm::small_alloc::effective_size(
+        core::mem::size_of::<crate::fs::dentry::Dentry>(),
+        core::mem::align_of::<crate::fs::dentry::Dentry>(),
+    );
+    let inode = crate::mm::small_alloc::effective_size(
+        core::mem::size_of::<crate::fs::inode::Inode>(),
+        core::mem::align_of::<crate::fs::inode::Inode>(),
+    );
+    let reclaimable = crate::fs::dentry::dentry_live_count() * dentry
+        + crate::fs::inode::icache_live() * inode;
+    (slab, reclaimable as u64 / 1024)
+}
+
 /// The PageCacheOps line value (Rux extension, faultlat
 /// observability): hit/miss ratio shows whether the .so working set
 /// still thrashes the cache (a miss pays the ext4 big-lock + I/O path
@@ -154,10 +176,10 @@ crate::procfile! {
         "AnonPages" => 0,
         "Mapped" => 0,
         "Shmem" => 0,
-        "KReclaimable" => 0,
-        "Slab" => 0,
-        "SReclaimable" => 0,
-        "SUnreclaim" => 0,
+        "KReclaimable" => slab_kb().1,
+        "Slab" => slab_kb().0,
+        "SReclaimable" => slab_kb().1,
+        "SUnreclaim" => slab_kb().0.saturating_sub(slab_kb().1),
         "KernelStack" => 0,
         "PageTables" => 0,
         "NFS_Unstable" => 0,

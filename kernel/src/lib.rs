@@ -207,6 +207,52 @@ fn alloc_error_handler(layout: core::alloc::Layout) -> ! {
         taskdump_raw_line(b" (");
         taskdump_dec((cp as u64 * 4096 / 1024) as u64);
         taskdump_raw_line(b"K)\n");
+        // Kernel-heap reclaim before this failure (the direct reclaim
+        // and kswapd's heap passes, mm/buddy_allocator.rs): whether
+        // anything ran and what it freed. A failure with freed=0 and
+        // passes=0 means the context could not reclaim; one with
+        // failed>1 means the reclaimable caches were used up.
+        taskdump_raw_line(b"ALLOCTHROW reclaim: passes=");
+        taskdump_dec(crate::mm::buddy_allocator::HEAP_RECLAIM_PASSES.load(core::sync::atomic::Ordering::Relaxed));
+        taskdump_raw_line(b" rounds=");
+        taskdump_dec(crate::mm::buddy_allocator::HEAP_RECLAIM_ROUNDS.load(core::sync::atomic::Ordering::Relaxed));
+        taskdump_raw_line(b" freed=");
+        taskdump_dec(crate::mm::buddy_allocator::HEAP_RECLAIM_FREED.load(core::sync::atomic::Ordering::Relaxed));
+        taskdump_raw_line(b" failed=");
+        taskdump_dec(crate::mm::buddy_allocator::HEAP_RECLAIM_FAILED.load(core::sync::atomic::Ordering::Relaxed));
+        taskdump_raw_line(b" wait_giveup=");
+        taskdump_dec(crate::mm::buddy_allocator::HEAP_RECLAIM_GATE_GIVEUP.load(core::sync::atomic::Ordering::Relaxed));
+        taskdump_raw_line(b" barren=");
+        taskdump_dec(crate::mm::buddy_allocator::HEAP_RECLAIM_BARREN_ROUNDS.load(core::sync::atomic::Ordering::Relaxed));
+        taskdump_raw_line(b" live_dentries=");
+        taskdump_dec(crate::fs::dentry::dentry_live_count() as u64);
+        taskdump_raw_line(b" cached_inodes=");
+        taskdump_dec(crate::fs::inode::icache_live() as u64);
+        taskdump_raw_line(b" drain_defers=");
+        taskdump_dec(crate::fs::dentry::dentry_drain_defers());
+        taskdump_raw_line(b" reclaim_list=");
+        taskdump_dec(crate::fs::dentry::dentry_reclaim_list_len() as u64);
+        taskdump_raw_line(b" wmark_checks=");
+        taskdump_dec(crate::mm::buddy_allocator::HEAP_WMARK_CHECKS.load(core::sync::atomic::Ordering::Relaxed));
+        taskdump_raw_line(b" wmark_wakes=");
+        taskdump_dec(crate::mm::buddy_allocator::HEAP_WMARK_WAKES.load(core::sync::atomic::Ordering::Relaxed));
+        taskdump_raw_line(b" balance_passes=");
+        taskdump_dec(crate::mm::buddy_allocator::HEAP_BALANCE_PASSES.load(core::sync::atomic::Ordering::Relaxed));
+        taskdump_raw_line(b" balance_rounds=");
+        taskdump_dec(crate::mm::buddy_allocator::HEAP_BALANCE_ROUNDS.load(core::sync::atomic::Ordering::Relaxed));
+        // The verdicts of every pass, in the order of ReclaimVerdict.
+        // (the symbol table names them: run/nm on the kernel).
+        let verdicts = crate::fs::dentry::dentry_reclaim_verdicts();
+        for (i, v) in verdicts.iter().enumerate() {
+            if *v == 0 {
+                continue;
+            }
+            taskdump_raw_line(b" v");
+            taskdump_dec(i as u64);
+            taskdump_raw_line(b"=");
+            taskdump_dec(*v);
+        }
+        taskdump_raw_line(b"\n");
     }
     // alloc-crash r12-16: the heap ledger at the exhaustion moment — the
     // live-per-call-site table is the evidence that names the consumer.
