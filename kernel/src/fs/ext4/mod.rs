@@ -831,43 +831,21 @@ impl Ext4FileSystem {
                 .ok_or(errno::Errno::IOError.as_neg_i32())?;
 
             let data = bio::bh_data(&bh);
+            let block_size = self.block_size as usize;
             let mut offset = 0;
 
-            while offset < self.block_size as usize {
-                let entry = dir::Ext4DirEntry::from_bytes(
-                    &data[offset..],
-                    self.block_size as usize,
-                );
-
-                // Guard against corrupted directory entries (rec_len == 0)
-                if entry.rec_len == 0 {
-                    break;
-                }
-
-                if entry.inode == 0 {
-                    offset += entry.rec_len as usize;
-                    continue;
-                }
-
-                let entry_name = match core::str::from_utf8(&entry.name[..entry.name_len as usize]) {
-                    Ok(s) => s,
-                    // Non-UTF8 (corrupt/binary) name: SKIP the entry but
-                    // still advance — a bare `continue` here retried the
-                    // SAME offset forever and livelocked the walker (the
-                    // OH userdata carries such entries; two vCPUs spun
-                    // in from_bytes with no serial output).
-                    Err(_) => {
-                        offset += entry.rec_len as usize;
-                        continue;
-                    }
-                };
-
-                if entry_name == name {
+            // The names are compared in place (carries_name). An entry
+            // that is unused, or whose name is not valid UTF-8, never
+            // equals the looked-up name; the scan still advances past it
+            // (a bare `continue` without the advance livelocked here: the
+            // OH userdata carries such entries).
+            while let Some((rec_len, _)) = dir::Ext4DirEntry::record_at(&data, block_size, offset) {
+                if dir::Ext4DirEntry::carries_name(&data, block_size, offset, name.as_bytes()) {
+                    let entry = dir::Ext4DirEntry::from_bytes(&data[offset..], block_size);
                     bio::brelse(bh);
                     return Ok(entry);
                 }
-
-                offset += entry.rec_len as usize;
+                offset += rec_len;
             }
 
             bio::brelse(bh);

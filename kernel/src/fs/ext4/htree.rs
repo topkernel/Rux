@@ -526,20 +526,13 @@ pub fn dx_find_entry(
             // SAFETY: lbh just read; read-only access.
             let data = crate::fs::edges::bh_data(lbh);
             let mut offset = 0usize;
-            while offset < block_size {
-                let entry = Ext4DirEntry::from_bytes(&data[offset..], block_size);
-                if entry.rec_len == 0 {
+            // Names compared in place (see Ext4DirEntry::carries_name).
+            while let Some((rec_len, _)) = Ext4DirEntry::record_at(&data, block_size, offset) {
+                if Ext4DirEntry::carries_name(&data, block_size, offset, name.as_bytes()) {
+                    found = Some(Ext4DirEntry::from_bytes(&data[offset..], block_size));
                     break;
                 }
-                if entry.inode != 0 {
-                    if let Ok(s) = core::str::from_utf8(&entry.name[..entry.name_len as usize]) {
-                        if s == name {
-                            found = Some(entry);
-                            break;
-                        }
-                    }
-                }
-                offset += entry.rec_len as usize;
+                offset += rec_len;
             }
         }
         bio::brelse(lbh);

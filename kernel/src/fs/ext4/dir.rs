@@ -71,6 +71,43 @@ impl Ext4DirEntry {
         }
     }
 
+    /// The record length and the inode number of the entry that starts at
+    /// `at` in a directory block, with the guards of `from_bytes`: `None`
+    /// when there is no whole entry at `at` or its record length is not
+    /// between 8 and the block size. A scan stops on `None` exactly where
+    /// it stops on the zero record length of a `from_bytes` entry.
+    pub fn record_at(bytes: &[u8], block_size: usize, at: usize) -> Option<(usize, u32)> {
+        if at + Self::MIN_ENTRY_SIZE > bytes.len() {
+            return None;
+        }
+        let inode = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+        let rec_len = u16::from_le_bytes(bytes[at + 4..at + 6].try_into().unwrap()) as usize;
+        if rec_len < Self::MIN_ENTRY_SIZE || rec_len > block_size {
+            return None;
+        }
+        Some((rec_len, inode))
+    }
+
+    /// Whether the entry at `at` is in use and carries the name `want`.
+    /// The name is compared where it lies in the block: a scan passes
+    /// every earlier entry of the directory, and building an
+    /// `Ext4DirEntry` for each (a zeroed 255-byte name buffer plus the
+    /// copy) made one pass over a directory of 11867 entries cost about
+    /// 4 s. A name that does not fit its record reads as empty, as it
+    /// does through `from_bytes`.
+    pub fn carries_name(bytes: &[u8], block_size: usize, at: usize, want: &[u8]) -> bool {
+        let Some((rec_len, inode)) = Self::record_at(bytes, block_size, at) else {
+            return false;
+        };
+        let mut name_len = bytes[at + 6] as usize;
+        if name_len + Self::MIN_ENTRY_SIZE > rec_len {
+            name_len = 0;
+        }
+        inode != 0
+            && name_len + Self::MIN_ENTRY_SIZE <= bytes.len() - at
+            && &bytes[at + Self::MIN_ENTRY_SIZE..at + Self::MIN_ENTRY_SIZE + name_len] == want
+    }
+
     /// Get filename
     ///
     /// Returns the name as a string slice. On-disk names from corrupt
