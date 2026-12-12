@@ -13,6 +13,12 @@ the end of its segment. The probe attaches one segment twice, right behind
 each other, and checks the second attachment page by page after the first
 is detached; a second pair, two segments apart, is the control.
 
+The second failure: threads that attach without naming an address were
+handed the same gap (chosen under a read hold, inserted under a later
+write hold) and the second attach failed with ENOMEM. The last part of
+the probe runs eight threads that attach and detach a small segment
+2000 times each; every call must succeed.
+
 The image is a private ext4 filesystem (work/shmpair/shmpair.img, built
 here when missing) whose init is the probe.
 
@@ -53,7 +59,7 @@ def build_image():
         return False
     os.makedirs(WORK, exist_ok=True)
     probe = os.path.join(WORK, "shmpair")
-    r = subprocess.run(["gcc", "-static", "-O1", "-Wall", "-o", probe, SRC],
+    r = subprocess.run(["gcc", "-static", "-O1", "-pthread", "-Wall", "-o", probe, SRC],
                        capture_output=True, text=True)
     if r.returncode != 0:
         print("[build] compile failed: %s" % r.stderr)

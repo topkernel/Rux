@@ -1216,6 +1216,35 @@ impl MmStruct {
         Ok(())
     }
 
+    /// Add a mapping whose record was built without an address (start 0):
+    /// the kernel places it in the first free gap of the mapping area.
+    /// The choice and the insertion are ONE write hold, the way `mmap`
+    /// places a mapping without a hint and the reference's `do_mmap`
+    /// does (`get_unmapped_area` and `mmap_region` under
+    /// `mmap_write_lock`). A shared memory attach that names no address
+    /// goes through here: with the gap chosen under a read hold and the
+    /// record inserted under a later write hold, two threads of one
+    /// process were handed the same gap and the second attach failed
+    /// with ENOMEM (LTP shm_test, thirty threads attaching and detaching
+    /// at once). The record's address is the result.
+    pub fn add_vma_placed(&self, vma: &mut Vma) -> Result<VirtAddr, MapError> {
+        let size = vma.size();
+        let mut vma_mgr = self.vma_write();
+        let chosen = self.find_free_area_locked(&vma_mgr, size)?;
+        vma.relocate(VirtAddr::new(chosen.as_usize()));
+        let pages = vma.page_count() as u64;
+        vma_mgr.add(*vma).map_err(|_| MapError::Invalid)?;
+        drop(vma_mgr);
+
+        // Update statistics
+        self.add_total_vm(pages);
+
+        // Update highest end address
+        self.update_highest_vm_end(vma.end().as_usize());
+
+        Ok(vma.start())
+    }
+
     /// Remove VMA and update statistics
     pub fn remove_vma(&self, start: VirtAddr) -> Result<(), MapError> {
         let mut vma_mgr = self.vma_write();

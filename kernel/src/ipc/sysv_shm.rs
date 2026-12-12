@@ -867,6 +867,15 @@ pub fn sys_shmat(args: [u64; 6]) -> i64 {
             size_aligned
         );
     }
+    // The address the caller named for the attachment, 0 when the kernel
+    // places it. The kernel's choice and the record's insertion are one
+    // write hold further down (`add_vma_placed`), the way the reference's
+    // do_shmat runs get_unmapped_area and mmap_region under mmap_write_lock.
+    // Until 2026-12-13 the gap was picked here under a read hold and the
+    // record inserted under a later write hold: two threads of one process
+    // attaching at once were handed the same gap and the second attach
+    // failed with ENOMEM (LTP shm_test, thirty threads attaching and
+    // detaching at once).
     let attach_addr = if shmaddr != 0 {
         let resolved = if shmaddr & PAGE_MASK != 0 {
             if (shmflg & 0o20000) != 0 { // SHM_RND
@@ -877,19 +886,15 @@ pub fn sys_shmat(args: [u64; 6]) -> i64 {
         } else {
             shmaddr
         };
-        if resolved == 0 {
-            // SHM_RND rounded the request down to the NULL page: treat it
-            // as the NULL case — the kernel picks an address instead of
-            // mapping page 0 (Linux ipc/shm.c; mapping the null page was
-            // LTP issue #319, shmat03). Same placement call as the
-            // shmaddr==0 arm below.
-            match addr_space.find_free_area(size_aligned) {
-                Ok(a) => a.as_usize(),
-                Err(_) => return -(errno::ENOMEM as i64),
-            }
-        } else {
-            resolved
+        // SHM_RND rounded the request down to the NULL page: the NULL case
+        // (the kernel places the attachment) instead of mapping page 0
+        // (reference ipc/shm.c; mapping the null page was LTP issue #319,
+        // shmat03), unless SHM_REMAP was asked for: the reference refuses
+        // that combination.
+        if resolved == 0 && shmflg & super::SHM_REMAP != 0 {
+            return -(errno::EINVAL as i64);
         }
+        resolved
     } else {
         // Reference do_shmat: SHM_REMAP is meaningless without a caller
         // address — EINVAL, never a kernel-picked placement.
@@ -906,10 +911,7 @@ pub fn sys_shmat(args: [u64; 6]) -> i64 {
         // 0x4000 MIT-SHM segments mapped over gnome-shell's brk heap at
         // 0x501000+ — the [pango] FcInit abort; PTE-OVERWRITE-LIVE
         // ctx=1, data_DESTROYED).
-        match addr_space.find_free_area(size_aligned) {
-            Ok(a) => a.as_usize(),
-            Err(_) => return -(errno::ENOMEM as i64),
-        }
+        0
     };
 
     let root_ppn = addr_space.root_ppn();
@@ -918,37 +920,40 @@ pub fn sys_shmat(args: [u64; 6]) -> i64 {
     // the old code checked nothing and overwrote live mappings BEFORE any
     // error could surface). With SHM_REMAP the overlapping portions are
     // unmapped first (Linux do_shmat behaviour); without it, any overlap
-    // is EINVAL. Checked BEFORE a single PTE is written.
+    // is EINVAL. Checked BEFORE a single PTE is written. An attachment the
+    // kernel places cannot overlap anything.
     let shm_remap = (shmflg & super::SHM_REMAP) != 0;
-    loop {
-        let overlap: Option<(usize, usize)> = {
-            let vma_mgr = addr_space.vma_read();
-            let mut found = None;
-            for vma in vma_mgr.iter() {
-                let vs = vma.start().as_usize();
-                let ve = vma.end().as_usize();
-                if vs < attach_addr + size_aligned && ve > attach_addr {
-                    found = Some((vs, ve));
-                    break;
+    if attach_addr != 0 {
+        loop {
+            let overlap: Option<(usize, usize)> = {
+                let vma_mgr = addr_space.vma_read();
+                let mut found = None;
+                for vma in vma_mgr.iter() {
+                    let vs = vma.start().as_usize();
+                    let ve = vma.end().as_usize();
+                    if vs < attach_addr + size_aligned && ve > attach_addr {
+                        found = Some((vs, ve));
+                        break;
+                    }
                 }
-            }
-            found
-        };
-        match overlap {
-            None => break,
-            Some((vs, ve)) => {
-                if !shm_remap {
-                    return -(errno::EINVAL as i64);
+                found
+            };
+            match overlap {
+                None => break,
+                Some((vs, ve)) => {
+                    if !shm_remap {
+                        return -(errno::EINVAL as i64);
+                    }
+                    let s = vs.max(attach_addr);
+                    let e = ve.min(attach_addr + size_aligned);
+                    if e <= s {
+                        break;
+                    }
+                    if addr_space.munmap(VirtAddr::new(s), e - s).is_err() {
+                        return -(errno::ENOMEM as i64);
+                    }
+                    // VMA list changed — rescan from the top.
                 }
-                let s = vs.max(attach_addr);
-                let e = ve.min(attach_addr + size_aligned);
-                if e <= s {
-                    break;
-                }
-                if addr_space.munmap(VirtAddr::new(s), e - s).is_err() {
-                    return -(errno::ENOMEM as i64);
-                }
-                // VMA list changed — rescan from the top.
             }
         }
     }
@@ -1033,18 +1038,32 @@ pub fn sys_shmat(args: [u64; 6]) -> i64 {
     vma.set_file_fd(shmid);
     vma.set_file_size(segsz);
 
-    if addr_space.add_vma(vma).is_err() {
-        // Concurrent mapper won the range (auto-pick race or fixed-address
-        // request raced): undo the reservation and fail — never unmap the
-        // winner's range.
-        {
-            let slots = SHM_IDS.slots.lock();
-            if let Some(ref entry) = slots[idx] {
-                entry.inner.nattch.fetch_sub(1, Ordering::Relaxed);
+    let release_reservation = || {
+        let slots = SHM_IDS.slots.lock();
+        if let Some(ref entry) = slots[idx] {
+            entry.inner.nattch.fetch_sub(1, Ordering::Relaxed);
+        }
+    };
+    let attach_addr = if attach_addr == 0 {
+        // The kernel places the attachment: the gap and the insertion in
+        // one write hold (MmStruct::add_vma_placed).
+        match addr_space.add_vma_placed(&mut vma) {
+            Ok(start) => start.as_usize(),
+            Err(_) => {
+                release_reservation();
+                return -(errno::ENOMEM as i64);
             }
         }
-        return -(errno::ENOMEM as i64);
-    }
+    } else {
+        if addr_space.add_vma(vma).is_err() {
+            // A concurrent mapper won the named range (a fixed-address
+            // request raced): undo the reservation and fail — never unmap
+            // the winner's range.
+            release_reservation();
+            return -(errno::ENOMEM as i64);
+        }
+        attach_addr
+    };
 
     // Map each page — OUTSIDE the SHM_IDS lock.
     for (i, &phys) in phys_pages.iter().enumerate() {

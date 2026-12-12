@@ -543,6 +543,15 @@ impl Vma {
         }
     }
 
+    /// The same record over another range of its size, starting at
+    /// `start`: the placement of a record that was built without an
+    /// address (start 0) by `MmStruct::add_vma_placed`.
+    pub fn relocate(&mut self, start: VirtAddr) {
+        let size = self.size();
+        self.start = start;
+        self.end = VirtAddr::new(start.as_usize() + size);
+    }
+
     /// Can merge with another VMA?
     ///
     /// Adjacent with identical attributes.  For anonymous VMAs the file
