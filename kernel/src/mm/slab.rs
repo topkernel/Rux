@@ -738,7 +738,17 @@ pub fn kmalloc(size: usize) -> *mut u8 {
     // only — the task-context retry owns the synchronous pass).
     drop(cache);
     crate::mm::kswapd::wakeup_kswapd(0);
-    if !crate::interrupt::preempt::in_interrupt() {
+    // The synchronous pass takes the page cache's own locks, so it is a
+    // sleeping-class operation: run it only where might_sleep() allows
+    // sleeping — preempt_count() == 0. in_interrupt() alone misses the
+    // common case: a task-context caller that holds a spinlock (or has
+    // IRQs disabled) and allocates inside the critical section. Its
+    // reclaim then re-entered the page cache, whose flush parks entries
+    // under the `retired` lock the caller itself holds — the self-deadlock
+    // behind the boot DEADLOCK reports of 2026-12-12 (the PAGE_CACHE
+    // `retired` lock, waiter in flush_parked: 4/4 OH boots and the
+    // Ubuntu desktop boot on main).
+    if crate::interrupt::preempt::preempt_count() == 0 {
         // The kernel-heap exhaustion is invisible to the zone
         // watermarks (the zones track the USER page allocator; the
         // page-cache pages live in THIS heap). The reclaim that
