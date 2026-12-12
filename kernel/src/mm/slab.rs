@@ -724,51 +724,13 @@ pub fn kmalloc(size: usize) -> *mut u8 {
         return ptr;
     }
 
-    // DIRECT RECLAIM (the reference kernel's try_to_free_pages in the
-    // allocation path): this cache's slab slots are exhausted. The
-    // OH service storm's page-cache pages live in exactly these caches
-    // (c1024/c4096 = the CachedPage structs and their data buffers), so
-    // evicting clean page-cache pages returns slots to THIS freelist —
-    // 2026-12-11: without this hook the slab path never woke the
-    // reclaim engine (the kswapd wake lived only in the page
-    // allocator), the heap hit free=0K and the boot died with
-    // ALLOCTHROW. The reclaim allocates/frees through the same caches,
-    // so the cache lock must be released first; and it must not run
-    // from interrupt context (an IRQ-triggered allocation wakes kswapd
-    // only — the task-context retry owns the synchronous pass).
-    drop(cache);
-    crate::mm::kswapd::wakeup_kswapd(0);
-    // The synchronous pass takes the page cache's own locks, so it is a
-    // sleeping-class operation: run it only where might_sleep() allows
-    // sleeping — preempt_count() == 0. in_interrupt() alone misses the
-    // common case: a task-context caller that holds a spinlock (or has
-    // IRQs disabled) and allocates inside the critical section. Its
-    // reclaim then re-entered the page cache, whose flush parks entries
-    // under the `retired` lock the caller itself holds — the self-deadlock
-    // behind the boot DEADLOCK reports of 2026-12-12 (the PAGE_CACHE
-    // `retired` lock, waiter in flush_parked: 4/4 OH boots and the
-    // Ubuntu desktop boot on main).
-    if crate::interrupt::preempt::preempt_count() == 0 {
-        // The kernel-heap exhaustion is invisible to the zone
-        // watermarks (the zones track the USER page allocator; the
-        // page-cache pages live in THIS heap). The reclaim that
-        // refills this freelist is the page cache's own shrink:
-        // evicting clean CachedPages kfrees their structs and data
-        // buffers — the slots return to exactly the cache that is
-        // exhausted. The zone reclaimer (try_to_free_pages) sees a
-        // different pool and frees nothing here.
-        let pc_freed = crate::fs::page_cache::get_page_cache().shrink(256);
-        let freed = crate::mm::vmscan::try_to_free_pages(0) + pc_freed;
-        if freed > 0 {
-            let mut cache = SLAB_ALLOCATOR.caches[cache_idx].lock_irqsave();
-            let ptr = cache.alloc(SlabAllocator::pages());
-            if !ptr.is_null() {
-                let page_addr = (ptr as usize) & !(PAGE_SIZE - 1);
-                super::edges::slab_header_mut(page_addr).cache_idx = cache_idx as u8;
-            }
-            return ptr;
-        }
-    }
+    // This cache's slots are exhausted. The caller goes on to the buddy
+    // heap (combined_alloc falls through to it), whose watermarks and
+    // direct reclaim (mm/buddy_allocator.rs) free what nobody uses. A
+    // synchronous page-cache shrink used to run here (5ccb4b4d5, for the
+    // stock OH boot's heap exhaustion): the exhaustion was the dentry
+    // tree, which a page-cache shrink does not free, and with the heap
+    // close to its watermarks the shrink ran on every miss.
     core::ptr::null_mut()
 }
 
