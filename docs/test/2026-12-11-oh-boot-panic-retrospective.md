@@ -1,5 +1,13 @@
 # Retrospective: OH-boot path_lookup panic, 2026-12-11 (corrected after bisection)
 
+> **Correction, 2026-12-12.** The boot verdicts below ("2/2 clean
+> boots") were taken in the debug/trace configuration (debug kernel,
+> 4 vCPUs, modified system image). On the stock flow the same trees
+> never reach the lock screen: the first bad commit is 4de46184a,
+> listed below as an innocent ACL revert, and the boot dies of kernel
+> heap exhaustion during a directory walk, not of the panic described
+> here. See `2026-12-12-oh-boot-stock-image-bisect.md`.
+
 ## Final verdict (supersedes the first version of this report)
 
 - **Trigger (why this week and not before): commit e64901a83 (slub_debug
@@ -16,7 +24,7 @@
   mirror across a window where the retirement drain can free the
   object.** e64901a83 only widened the window to always-hit. With
   slub_debug absent from the OH cmdline, slub_on() is false and the
-  red-zone is behavior-neutral — its per-handout check call and the
+  red-zone is behavior-neutral: its per-handout check call and the
   binary layout shift are pure timing.
 - **The first attribution in this report (commit 9b417b45b, the
   symlink-walk rewrite) was wrong and has been rolled back.** Evidence:
@@ -29,17 +37,17 @@
 ## What the panic actually is
 
 `BUG: kernel illegal instruction` at a shared ud2 in path_lookup's
-cold tail — panic=abort compiles every Arc::clone underflow check
+cold tail: panic=abort compiles every Arc::clone underflow check
 (`lock incq` result <= 0) to that one trap; 31 inlined clone sites
 jump to it. Pristine-register capture (hardware breakpoint at the
 ud2, stopped-boot session) shows the failing clone's target pointer
 is either the physmap base (0xffff888000000000) or a live object's
-interior (base+0x98) — i.e. an Arc pointer read from a word whose
+interior (base+0x98), i.e. an Arc pointer read from a word whose
 low half holds a u32 lock value (0/1) and whose high half holds the
 0xffff8880 remnant of a previously stored heap pointer. A reader
 using a field layout inconsistent with the writer's turns that word
 into a bogus Arc and clones it. Hardware watchpoints on the word saw
-only legitimate writes (construction, set_inode, walk locks) — the
+only legitimate writes (construction, set_inode, walk locks); the
 victim memory was never painted by a free in the observed window
 (slub_debug is off in these boots, so free-paint is blind), so the
 faulting reader derives its pointer from a stale mirror, not from
@@ -51,18 +59,18 @@ watching the victim mutate.
 |------|--------|------|
 | 11-01/02 | 5542a7b69, 3f377d133 + 724867a09 (revert) + 692e76238 | perf-path lane: lock-free dentry walk lands, reverted once, re-lands. Introduces WalkClaim reader banks, child memo slots, deferred retirement. |
 | 12-09/10 | 41f48b8d3, e55562fc2, e5bec67b4 | ACL round lands eagerly inside create_vfs_inode_in under EXT4_BIG_LOCK. |
-| 12-11 00:26 | 9b417b45b | symlink walk rewritten iteratively (acct01 recursion fix). Innocent — see above. |
+| 12-11 00:26 | 9b417b45b | symlink walk rewritten iteratively (acct01 recursion fix). Innocent, see above. |
 | 12-11 05:45-08:06 | d3a2b2e41, cac0ed463, 4f1434d43, a65ed08d8 | hunt/instrument removals (mainline session). |
 | 12-11 08:36 | 4de46184a | ACL revert, convicted by the other lane's OH A/B battery (EXT4_BIG_LOCK stall). |
-| 12-11 ~06:00 | e64901a83 (this lane) | **slub_debug red zones + layout audits — the bisection trigger.** |
-| 12-11 ~06:00 | 04096b841 (this lane) | printk.time boot stamps — bisects clean. |
+| 12-11 ~06:00 | e64901a83 (this lane) | **slub_debug red zones + layout audits: the bisection trigger.** |
+| 12-11 ~06:00 | 04096b841 (this lane) | printk.time boot stamps, bisects clean. |
 | 12-11 09:19/11:06 | 08ff90452, c97e19048 | defect-fix merges origin/main; the lane rebases onto c97e19048. |
 | 12-11 11:40+ | (this lane) | first OH boots on the rebased kernel panic 100% at the same site. |
 
 ## Process gaps this exposed
 
 1. **e64901a83 landed without an OH boot.** It passed the suite and
-   dual-arch builds, and is behavior-neutral with slub_debug off —
+   dual-arch builds, and is behavior-neutral with slub_debug off,
    but the merge gate's boot dimension was not executed for it. The
    red-zone returns to main only together with the real liveness fix
    and an OH-boot run.
@@ -80,10 +88,10 @@ watching the victim mutate.
 
 1. Revert of the revert: 9b417b45b's iterative walk is re-applied.
 2. INV-VFS-WALK-2/3 (vfs.rs): the walk position and the carried inode
-   are owned Arcs end to end — no raw-only states, no raw mirror held
+   are owned Arcs end to end: no raw-only states, no raw mirror held
    across claim-drop windows. This shrinks the exposed surface but is
    NOT the full fix for the machinery hole.
-3. The red-zone commit e64901a83 reverted (interim) — OH boots clean
+3. The red-zone commit e64901a83 reverted (interim); OH boots clean
    again 2/2. It re-lands with the liveness fix.
 4. Timer saturation in the HPET-not-ready fallback (scribbled JIFFIES
    no longer panics the debug build).

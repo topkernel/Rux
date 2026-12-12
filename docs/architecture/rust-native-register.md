@@ -1428,3 +1428,96 @@ array access with one instruction (a net instruction-count WIN on
 NEED_RESCHED/SOFTIRQ_PENDING/RCU_DYNTICKS sites). The pbench A/B in
 the ledger entry measures the whole effect; scheduling and allocator
 rows must stay in the ±20% band.
+
+## Y. The kernel heap's reclaim engine: a weak-entry chunked list, a count kept by the bitmap, and a band for allocations under a lock (dentry reclaim lane, 2026-12-12, evidence-backed)
+
+**Engineering, not translation.** The reference keeps an unused
+dentry on an LRU list through two pointers inside `struct dentry`,
+under `dcache_lock`-class locking, and its dentry destructor unlinks
+itself. Rux's dentry already has a reader-bank protocol (a lock-free
+walk claims a CPU bank and holds a raw pointer into the child map;
+removed dentries are parked until every bank reads 0), and a list
+unlinked in the destructor would take the list's lock from whatever
+lock the last reference dropped under. The list here holds weak
+entries instead: nothing in a dentry, nothing in its destructor, one
+lock, and an entry whose dentry died is an empty slot the pass drops.
+The storage is chunks of 16 KiB with one empty chunk kept aside, so
+the push under the lock never allocates and the growth never asks for
+a large contiguous block. The inode cache takes the reference's shape
+exactly (the link inside the inode, `i_hash`): putting an inode in is
+two pointer stores and nothing in the cache searches.
+
+The free-page count is not a second counter that can drift: every
+bitmap read-modify-write of the buddy allocator adds the bits it
+changed (the old bits come back from the same atomic), so the count is
+the bitmap's population by construction. The band is one comparison
+per allocation after the fast path.
+
+**Mechanism.** `fs/dentry.rs`: `shrink_unused_dentries` (the pass: a
+leaf held only by its parent's map leaves; one more round for a dentry
+used since the last pass, `DCACHE_REFERENCED`), `ChunkQueue` (the
+list), the reader-bank drain. `fs/inode.rs`: the hash chains,
+`icache_release` (the reference's `iput` to a zero count).
+`mm/buddy_allocator.rs`: the free-page count, `HEAP_WMARK`,
+`heap_watermark_check` (once a jiffy, wakes kswapd below low),
+`combined_alloc_slow` (direct reclaim behind one gate, published per
+round, retried inside the pass for a multi-page allocation),
+`heap_in_band` (the reserve). `mm/kswapd.rs`: `heap_balance`, the
+heap's `balance_pgdat` loop. Trace events 117 to 120 in the
+reference's format.
+
+**Measured evidence.**
+- Before: the reproducer (4000 directories x 100 files, three passes,
+  2 GiB, 2 vCPUs, KVM) kills pid 1 after its first pass, the way the
+  stock OH boot dies. After: three passes of 404,000 entries complete
+  in 4.1 to 4.9 s each, 1,212,000 lookups with no stat error, no wrong
+  inode number, no failed attribute read and no failed allocation (15
+  completed runs on kernels of the series, 2 of them still carrying the
+  slab path's page-cache shrink; 7 of them on the final tree, 2 of
+  those with the concurrent phase).
+- Heap free during the walk: 15 to 25 MiB, on a 976 MiB heap that
+  holds 250,000 dentries' worth of cache at that point.
+- Multi-page allocations once the caches are full, with 24,000 tmpfs
+  files created between the passes: listxattr buffers of 64 KiB,
+  256 KiB, 1 MiB and 4 MiB all succeed.
+- The band: without it 317 direct passes and 144 kswapd rounds kept
+  the walk alive and pid 1 still died at the first locked allocation
+  after it; with it, no allocation failure in any run.
+- Stock OH boot (release kernel, the unchanged images): 5 boots to the
+  lock screen at 23.8 to 25.8 s (one at 36.1 s) and 3 boots of 180 s
+  with the lock screen up at 178 s; no allocation failure, no panic, no
+  deadlock report in any of them. The debug kernel on the same flow:
+  lock screen at 31.3 s, the same zero counts.
+- Lookups under reclaim (8 vCPUs, 180 s): seven threads, 6.63 million
+  full path lookups, each checked against the inode numbers of the first
+  pass: no mismatch, no error; meanwhile 4,285 direct passes and 576
+  kswapd passes freed 3.5 million dentries, with no failed pass and no
+  waiter giving up (the kernel's counters, read through the debugger at
+  the end of the run).
+- The slab path's synchronous page-cache shrink that main carried for
+  the same exhaustion (5ccb4b4d5) cost the walk 6.1 to 6.7 s per pass
+  against 4.0 to 5.0 s without it (two runs each, same day, same image);
+  it is gone.
+- Gate numbers (builds, suites, boots, pbench): in the
+  safety-and-performance ledger's dentry reclaim round entry (same
+  change).
+
+**Cost.** An allocation that succeeds on the fast path pays one load of
+the free-page count and one of the min watermark beyond it; only an
+allocation that came out of the band, or found nothing, goes further,
+and kswapd's pass starts only below the low watermark. Measured
+against the base kernel of the same day, one pbench boot per release
+kernel: the null call, stat, the pipe round trip and the ten unix
+socket rows read the same, context switch 0.160 against 0.145 µs,
+fork + exec 78.0 against 108.1 µs, mkdir + rmdir 39.0 against 138.5
+µs, unlink 9.56 against 23.7 µs. What the round costs: open + close
+0.761 against 0.691 µs and open + cached read + close 1.052 against
+0.942 µs, the same in three pairs of boots (a close calls
+`icache_release`, which takes the inode cache's lock and finds the
+entry still held), and write + fsync 6467 against 5957 µs, within
+the 12 percent two boots of one kernel differ by on that row and not
+attributed. Tier 1 on the stock OH boot: a read 396 and 452 ns
+against 5852 and 6457 ns on the base kernel, the other per-operation
+rows within 15 percent of the base kernel's in either direction. The
+band's own cost does not show in the null call: 62 and 73 against 72
+and 67 ns.

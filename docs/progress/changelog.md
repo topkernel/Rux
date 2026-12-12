@@ -4,6 +4,51 @@ This document records important changes and fixes to the Rux kernel.
 
 ## [Unreleased]
 
+### 2026-12-12: dentries and inodes are reclaimable, the kernel heap has a reclaim engine; the stock OH boot survives its directory walk
+
+The stock OH boot died on `main` since 4de46184a (12-11): init's
+restorecon walk of the system tree left one dentry and one cached
+inode per file for the life of the boot, the kernel heap (976 MiB)
+ran out about 150,000 files in, and the allocation-failure path killed
+pid 1. The dentry tree had never given an entry back; the revert only
+changed how far the walk got.
+
+- `3b0b1915a`: the eager ACL/xattr population at inode materialization
+  is back (revert of 4de46184a). Without it the stock boot fails even
+  with the reclaim below: 24 allocation failures of 164 KiB to 2.5 MiB
+  in 120 s, no lock screen.
+- `67ea1d0cb`: small_alloc's per-class active page lists are doubly
+  linked; an empty page leaves in O(1) (the old walk was capped at
+  8192 steps, wrong from then on under bulk frees).
+- `641dd5163`: an inode leaves the inode cache when its last holder
+  lets go (65,536 hash chains, the link inside the inode); ext4's
+  inode destruction no longer reads the disk.
+- `2e251cf79`: a dentry nothing uses leaves its parent's child map.
+  Weak entries in 16 KiB chunks, one lock, nothing in the dentry; the
+  object is parked for the existing reader-quiescent drain.
+- `5a1ab5e0c`: kernel heap watermarks (min / low / high = 1/64 of the
+  heap and up), kswapd's pass over the heap, direct reclaim behind one
+  gate, and a band above min for the allocations made under a lock.
+  `/proc/meminfo` reports Slab, SReclaimable, SUnreclaim, KReclaimable;
+  four trace events in the reference's format.
+- `d94aa9c64`: the slab path's synchronous page-cache shrink (5ccb4b4d5)
+  goes; on the reproducer it cost 6.1 to 6.7 s per pass against 4.0 to
+  5.0 s without it.
+
+Evidence: the reproducer (4000 directories x 100 files, three passes,
+1,212,000 lookups) killed pid 1 on the kernel before the round and
+completes with no error on the kernel after it; the stock boot reaches
+the lock screen with no allocation failure. Numbers, the variant
+without the ACL round, and the open items:
+`docs/test/2026-12-12-oh-boot-stock-image-bisect.md`. Gate: builds
+on three architectures, unit suites 3203 of 3203 (x86_64) and 3318 of
+3318 (riscv64), 9 stock boots to the lock screen without an allocation
+failure, Tier 1 in band except the syscall row in both boots (out of
+band on the base kernel too) and two rows by one step in one boot
+each, pbench against the base kernel of the same day within ±20
+percent (mkdir + rmdir 2.5 to 3.5 times and unlink 2.2 to 2.5 times
+faster, open + close 10 percent slower).
+
 ### 2026-11-27 — Unsafe-consolidation campaign lands: zero unsafe outside 19 audited files
 
 The mainline unsafe collection is complete: every subsystem's unsafe

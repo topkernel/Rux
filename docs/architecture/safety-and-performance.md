@@ -5859,3 +5859,96 @@ reference's __switch_to parity. The class is eliminated by
 construction; the per-switch cost is one instruction. The stab-r3 run
 on the fixed kernel (this round's verification) shows zero segfaults
 through the full desktop boot and monkey window.
+
+## Dentry reclaim round (2026-12-12): a directory walk could exhaust
+## the kernel heap
+
+Evidence: the stock OH boot (release kernel, the unchanged images of
+the image store, `scripts/test/run-oh.sh <dir> console`) died about
+150,000 files into init's restorecon walk: `ALLOCTHROW heap: ... free=0K`,
+pid 1 killed by the allocation-failure path. Every looked-up path left
+a dentry in its parent's child map for the life of the boot, and every
+dentry held its inode in the inode cache. The reproducer
+(`scripts/test/walkprobe_boot.py`, probe `test/walkprobe.c` from the
+probe archive: 4000 directories x 100 files, three passes of
+fts walk with fstatat and lgetxattr) killed pid 1 after its first pass
+on the kernel before the round and completes on the kernel after it:
+404,000 entries per pass, no stat error, no wrong inode number, no
+xattr error, no allocation failure. Report:
+`docs/test/2026-12-12-oh-boot-stock-image-bisect.md`.
+
+Safety properties landed (each in the reference's shape):
+
+1. **The kernel heap has a reclaim engine.** Watermarks (min / low /
+   high), kswapd's pass over the heap, direct reclaim where sleeping
+   is allowed. A cache a caller can fill without bound (the dentry
+   tree) now gives memory back instead of ending the boot.
+2. **Allocations that cannot reclaim have a reserve.** The band above
+   the min watermark is what a task under a spinlock allocates from;
+   a task that can reclaim puts the heap back above it before it goes
+   on. Without it the reproducer's three passes completed and pid 1
+   was still lost, to a 280-byte node allocated under the page cache
+   lock with the heap at 0 K free.
+3. **The reclaim pass allocates nothing and reads no disk.** The
+   ext4 inode destructor no longer reads the inode block (it used to,
+   from a destructor the pass runs): `vfs_unlink` marks an inode whose
+   last link went, and only a marked inode is freed by the destructor.
+4. **Room and use are one critical section.** A push under the dentry
+   reclaim list's lock finds its room in the same critical section;
+   the storage it lacks is added outside the lock, in 16 KiB chunks.
+5. **The unsafe count of the kernel did not grow.** Compared with the
+   base by code (`scripts/unsafe_census.py` on both trees, regions
+   matched by file, function and text): 1666 regions before, 1672
+   after; the six new ones are the test's own descriptor closes in
+   `tests/dentry_reclaim.rs`, none was removed, none was added outside
+   `tests/`. The gate's own count (`scripts/unsafe_gate.py --diff
+   a61cfa6e4`) is 16 new region ids, 0 without a ledger row: the six,
+   and ten that are the same code at other lines.
+
+Defects of the first versions, all in safe code, none a corruption,
+each ended by an assertion, a panic or a failing test: the list as one
+doubling array (a 4 MiB contiguous request with 58 MiB free in 16 KiB
+blocks), a first chunked queue that reported the missing chunk and not
+the missing room for it, a put-back without a room check on a full
+queue, a count left behind by a dying task (the list reserved forever
+on an empty queue), a deferred drain read as an empty cache, an order
+that underflowed in a trace event. The taxonomy's claim holds: safe
+code produced loud, bounded failures.
+
+Tests that pin the properties (all in `kernel/src/tests/`):
+`heap_reclaim.rs` (the free count is the bitmap's population and the
+free lists' census; the watermarks; the band rule: a task-context
+allocation out of the band runs one pass, one under a spinlock none),
+`dentry_reclaim.rs` (the chunked list; an unused tree leaves and every
+path resolves again with its inode number; an open file's and a mount
+point's dentries stay; a tmpfs file keeps its content, mode and number
+across the reclaim; a socket bound to a path is reached again after its
+dentry's reclaim), `small_alloc.rs` (the doubly linked page lists).
+The reproducer's concurrent phase: two runs, 23 million lookups by seven
+threads while the pass removed 3.5 million dentries, no mismatch.
+
+Performance, the final kernel against the base `a61cfa6e4` on the
+same host (medians, µs; every row and band is in the report).
+
+- pbench, release kernels: null call 0.050 on both; context switch
+  0.160 against 0.145; stat 0.371 on both; pipe round trip 0.210 on
+  both; fork + exec 78.0 against 108.1; mkdir + rmdir 39.0 against
+  138.5 (the ext4 inode destructor no longer reads the inode block);
+  unlink 9.56 against 23.7.
+- What it costs: open + close 0.761 against 0.691 and open + cached
+  read + close 1.052 against 0.942, the same in three pairs of boots
+  (a close calls `icache_release`, which takes the inode cache's lock
+  and finds the entry still held); write + fsync 6467 against 5957,
+  within what two boots of one kernel differ by on that row (12
+  percent) and not attributed.
+- The reproducer's pass: 4.1 to 4.9 s, against 6.1 to 6.7 s with the
+  slab path's page-cache shrink still in place (two runs each).
+- Tier 1, two boots of each kernel on the stock OH image: a read 396
+  and 452 ns against 5852 and 6457 on the base kernel, whose `kmalloc`
+  shrinks the page cache whenever a cache runs dry and whose first
+  boot stalled in that shrink (`DEADLOCK: spinlock stuck`, a task
+  dump, an NMI backtrace request, 27 percent idle in the window,
+  against 93.9 and 97.0). Null call 62 and 73 against 72 and 67 ns,
+  clock_gettime 86 and 82 against 91 and 82, write 71 and 76 against
+  68 and 68, nanosleep p99 1.06 against 1.29 and 2.15 ms; tick 99.5
+  on both; no deadlock report, no task dump on the final kernel.

@@ -339,13 +339,29 @@ Review for:
 - [ ] After any brace-level edit (a block added, removed or re-indented):
       does any statement of the edited block now follow an
       unconditional return, continue or break?
-- [ ] Any memory a device may still address released after a timeout or
 - [ ] A new shortcut: does its condition cover every copy of the state
       the full path writes, and is the no-op case covered by a test
       next to one where the copies disagree?
+- [ ] Any memory a device may still address released after a timeout or
       a failed request? Released only against the chain's own completion
       evidence, with a late-completion drain applying the wait's own
       test?
+- [ ] Any cache a caller can fill without bound (one entry per path
+      looked up, per name, per connection): where does an entry leave
+      while its object stays, and does a test drive the cache past the
+      memory budget? The dentry tree kept one entry per looked-up path
+      for the life of the boot; on the OH boot it held 113,626 inodes
+      and the heap ran out (2026-12-12; since then a dentry nothing
+      holds leaves its parent's map, fs/dentry.rs `shrink_unused_dentries`).
+- [ ] Any push that runs under a lock: is the room for it found in the
+      same critical section as the push? A count kept between a reserve
+      outside the lock and the push under it is left behind by a task
+      that dies in between (the dentry reclaim list reserved forever on
+      an empty list, 2026-12-12).
+- [ ] Any structure that grows with the load: does its growth ask for
+      one contiguous block? The reclaim list as one doubling array
+      asked for 4 MiB with 58 MiB free in blocks of at most 16 KiB
+      (2026-12-12); it is chunks of 16 KiB now.
 
 ## 3. Concurrency and lock discipline
 
@@ -660,6 +676,13 @@ Review for:
 - [ ] Any reference of the current task that lives across a call which
       may take the reference itself (a file operation, a wake, a
       permission check)? Take it, use it, drop it.
+- [ ] Any eviction or least-recently-used search under a spinlock: is
+      its work bounded per call, or does it grow with the number of
+      entries the search cannot evict? The inode cache's overflow
+      search walked all 1024 buckets with interrupts off on every new
+      entry once dentries held every inode (2026-12-12; the cache
+      chains its buckets now and putting an inode in is two pointer
+      stores).
 
 ## 4. Scheduler and task lifecycle
 
@@ -1357,9 +1380,20 @@ Rules:
    on a PC; the offset stayed 0, an Ubuntu 24.04 guest began at the
    epoch, its service manager pinned the clock to the image's build
    date, and the guest ran 56 days behind its host with no line anywhere.
+8. An allocator whose slow path is closed to some callers (a task
+   under a lock, an interrupt) keeps a reserve for them: the callers
+   that can take the slow path stop at a watermark and put back what
+   they took below it. History (2026-12-12): the kernel heap's first
+   reclaim engine ran only where sleeping is allowed and let every
+   other allocation take the heap's last pages; after the walk it was
+   built for had completed, a 280-byte node allocated under the page
+   cache lock found 0 K free and pid 1 was killed. The band above the
+   min watermark (mm/buddy_allocator.rs `heap_in_band`) is the reserve.
 
 Review for:
 - [ ] Any errno wrapping that hides a lower-level distinct cause?
+- [ ] Any new slow path: which callers cannot take it, and what do
+      they find when it is needed?
 - [ ] Any new corrective write to suspicious-but-unproven state?
 - [ ] Panic-path changes keep the printer non-sleeping and
       re-entrancy-safe?
@@ -1401,9 +1435,19 @@ Rules:
    host serial runs are a review reject. Lane parallelism is separate:
    the main session works serially (no concurrency budget for
    parallel agents).
+8. A cache's cap does not bound the work done when the cap is reached.
+   The path that runs at the cap (overflow search, eviction, reclaim)
+   does bounded work per call whatever the other holders keep pinned.
+   The inode cache's overflow search was proportional to the number of
+   pinned entries, and a walk of several hundred thousand files fell to
+   17,000 lookups per second on the OH boot (2026-12-12). The cache
+   has 65,536 buckets and chains and no cap now: an entry leaves when
+   its last holder lets go, and nothing in the cache searches.
 
 Review for:
 - [ ] Gate tier satisfied and the domain check reported?
+- [ ] Any at-cap path: bounded work per call, measured with the cache
+      full of entries it cannot evict?
 - [ ] Any print added on a hot path? Budget + lock context?
 - [ ] Any invariant check expressed as a print instead of an assert?
 - [ ] Cross-accel comparisons in the evidence?
@@ -1457,8 +1501,35 @@ Rules:
    it under `#[cfg(feature = "x86_64")]` with the reason at the call site
    (`tests/mod.rs`, `run_all_tests`). The wake path itself is left as it
    is: the gate for riscv64/aarch64 is the minimal-system boot.
+9. An OH boot verdict is valid only on the stock flow: release kernel,
+   the unchanged images of the image store, `scripts/test/run-oh.sh
+   <dir> console`, and the lock screen as the pass criterion (screen
+   read over the machine protocol socket; the stock image has no
+   console shell). A boot in the debug/trace configuration (debug
+   kernel, modified system image) says nothing about the stock flow:
+   on 2026-12-11 every tree that booted there failed here.
+10. A change whose purpose is a boot fix or a boot unbreak, a revert
+   included, is pushed only after the stock-flow boot of the exact
+   tree. 4de46184a went in with boots in the debug/trace configuration
+   only and broke the stock flow for 27 hours (2026-12-11 09:16 to
+   12-12).
+11. A reproducer is written before the fix of a failure class and
+   stays. The walk probe (4000 directories x 100 files, three passes
+   of fts walk with fstatat and lgetxattr) killed pid 1 on every
+   kernel before the dentry reclaim and completes on the kernel after
+   it; it now also asks for kernel buffers of 64 KiB to 4 MiB once the
+   caches are full (2026-12-12).
+12. A test calls a pass the way the kernel does. One that holds its
+   own reference to the object a pass judges sees the two holders that
+   the pass's own reference gives, and the pass takes the object for
+   unused: the dentry reclaim test's probe did so and passed only
+   while the park buffer happened to be full (2026-12-12).
 
 Review for:
+- [ ] The reproducer of the failure class exists and runs on the
+      kernel after the fix?
+- [ ] A test that drives a pass: does it hold a reference the pass
+      does not?
 - [ ] Tests in kernel/src/tests/? Gate green?
 - [ ] Any thread a test spawns: does it park or exit? Does the runner
       yield while that thread is runnable?
@@ -1467,6 +1538,9 @@ Review for:
 - [ ] Guest sources tarballed, not loose?
 - [ ] New failure rerun 2x isolated before regression is claimed?
 - [ ] New fuzz findings quantified and filed?
+- [ ] OH boot verdict taken on the stock flow, lock screen as the
+      criterion?
+- [ ] A boot fix or revert booted on the stock flow before the push?
 
 ## 10. Build, images, and runtime infrastructure
 
@@ -1518,12 +1592,19 @@ Rules:
    reconciliation, not mechanical hunk splicing.
 7. New work happens in /home/william/rux-agents/<name>/ worktrees;
    the main tree is the integration point.
+8. A revert is a behavior change like any other: the tree that results
+   from it takes the build, the suite and the boot. A revert convicted
+   in one configuration is re-tested in the others before it is pushed
+   (4de46184a, 2026-12-11: it fixed the debug/trace configuration and
+   broke the stock flow).
 
 Review for:
 - [ ] One functional point per commit, each builds?
 - [ ] Push chained on build success? origin verified after?
 - [ ] Any scratch files added to the repo root?
 - [ ] Any -A staging or cross-session stash?
+- [ ] A revert verified as a change (boot of the resulting tree), not
+      only as the absence of the reverted code?
 
 ## 12. Language and documentation
 
@@ -1575,12 +1656,36 @@ Rules:
    are cleaned by the patrol.
 7. Quota-death protocol: no quota → run the full test daemon; quota
    back → aggregate status, stop the daemon, resume lanes.
+8. `grep -F` takes its pattern literally: the `[x]yz` self-exclusion
+   trick does not work with it. A gate script's
+   `ps | grep -F "[r]ootfs-suite.img"` matched nothing and the suite
+   step waited for its timeout (2026-12-12). Use plain `grep` for such
+   patterns.
+9. The unit-test guest halts but its QEMU does not exit;
+   `scripts/test/run.sh` reads the verdict from the log and relies on
+   `timeout`. A driver that raises `MAKETEST_TIMEOUT` ends the VM
+   itself, by the PID it started, once the log carries the verdict.
+10. A pattern matched against the command line of every process also
+   names the shell that carries it: `ps | grep qemu...irqstack/run`
+   killed the tool's own shell (2026-12-12, twice). Compare the
+   command name as a field (`ps -eo pid=,comm=,args=` with
+   `$2 ~ /^qemu-system/`), or keep the pattern out of the line being
+   matched.
+11. No heavy host I/O while a boot is taken: building a 1.2 GiB image
+   next to an OH boot cost the boot its machine-protocol greeting (the
+   driver's QMP read timed out) and the guest a minute of standstill
+   (2026-12-12). Rerun such a boot alone before reading anything into
+   it.
 
 Review for:
 - [ ] Any new waiter/pkill with a self-matching pattern?
 - [ ] Any host scratch left to accumulate in /tmp?
 - [ ] Background chains with cd-leak forms?
 - [ ] Commit messages with markup written inline instead of -F?
+- [ ] Any `-F` grep carrying a bracketed pattern? Any suite driver that
+      leaves its VM to a timeout?
+- [ ] Any process lookup whose pattern matches the shell running it?
+- [ ] Heavy host I/O during a boot that is being judged?
 
 ## 14. Maintenance protocol
 
