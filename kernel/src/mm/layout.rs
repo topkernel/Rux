@@ -125,18 +125,6 @@ pub fn effective_static_regions(
     };
     let config_size = crate::config::KERNEL_HEAP_SIZE;
     let slab_size = DEFAULT_SLAB_SIZE;
-    // Heap-window clamp trace (the OH 4G-heap bring-up, 2026-12-11):
-    // the config asked for 4 GiB and the base moved above the PCI hole,
-    // but the runtime heap still reported 976 MiB — one of these inputs
-    // is not what the config says. One cold-path line per boot.
-    crate::pr_info!(
-        "heap-window: config={:#x} phys_base={:#x} phys_size={:#x} heap_start={:#x} heap_region_end={:#x}",
-        config_size,
-        phys_base,
-        phys_size,
-        heap_start,
-        heap_region_end
-    );
 
     // Heap: cap at RAM end minus slab minus the minimum user zone...
     let headroom = phys_end

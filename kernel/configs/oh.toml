@@ -1,9 +1,0 @@
-# OH (OpenHarmony) lane overrides — the oh-con-boot.sh flow's -m 8G VM.
-# The page cache (c1024/c4096 classes) fills the default 1 GiB kernel
-# heap to free=0K during the service storm (ALLOCTHROW at devfs/init,
-# 2026-12-11): the service storm's file reads outpace the reclaim.
-# 4 GiB of kernel heap inside the 8 GiB VM buys the boot its full
-# service set; the reclaim watermark remains the proper long-term fix.
-[memory]
-physical_memory = 8192
-kernel_heap_size = 4096
