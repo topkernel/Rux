@@ -207,7 +207,7 @@ pub const USER_VIRT_BASE: usize = 0x0000_0000_1000_0000;
 pub const USER_VIRT_TOP: usize = 0x0000_0000_7fff_ffff;
 
 pub use allocator::init_heap;
-pub use buddy_allocator::init_heap_sized;
+pub use buddy_allocator::{init_heap_sized, init_heap_sized_at};
 pub use page_desc::{init_mem_map, page_desc, pfn_to_page, pfn_to_page_mut, page_to_pfn, pfn_valid, phys_valid};
 pub use slab::{
     is_slab_initialized, GUARD_ALLOC_COLLIDE, GUARD_REFUSED, init_slab, kfree, kmalloc, kzalloc,

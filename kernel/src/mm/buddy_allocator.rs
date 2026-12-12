@@ -443,6 +443,18 @@ impl BuddyAllocator {
     /// discipline as zone init. `size` is capped at `HEAP_SIZE` (the
     /// metadata array bound).
     pub fn init_sized(&self, size: usize) {
+        self.init_sized_at(HEAP_START, size);
+    }
+
+    /// init_sized with an explicit heap window base (linear-map VA).
+    ///
+    /// The small-RAM relocation (the -m 1G family) can move the heap off
+    /// the compile-time KERNEL_HEAP_PHYS window when the discovered memory
+    /// map has no usable region containing it; the effective base then
+    /// travels with the size from the early boot block (lib.rs
+    /// HEAP_BASE_EFF). Everything downstream reads heap_start/heap_end
+    /// through the atomics, so no other consumer changes.
+    pub fn init_sized_at(&self, base_va: usize, size: usize) {
         if self.initialized.load(Ordering::Acquire) != 0 {
             return;
         }
@@ -451,8 +463,8 @@ impl BuddyAllocator {
             let size = size.min(HEAP_SIZE);
             // Set magic number
             self.magic.store(0xDEADBEEF, Ordering::Release);
-            self.heap_start.store(HEAP_START, Ordering::Release);
-            self.heap_end.store(HEAP_START + size, Ordering::Release);
+            self.heap_start.store(base_va, Ordering::Release);
+            self.heap_end.store(base_va + size, Ordering::Release);
 
             // Initialize all free lists to empty
             for i in 0..=MAX_ORDER {
@@ -1289,6 +1301,12 @@ pub fn init_heap() {
 /// size from the discovered memory map.
 pub fn init_heap_sized(size: usize) {
     GLOBAL_ALLOCATOR.init_sized(size);
+}
+
+/// init_heap_sized with the effective window base (the small-RAM
+/// relocation — see BuddyAllocator::init_sized_at).
+pub fn init_heap_sized_at(base_va: usize, size: usize) {
+    GLOBAL_ALLOCATOR.init_sized_at(base_va, size);
 }
 
 /// Buddy allocator statistics

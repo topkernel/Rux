@@ -11,7 +11,7 @@
 // this module must stay Safe Rust.
 #![forbid(unsafe_code)]
 
-pub use crate::mm::buddy_allocator::{BuddyAllocator, init_heap, init_heap_sized, HEAP_ALLOCATOR};
+pub use crate::mm::buddy_allocator::{BuddyAllocator, init_heap, init_heap_sized, init_heap_sized_at, HEAP_ALLOCATOR};
 
 // The old BumpAllocator has been deprecated, but the type alias is kept to avoid breaking changes
 #[deprecated(note = "Use BuddyAllocator instead")]

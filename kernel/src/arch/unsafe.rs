@@ -10164,8 +10164,14 @@ pub mod x86_64 {
             // can still land inside — this catches the coarse corruption classes
             // (null, small ints, user pointers, text/data addresses, prefix-byte
             // flips).
-            const HEAP_LO: u64 = 0xffff_8880_4000_0000;
-            const HEAP_HI: u64 = HEAP_LO + crate::config::KERNEL_HEAP_SIZE as u64;
+            // The base is LIVE (crate::heap_window_screen_base): on a
+            // small-RAM machine the heap window relocates below the
+            // compile-time base, and a constant screen then rejects every
+            // heap stack top — silently keeping the previous task's rsp0,
+            // the very failure this screen exists to prevent. The width
+            // stays the configured cap.
+            let heap_lo = crate::heap_window_screen_base() as u64;
+            let heap_hi = heap_lo + crate::config::KERNEL_HEAP_SIZE as u64;
             // DFX (LTP chunk@700 hunt): a top==0 (no-kstack) switch-in silently
             // keeps the PREVIOUS task's rsp0 — if that task has exited and its
             // stack was freed, every later user entry on this CPU lands on
@@ -10178,7 +10184,7 @@ pub mod x86_64 {
                 putfrag_no_lock(b"\n");
                 return; // keep the previous rsp0
             }
-            if top != 0 && (top < HEAP_LO || top >= HEAP_HI || top & 0xF != 0) {
+                if top != 0 && (top < heap_lo || top >= heap_hi || top & 0xF != 0) {
                 // R87 (stale-rsp0 feeder, oh-launch round 10): the idle tasks run
                 // on the STATIC per-CPU boot stacks (smp::AP_BOOT_STACKS), whose
                 // tops legitimately fail the heap-range screen — this leg silently
@@ -10334,7 +10340,12 @@ pub mod x86_64 {
                     // idle switch-in (and, pre-R65, widened the on-prev-stack
                     // window of this very helper). Heap tasks only. (Range check:
                     // kernel-image addresses are numerically ABOVE the heap.)
-                    let is_static = !(0xffff_8880_4000_0000..0xffff_8880_4800_0000)
+                    // Base: the live heap window base (it relocates on
+                    // small-RAM machines). Width: 128MB — the screen's
+                    // historical width, narrower than the configured heap
+                    // (tasks allocated past it classify as static).
+                    let heap_lo = crate::heap_window_screen_base();
+                    let is_static = !(heap_lo..heap_lo + 0x0800_0000)
                         .contains(&(next.as_ptr() as usize));
                     // Resume-boundary guard (LTP chunk@700 panic hunt, KSO census
                     // 2026-11-02): a HEAP task with NO kernel stack (fields cleared

@@ -295,7 +295,11 @@ pub fn rust_main_tail() -> ! {
     // RAM-clamped static regions (see the early boot block): slab follows the
     // EFFECTIVE heap end and is skipped entirely when the machine had no room.
     let heap_size_eff = HEAP_SIZE_EFF.load(core::sync::atomic::Ordering::Acquire);
-    let slab_phys = KERNEL_HEAP_PHYS + heap_size_eff;
+    // The effective base: the compile-time window, or the small-RAM
+    // relocation target (see the early boot block). The slab follows the
+    // EFFECTIVE heap end.
+    let heap_base_eff = HEAP_BASE_EFF.load(core::sync::atomic::Ordering::Acquire);
+    let slab_phys = heap_base_eff + heap_size_eff;
     let slab_end_eff = HEAP_SLAB_END_EFF.load(core::sync::atomic::Ordering::Acquire);
     let slab_size_eff = slab_end_eff.saturating_sub(slab_phys);
     if slab_size_eff > 0 {
@@ -317,9 +321,14 @@ pub fn rust_main_tail() -> ! {
 
     print_status("mm", "buddy allocator order 0-12", true);
 
-    // Display heap size using config value
-    let heap_mb = crate::config::KERNEL_HEAP_SIZE / (1024 * 1024);
-    let heap_info = format!("heap region {}MB @ {:#x}", heap_mb, KERNEL_HEAP_PHYS);
+    // Display the EFFECTIVE heap window (the config cap, or the clamped/
+    // relocated window the allocator actually seeded — identical to the
+    // config on machines with room).
+    let heap_info = format!(
+        "heap region {}MB @ {:#x}",
+        heap_size_eff / (1024 * 1024),
+        heap_base_eff
+    );
     print_status("mm", &heap_info, true);
     print_status("mm", "slab allocator 4MB", true);
 
@@ -485,15 +494,19 @@ pub fn rust_main_tail() -> ! {
             // validation — a sum-based bound (holes excluded) rejected
             // the top-of-RAM pages the zone hands out first and every
             // exec died with ENOMEM (the r4/r5 bisect).
+            // The effective heap base (compile-time window, or the
+            // small-RAM relocation target — see the early boot block);
+            // layout must derive the SAME carve the allocator seeded.
+            let heap_base_eff = HEAP_BASE_EFF.load(core::sync::atomic::Ordering::Acquire);
             let layout = mm::layout::KernelMemoryLayout::init_from_memblock(
                 MEMORY_PHYS_BASE,
                 span_size,
                 KERNEL_PHYS_LOAD_ADDR,
-                KERNEL_HEAP_PHYS,
+                heap_base_eff,
                 // Contiguous-usable clamp for the heap+slab carve (holes
                 // are unmapped in the linear map — rs-egl r12/13/15);
                 // phys_size above stays the full PFN span on purpose.
-                mm::layout::heap_region_end(&memory_regions, KERNEL_HEAP_PHYS),
+                mm::layout::heap_region_end(&memory_regions, heap_base_eff),
             );
             mm::layout::kernel_layout_init(layout);
             // Boot-time cross-check: heap/slab ranges must be reserved in
@@ -1381,6 +1394,33 @@ static HEAP_SIZE_EFF: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(crate::config::KERNEL_HEAP_SIZE);
 static HEAP_SLAB_END_EFF: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(0);
+/// Effective heap window BASE (physical). The compile-time KERNEL_HEAP_PHYS
+/// by default; the small-RAM relocation target when the discovered memory
+/// map has no room for the static window (the -m 1G family: x86_64 q35
+/// usable RAM ends 0x3ffdc000, the window starts 0x40000000 — the clamp
+/// carved nothing, the heap never initialized, and the first post-heap
+/// allocation, the 4MB boot kstack, panicked with "heap 0K"). Consumed by
+/// the buddy init, the slab init, and the layout init below.
+static HEAP_BASE_EFF: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(KERNEL_HEAP_PHYS);
+
+/// Base VA the x86_64 switch-path address screens test against: the LIVE
+/// heap window base (the compile-time window, or the small-RAM relocation
+/// target — see the early boot block). The screens are update_rsp0's
+/// kernel-stack screen and the two heap-Task classifications on the
+/// switch-in / re-offer paths. A compile-time constant stops matching the
+/// moment the window relocates: update_rsp0 then rejects every heap stack
+/// top and leaves the previous task's rsp0 installed — the stale-rsp0
+/// family it exists to prevent. On other architectures the helper keeps
+/// the screens' historical constant, a range no kernel address there ever
+/// fell into, so those screens stay inert exactly as before.
+pub(crate) fn heap_window_screen_base() -> usize {
+    if cfg!(feature = "x86_64") {
+        HEAP_BASE_EFF.load(core::sync::atomic::Ordering::Relaxed) + arch::mm::VA_PA_OFFSET
+    } else {
+        0xffff_8880_4000_0000
+    }
+}
 
 #[cfg(feature = "riscv64")]
 // LAYOUT-8 (restored): the unsafe-collection campaign's contract wrappers
@@ -1647,11 +1687,107 @@ pub extern "C" fn rust_main_impl() -> ! {
         // unmapped hole DRAM; writes faulted at first-frame composition,
         // rs-egl r12/r13/r15). On hole-free machines (riscv64) the region
         // end equals the span end and this is a no-op.
-        let heap_region_end = mm::layout::heap_region_end(&memory_regions, KERNEL_HEAP_PHYS);
+        let mut heap_base = KERNEL_HEAP_PHYS;
+        let mut heap_region_end = mm::layout::heap_region_end(&memory_regions, heap_base);
+        // Small-RAM relocation (the -m 1G family): the compile-time heap
+        // window base can sit in NO usable region (x86_64 q35 -m 1G: usable
+        // RAM ends 0x3ffdc000, the window starts 0x40000000). The clamp then
+        // carves nothing, the heap never initializes, and the first
+        // post-heap allocation — the 4MB boot kstack — panics with
+        // "heap 0K" (stab-r10 2026-12-11). Pick a new base instead: walk
+        // the usable regions low to high, split each into the sub-ranges
+        // memblock has NOT reserved yet (kernel image + low memory, the
+        // initrd — its bytes are consumed long after the heap is live), and
+        // take the first 16MB-aligned base whose carve fits inside one
+        // free sub-range. The carve itself is still sized by the SAME
+        // effective_static_regions call, bounded by the sub-range end; the
+        // clamp stays the one sizing authority (memory_regions is
+        // usable-only on every arch, see regions_from_arch_boot /
+        // cmdline::parse_memory_regions).
+        // x86_64-only: it is the one arch whose fixed window base can fall
+        // outside RAM (1GB window vs a variable RAM end). riscv64/aarch64
+        // place the window a fixed 34MB into RAM, inside every supported
+        // machine, and kernel_image_phys_end is an x86_64 symbol.
+        #[cfg(feature = "x86_64")]
+        if heap_region_end == 0 {
+            // Mirror effective_static_regions' internal constants: a
+            // candidate is viable only if MIN_HEAP + slab + user zone fit.
+            const RELOC_ALIGN: usize = 16 * 1024 * 1024;
+            const RELOC_MIN_HEAP: usize = 32 * 1024 * 1024;
+            const RELOC_MIN_USER_ZONE: usize = 16 * 1024 * 1024;
+            let span_size = phys_end.saturating_sub(MEMORY_PHYS_BASE);
+            let min_total = RELOC_MIN_HEAP + mm::layout::DEFAULT_SLAB_SIZE + RELOC_MIN_USER_ZONE;
+            // The pstore carve [image end, +128K) is reserved only AFTER
+            // the heap below — start above it here.
+            let low_bound = ((arch::mm::mmu_init::kernel_image_phys_end() as usize)
+                + crate::debug::pstore::PSTORE_RAM_SIZE
+                + RELOC_ALIGN
+                - 1)
+                & !(RELOC_ALIGN - 1);
+            'relocate: for region in memory_regions.iter() {
+                let rend = region.base.saturating_add(region.size);
+                let mut free_start = region.base.max(low_bound);
+                // Skip the reserved ranges covering the start.
+                loop {
+                    let cover_end = mm::memblock::memblock()
+                        .reserved()
+                        .iter()
+                        .map(|r| (r.base, r.end()))
+                        // empty reserved ranges carry no progress
+                        .filter(|&(s, e)| s < e && s <= free_start && e > free_start)
+                        .map(|(_, e)| e)
+                        .max();
+                    match cover_end {
+                        Some(e) => free_start = e,
+                        None => break,
+                    }
+                }
+                while free_start < rend {
+                    // The next reserved range inside this region ends the
+                    // free sub-range.
+                    let blocker = mm::memblock::memblock()
+                        .reserved()
+                        .iter()
+                        .map(|r| (r.base, r.end()))
+                        .filter(|&(s, e)| s < e && s >= free_start && s < rend)
+                        .min_by_key(|&(s, _)| s);
+                    let free_end = blocker.map_or(rend, |(s, _)| s);
+                    let base = (free_start + RELOC_ALIGN - 1) & !(RELOC_ALIGN - 1);
+                    if base.saturating_add(min_total) <= free_end {
+                        let eff_try = mm::layout::effective_static_regions(
+                            MEMORY_PHYS_BASE,
+                            span_size,
+                            base,
+                            free_end,
+                        );
+                        if eff_try.heap_size >= RELOC_MIN_HEAP {
+                            pr_err!(
+                                "boot: heap window {:#x} outside RAM — relocated to {:#x} (heap {}MB)",
+                                KERNEL_HEAP_PHYS, base, eff_try.heap_size >> 20
+                            );
+                            heap_base = base;
+                            heap_region_end = free_end;
+                            break 'relocate;
+                        }
+                    }
+                    match blocker {
+                        Some((_, e)) => free_start = e,
+                        None => break,
+                    }
+                }
+            }
+            if heap_region_end == 0 {
+                panic!(
+                    "x86_64: no free memory fits the kernel heap window — the static base {:#x} is outside usable RAM and no usable region has {}MB free above the kernel image",
+                    KERNEL_HEAP_PHYS, min_total >> 20
+                );
+            }
+        }
+        HEAP_BASE_EFF.store(heap_base, core::sync::atomic::Ordering::Release);
         let eff = mm::layout::effective_static_regions(
             MEMORY_PHYS_BASE,
             phys_end.saturating_sub(MEMORY_PHYS_BASE),
-            KERNEL_HEAP_PHYS,
+            heap_base,
             heap_region_end,
         );
         let heap_start = eff.heap_start;
@@ -1776,7 +1912,10 @@ pub extern "C" fn rust_main_impl() -> ! {
     // Now linear mapping is available, phys_to_virt() works for all physical memory
     // Initialize heap allocator (window clamped to discovered RAM — the
     // buddy must never cover DRAM past the memory map).
-    mm::init_heap_sized(HEAP_SIZE_EFF.load(core::sync::atomic::Ordering::Acquire));
+    mm::init_heap_sized_at(
+        HEAP_BASE_EFF.load(core::sync::atomic::Ordering::Acquire) + arch::mm::VA_PA_OFFSET,
+        HEAP_SIZE_EFF.load(core::sync::atomic::Ordering::Acquire),
+    );
 
     // pstore-lite: with the linear map up, look for the previous boot's
     // record in the reserved region (a guest reset does not clear

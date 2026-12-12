@@ -7271,8 +7271,12 @@ pub fn abort_next_release_orphans(cpu: usize, next: *mut Task) {
             // R85/R87 adjudication free it.
             {
                 let top = next_t.get_kernel_stack().map_or(0, |p| p as usize);
-                let is_static = !(0xffff_8880_4000_0000..0xffff_8880_4800_0000)
-                    .contains(&(next as usize));
+                // Base: the live heap window base (it relocates on small-RAM
+                // machines). Width: 128MB — the screen's historical width,
+                // narrower than the configured heap (tasks allocated past it
+                // classify as static).
+                let heap_lo = crate::heap_window_screen_base();
+                let is_static = !(heap_lo..heap_lo + 0x0800_0000).contains(&(next as usize));
                 if (!is_static && top == 0) || next_t.state().is_dead() {
                     return;
                 }
