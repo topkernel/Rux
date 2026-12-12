@@ -347,6 +347,7 @@ pub mod fair_timeline;
 pub mod file_open;
 #[cfg(feature = "unit-test")]
 pub mod dcache;
+pub mod dentry_reclaim;
 #[cfg(feature = "unit-test")]
 pub mod icache;
 #[cfg(feature = "unit-test")]
@@ -811,6 +812,8 @@ pub fn run_all_tests() {
 
     test_group_start("icache");
     icache::test_icache();
+
+    dentry_reclaim::test_dentry_reclaim();
 
     test_group_start("fstat");
     fstat::test_fstat();

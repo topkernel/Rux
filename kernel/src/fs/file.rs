@@ -500,6 +500,9 @@ impl File {
 
     /// Set dentry
     pub fn set_dentry(&self, dentry: Arc<Dentry>) {
+        // (reclaim) The description holds the dentry from now on: the
+        // dentry reclaim pass lets it go one round after the close.
+        dentry.mark_referenced();
         crate::fs::edges::cell_assign(&self.dentry, Some(dentry));
     }
 
@@ -1031,6 +1034,17 @@ impl Drop for File {
             // close_fd already committed this close; ops.close was installed
             // at open time and never mutated afterwards.
             self.close();
+        }
+        // (reclaim) The description's inode reference goes now. This may
+        // be the inode's last holder outside the inode cache (a file
+        // unlinked while it was open): let go of it and let the entry
+        // leave the cache. The reference is taken out of the cell and
+        // dropped here because the cache can only see it once it is gone.
+        let key = crate::fs::edges::cell_ref_mut(&self.inode)
+            .take()
+            .map(|inode| (inode.ino, inode.fs_id));
+        if let Some((ino, fs_id)) = key {
+            crate::fs::inode::icache_release(ino, fs_id);
         }
     }
 }

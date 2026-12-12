@@ -119,6 +119,11 @@ impl FsStruct {
     /// (mount-crossing) path string and the dentry it was built from.
     /// `dentry` None falls back to string-only.
     pub fn set_cwd_with_dentry(&self, path: &[u8], dentry: Option<Arc<Dentry>>) {
+        // (reclaim) The task holds this dentry: the dentry reclaim pass
+        // lets it go one round after the task moves elsewhere.
+        if let Some(ref d) = dentry {
+            d.mark_referenced();
+        }
         *self.cwd_dentry.write() = dentry;
         *self.cwd.write() = alloc::vec::Vec::from(path);
     }
@@ -174,6 +179,11 @@ impl FsStruct {
     /// to detect a cwd outside the jail) alongside the prefix string
     /// that path_lookup interprets absolute paths against.
     pub fn set_root_with_dentry(&self, path: &[u8], dentry: Option<Arc<Dentry>>) {
+        // (reclaim) The task holds this dentry: the dentry reclaim pass
+        // lets it go one round after the task moves elsewhere.
+        if let Some(ref d) = dentry {
+            d.mark_referenced();
+        }
         *self.root_dentry.write() = dentry;
         *self.root.write() = alloc::vec::Vec::from(path);
     }

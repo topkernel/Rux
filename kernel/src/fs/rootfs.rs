@@ -1244,6 +1244,10 @@ pub fn init_rootfs() -> Result<(), i32> {
     for dir in &["/tmp", "/proc", "/dev", "/etc", "/root"] {
         let _ = rootfs.mkdir(dir);
     }
+    // (reclaim) The dentry parks' capacity is taken once, while memory is
+    // plentiful: the dentry reclaim pass parks what it removes and must
+    // not allocate (fs/dentry.rs, `dentry_retire_reserve`).
+    crate::fs::dentry::dentry_retire_reserve(1024);
 
     Ok(())
 }

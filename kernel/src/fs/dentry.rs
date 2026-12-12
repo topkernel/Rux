@@ -191,6 +191,506 @@ static DENTRY_RET_INODE: Spinlock<Vec<Arc<Inode>>> = Spinlock::new(Vec::new());
 /// defers the retired drop to the next writer.
 pub static DENTRY_DRAIN_DEFERS: AtomicUsize = AtomicUsize::new(0);
 
+// ============================================================================
+// (reclaim) Dentries nobody uses can go (the reference's dentry LRU and
+// its shrinker, fs/dcache.c d_lru_add / shrink_dentry_list / __dentry_kill)
+// ============================================================================
+//
+// Until 2026-12-12 a dentry stayed in its parent's child map for the life
+// of the boot: the map holds the child and the child holds its parent, so
+// nothing in the tree could ever be released, and the inode cache (an
+// entry leaves only when nothing else holds the inode) grew with it. A
+// walk over a large tree filled the kernel heap: on the stock OH image
+// init's recursive restorecon walk held 113,626 inodes and the boot died
+// of `ALLOCTHROW ... free=0K`.
+//
+// The reference keeps a dentry whose reference count reached zero on the
+// superblock's LRU and kills it under memory pressure (unhash, unlist
+// from the parent, release the inode). Its refcount is explicit (dget /
+// dput); here a `Dentry` is a plain Arc whose users never announce their
+// last release, so "nobody uses it" is read from the count instead:
+//
+//   unused  <=>  strong count == 1 (the parent's map) + 1 (the pass's own)
+//
+// and only a LEAF may go (an empty child map): a dentry that is in use
+// holds its parent, so every ancestor of an open file, a root or a
+// working directory has a child and is never a leaf. The order of the
+// list is the insertion order; `referenced` gives a dentry a second round
+// after a user took it, as DCACHE_REFERENCED does.
+//
+// The removal is the one every unlink does (`remove_child`): the map's
+// Arc is parked for a reader-quiescent drain, so a walk that loaded the
+// dentry's pointer under its claim still finds it alive (the reader-bank
+// protocol above). A walk that adopts the dentry after the removal holds
+// a detached dentry whose name, parent and inode are intact until it
+// drops it.
+
+/// (reclaim) Dentry objects alive.
+pub static DENTRY_LIVE: AtomicUsize = AtomicUsize::new(0);
+
+/// (reclaim) Dentries the reclaim pass removed from their parent's map.
+static DENTRY_RECLAIMED: AtomicU64 = AtomicU64::new(0);
+
+/// (reclaim) Every dentry a parent's child map took, oldest first. The
+/// entries are weak: a dentry that died for another reason (unlink,
+/// rename, displacement) leaves an empty slot that the pass drops.
+type ReclaimList = ChunkQueue<alloc::sync::Weak<Dentry>, DENTRY_RECLAIM_CHUNK>;
+static DENTRY_RECLAIM_LIST: Spinlock<ReclaimList> = Spinlock::new(ChunkQueue::new());
+
+/// Entries of one chunk of the reclaim list: 16 KiB, the largest block
+/// the list ever asks the heap for.
+pub(crate) const DENTRY_RECLAIM_CHUNK: usize = 2048;
+
+/// A queue in fixed chunks. The first version of the reclaim list was
+/// one array that doubled: with 261,120 entries it asked for one
+/// contiguous 4 MiB block and the walk that filled it died on that
+/// allocation with 58 MiB free in blocks of at most 16 KiB
+/// (2026-12-12). A chunk at a time needs no large block, and with one
+/// empty chunk kept aside a queue whose pops and pushes balance takes
+/// no memory at all.
+///
+/// `free()` is the number of pushes the queue takes as it is. A push
+/// that finds no room (`missing`) leaves the queue's lock, adds what was
+/// missing and looks again: nothing is allocated under the lock, and no
+/// count bridges the two steps. The first version counted the caller
+/// before the lock and dropped the count after its push; a count left
+/// behind by a task that died in between made the list reserve forever.
+pub(crate) struct ChunkQueue<S, const N: usize> {
+    /// Chunks holding entries or being filled, the oldest first.
+    chunks: alloc::vec::Vec<alloc::boxed::Box<[Option<S>]>>,
+    /// The slot the next pop takes, in the first chunk.
+    head: usize,
+    /// The slot the next push fills, in the last chunk.
+    tail: usize,
+    /// An empty chunk for the next push.
+    spare: Option<alloc::boxed::Box<[Option<S>]>>,
+}
+
+impl<S, const N: usize> ChunkQueue<S, N> {
+    pub(crate) const fn new() -> Self {
+        ChunkQueue { chunks: alloc::vec::Vec::new(), head: 0, tail: 0, spare: None }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        match self.chunks.last() {
+            None => 0,
+            Some(_) => (self.chunks.len() - 1) * N + self.tail - self.head,
+        }
+    }
+
+    /// Room the chunk list has now (what a new chunk list should top).
+    pub(crate) fn capacity_hint(&self) -> usize {
+        self.chunks.capacity()
+    }
+
+    /// Pushes the queue takes without more memory.
+    pub(crate) fn free(&self) -> usize {
+        let in_last = if self.chunks.is_empty() { 0 } else { N - self.tail };
+        let spare = if self.spare.is_some() && self.chunks.len() < self.chunks.capacity() {
+            N
+        } else {
+            0
+        };
+        in_last + spare
+    }
+
+    /// (a chunk, room for one more chunk in the chunk list): what a
+    /// queue with no free slot lacks. Either part alone leaves room for
+    /// N pushes once added: a new queue lacks both.
+    pub(crate) fn missing(&self) -> (bool, bool) {
+        (self.spare.is_none(), self.chunks.len() >= self.chunks.capacity())
+    }
+
+    /// Add what `missing` named. What another caller added in between is
+    /// dropped here, under the lock: a free, not an allocation.
+    pub(crate) fn grow(
+        &mut self,
+        chunk: Option<alloc::boxed::Box<[Option<S>]>>,
+        list: Option<alloc::vec::Vec<alloc::boxed::Box<[Option<S>]>>>,
+    ) {
+        if let Some(chunk) = chunk {
+            if self.spare.is_none() {
+                self.spare = Some(chunk);
+            }
+        }
+        if let Some(mut list) = list {
+            if list.capacity() > self.chunks.len() && self.chunks.len() >= self.chunks.capacity() {
+                list.append(&mut self.chunks);
+                self.chunks = list;
+            }
+        }
+    }
+
+    /// The oldest entry.
+    pub(crate) fn front(&self) -> Option<&S> {
+        self.chunks.first()?.get(self.head)?.as_ref()
+    }
+
+    pub(crate) fn pop_front(&mut self) -> Option<S> {
+        let head = &mut self.head;
+        let first = self.chunks.first_mut()?;
+        let item = first.get_mut(*head)?.take()?;
+        *head += 1;
+        if *head == N {
+            *head = 0;
+            let empty = self.chunks.remove(0);
+            if self.spare.is_none() {
+                self.spare = Some(empty);
+            }
+        }
+        Some(item)
+    }
+
+    /// Push onto a queue with room for it (`free()` counted this push).
+    pub(crate) fn push_back(&mut self, item: S) {
+        if self.chunks.last().is_none_or(|_| self.tail == N) {
+            let chunk = self.spare.take().expect("the reclaim list has no room: reserve it first");
+            self.chunks.push(chunk);
+            self.tail = 0;
+        }
+        let last = self.chunks.last_mut().expect("just pushed");
+        last[self.tail] = Some(item);
+        self.tail += 1;
+    }
+}
+
+/// (reclaim) Inode keys noted since the last processing: the inodes whose
+/// last holder outside the inode cache may have gone (a dentry died, or
+/// an inode left a dentry's slot). Notes are made under the drain's
+/// locks, where an inode's destructor must not run; the next processing
+/// point tries them. Trying a key is harmless when the inode is still
+/// held, so a lost note only delays the release. One slot per note,
+/// taken in batches of 32: nothing here allocates or uses the stack for
+/// more than a batch.
+const INODE_RELEASE_SLOTS: usize = 1024;
+const INODE_RELEASE_BATCH: usize = 32;
+static INODE_RELEASE_NOTES: Spinlock<[Option<(u64, u64)>; INODE_RELEASE_SLOTS]> =
+    Spinlock::new([None; INODE_RELEASE_SLOTS]);
+/// Notes made so far (the write cursor).
+static INODE_RELEASE_NEXT: AtomicUsize = AtomicUsize::new(0);
+/// Notes taken so far (the read cursor).
+static INODE_RELEASE_TAKEN: AtomicUsize = AtomicUsize::new(0);
+
+/// (reclaim) Note an inode whose last holder may have gone. Never
+/// allocates; when the ring is full the oldest note is overwritten.
+pub(crate) fn dentry_note_inode_release(ino: u64, fs_id: u64) {
+    let i = INODE_RELEASE_NEXT.fetch_add(1, Ordering::Relaxed) % INODE_RELEASE_SLOTS;
+    INODE_RELEASE_NOTES.lock()[i] = Some((ino, fs_id));
+}
+
+/// (reclaim) Try the noted inodes: each leaves the inode cache when
+/// nothing holds it and it has no dirty page (`icache_release`). Runs
+/// outside the drain's locks. Returns the number of notes tried.
+pub fn dentry_process_inode_releases() -> usize {
+    let mut tried = 0usize;
+    loop {
+        let made = INODE_RELEASE_NEXT.load(Ordering::Relaxed);
+        let taken = INODE_RELEASE_TAKEN.load(Ordering::Relaxed);
+        if taken >= made {
+            break;
+        }
+        let take = (made - taken).min(INODE_RELEASE_BATCH);
+        let mut batch = [(0u64, 0u64); INODE_RELEASE_BATCH];
+        let mut n = 0;
+        {
+            let notes = INODE_RELEASE_NOTES.lock();
+            for k in 0..take {
+                if let Some(key) = notes[(taken + k) % INODE_RELEASE_SLOTS] {
+                    batch[n] = key;
+                    n += 1;
+                }
+            }
+        }
+        INODE_RELEASE_TAKEN.fetch_max(taken + take, Ordering::Relaxed);
+        for (ino, fs_id) in &batch[..n] {
+            crate::fs::inode::icache_release(*ino, *fs_id);
+        }
+        tried += n;
+    }
+    tried
+}
+
+/// (reclaim) Put a weak entry at the end of the list. The list's
+/// storage is added outside its lock: an allocation that failed under
+/// the lock would end this task holding it. The room test and the push
+/// are one critical section, so the push never allocates.
+fn dentry_reclaim_push(weak: alloc::sync::Weak<Dentry>) {
+    loop {
+        let (need_chunk, need_list, list_room) = {
+            let mut list = DENTRY_RECLAIM_LIST.lock();
+            if list.free() >= 1 {
+                list.push_back(weak);
+                return;
+            }
+            let (chunk, more) = list.missing();
+            (chunk, more, list.capacity_hint())
+        };
+        let chunk = need_chunk.then(|| {
+            alloc::vec::Vec::from_iter((0..DENTRY_RECLAIM_CHUNK).map(|_| None)).into_boxed_slice()
+        });
+        let more =
+            need_list.then(|| alloc::vec::Vec::with_capacity(list_room.saturating_mul(2) + 8));
+        DENTRY_RECLAIM_LIST.lock().grow(chunk, more);
+    }
+}
+
+/// (reclaim) Put a dentry on the reclaim list. Called at every insertion
+/// into a parent's child map. The head of the list is checked for a dead
+/// entry so that create-then-delete churn does not grow the list.
+fn dentry_reclaim_add(d: &Arc<Dentry>) {
+    {
+        let mut list = DENTRY_RECLAIM_LIST.lock();
+        while let Some(front) = list.front() {
+            if front.strong_count() == 0 {
+                list.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+    dentry_reclaim_push(Arc::downgrade(d));
+}
+
+/// (reclaim) The dentry shrinker's two ids for mm_shrink_slab_start /
+/// mm_shrink_slab_end: the address standing in for the reference's
+/// struct shrinker, and the pass function (the reference's
+/// shrinker->scan_objects).
+pub fn dentry_shrinker_ids() -> (u64, u64) {
+    (
+        core::ptr::addr_of!(DENTRY_RECLAIMED) as u64,
+        shrink_unused_dentries as usize as u64,
+    )
+}
+
+/// (reclaim) Dentry objects alive.
+pub fn dentry_live_count() -> usize {
+    DENTRY_LIVE.load(Ordering::Relaxed)
+}
+
+/// (reclaim) Dentries the reclaim pass removed so far.
+pub fn dentry_reclaimed_count() -> u64 {
+    DENTRY_RECLAIMED.load(Ordering::Relaxed)
+}
+
+/// (reclaim) Entries on the reclaim list (alive or not).
+pub fn dentry_reclaim_list_len() -> usize {
+    DENTRY_RECLAIM_LIST.lock().len()
+}
+
+/// (reclaim) Whether the dentry park has room for one more Arc without
+/// allocating (the pass parks the Arc it takes out of a child map).
+fn dentry_park_has_room() -> bool {
+    let v = DENTRY_RET_DENTRY.lock_irqsave();
+    v.len() < v.capacity()
+}
+
+/// (reclaim) The retired lists' capacity, taken once when memory is
+/// plentiful: the reclaim pass must not allocate, and the parks it uses
+/// grow only up to this.
+pub fn dentry_retire_reserve(slots: usize) {
+    park_reserve(&DENTRY_RET_DENTRY, slots);
+    park_reserve(&DENTRY_RET_INODE, slots);
+    park_reserve(&DENTRY_RET_MEMO, 64);
+    DENTRY_RETIRE_READY.store(true, Ordering::Release);
+}
+
+/// Capacity for `slots` entries of one park, taken only when missing.
+fn park_reserve<T>(park: &Spinlock<Vec<T>>, slots: usize) {
+    let mut v = park.lock_irqsave();
+    if v.capacity() < slots {
+        let need = slots - v.len();
+        v.reserve(need);
+    }
+}
+
+/// (reclaim) Set once the parks have their capacity.
+static DENTRY_RETIRE_READY: AtomicBool = AtomicBool::new(false);
+
+/// (reclaim) Whether the reclaim pass can run: the parks are sized. A
+/// caller that cannot afford an allocation (the allocator's own reclaim
+/// path) checks this first.
+pub fn dentry_reclaim_ready() -> bool {
+    DENTRY_RETIRE_READY.load(Ordering::Acquire)
+}
+
+/// (reclaim) What became of one dentry in the reclaim pass.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum ReclaimVerdict {
+    /// Removed from its parent's child map.
+    Removed,
+    /// A mount sits on it.
+    MountPoint,
+    /// A root: no parent.
+    NoParent,
+    /// Something else holds it.
+    InUse,
+    /// It has children, which must go first.
+    HasChildren,
+    /// The parent's filesystem cannot look the name up again.
+    NoLookup,
+    /// A user took it since the last round: one more round.
+    Referenced,
+    /// The dentry park is full (the pass would have to allocate).
+    NoParkRoom,
+    /// Not the entry its parent's map holds under its name any more.
+    NotInMap,
+    /// Its name is not a valid UTF-8 string of at most 255 bytes.
+    BadName,
+}
+
+impl ReclaimVerdict {
+    const COUNT: usize = ReclaimVerdict::BadName as usize + 1;
+}
+
+/// (reclaim) How many dentries the pass sent to each verdict (the
+/// census of the allocation-failure line): a pass that frees nothing
+/// says here why.
+static DENTRY_RECLAIM_VERDICTS: [AtomicU64; ReclaimVerdict::COUNT] =
+    [const { AtomicU64::new(0) }; ReclaimVerdict::COUNT];
+
+/// (reclaim) The verdict counts of every pass so far, in the order of
+/// `ReclaimVerdict` (Removed first).
+pub fn dentry_reclaim_verdicts() -> [u64; ReclaimVerdict::COUNT] {
+    let mut out = [0u64; ReclaimVerdict::COUNT];
+    for (o, v) in out.iter_mut().zip(DENTRY_RECLAIM_VERDICTS.iter()) {
+        *o = v.load(Ordering::Relaxed);
+    }
+    out
+}
+
+/// (reclaim) Remove one dentry from its parent's child map when nothing
+/// uses it, and say why it stayed when it did.
+pub fn try_reclaim(d: &Arc<Dentry>) -> ReclaimVerdict {
+    use ReclaimVerdict::*;
+    // A mount sits on it: it stays (the walk follows the mount here).
+    if d.has_mount() {
+        return MountPoint;
+    }
+    // Roots (a filesystem's root has no parent) and mount roots stay.
+    let Some(parent) = d.parent.lock().clone() else {
+        return NoParent;
+    };
+    // Only a leaf: a dentry with children keeps them reachable.
+    if !d.children.lock().is_empty() {
+        return HasChildren;
+    }
+    // Held by something other than the parent's map and this Arc: one
+    // holder besides the map when the caller is not on the list's
+    // behalf (the pass's own Arc is the second).
+    let own = 1usize;
+    if Arc::strong_count(d) > 1 + own {
+        return InUse;
+    }
+    // The parent's filesystem must be able to look the name up again
+    // (the walk's miss arm calls exactly these two).
+    let Some(dir_inode) = parent.get_inode_fast() else {
+        return NoLookup;
+    };
+    match dir_inode.ops.as_ref() {
+        Some(ops) if ops.lookup.is_some() && ops.iget.is_some() => {}
+        _ => return NoLookup,
+    }
+    // Used since the last round: one more (DCACHE_REFERENCED).
+    if d.referenced.load(Ordering::Relaxed) {
+        d.referenced.store(false, Ordering::Relaxed);
+        return Referenced;
+    }
+    // The Arc taken out of the map has to be parked without allocating.
+    if !dentry_park_has_room() {
+        return NoParkRoom;
+    }
+    // The name, copied into a stack buffer before any lock is taken: the
+    // map's lock and the name's lock are never held together.
+    let mut buf = [0u8; 256];
+    let len = {
+        let name = d.name.lock();
+        let bytes = name.as_bytes();
+        if bytes.len() > buf.len() {
+            return BadName;
+        }
+        buf[..bytes.len()].copy_from_slice(bytes);
+        bytes.len()
+    };
+    let Ok(key) = core::str::from_utf8(&buf[..len]) else {
+        return BadName;
+    };
+    let old = {
+        let mut map = parent.children.lock();
+        let Some(entry) = map.get(key) else {
+            return NotInMap;
+        };
+        if !Arc::ptr_eq(entry, d) {
+            return NotInMap;
+        }
+        // Taken by a user since the first count above.
+        if Arc::strong_count(d) > 1 + own {
+            return InUse;
+        }
+        let Some((_, old)) = map.remove_entry(key) else {
+            return NotInMap;
+        };
+        if d.is_negative() {
+            let was = parent.neg_count.fetch_sub(1, Ordering::AcqRel);
+            if was == 0 {
+                parent.neg_count.store(0, Ordering::Release);
+            }
+        }
+        old
+    };
+    parent.children_ver.fetch_add(1, Ordering::Release);
+    // The rest is `remove_child`'s: park the Arc, reclaim it once no
+    // reader can hold its pointer. The dentry's inode slot is untouched:
+    // the inode goes with the object, as it does in the reference
+    // (dentry_unlink_inode runs in __dentry_kill, at the last release).
+    retire_dentry_arc(old);
+    dentry_drain_if_quiescent(true);
+    DENTRY_RECLAIMED.fetch_add(1, Ordering::Relaxed);
+    Removed
+}
+
+/// (reclaim) Walk the reclaim list until `want` dentries are removed
+/// or `max_visit` entries were looked at; a dentry that stays goes to
+/// the end of the list. Returns (removed, visited). The list is in
+/// creation order and holds everything, what is in use included, so a
+/// pass gets to the unused entries only after it is past the part that
+/// has been in use since the boot (a task's root and directory, open
+/// files). The pass takes no memory: a dentry that stays is put back
+/// at the end of the list through the room-checked push.
+pub fn shrink_unused_dentries(want: usize, max_visit: usize) -> (usize, usize) {
+    let mut removed = 0usize;
+    let mut visited = 0usize;
+    while removed < want && visited < max_visit {
+        let d = {
+            let mut list = DENTRY_RECLAIM_LIST.lock();
+            match list.pop_front() {
+                Some(weak) => match weak.upgrade() {
+                    Some(d) => d,
+                    None => continue,
+                },
+                None => break,
+            }
+        };
+        visited += 1;
+        let mut verdict = try_reclaim(&d);
+        DENTRY_RECLAIM_VERDICTS[verdict as usize].fetch_add(1, Ordering::Relaxed);
+        if verdict == ReclaimVerdict::NoParkRoom {
+            // A drain that had to wait for a reader left the park full:
+            // try that drain here, where waiting is allowed, then once
+            // more.
+            dentry_drain_if_quiescent(true);
+            verdict = try_reclaim(&d);
+            DENTRY_RECLAIM_VERDICTS[verdict as usize].fetch_add(1, Ordering::Relaxed);
+        }
+        if verdict == ReclaimVerdict::Removed {
+            removed += 1;
+        } else {
+            dentry_reclaim_push(Arc::downgrade(&d));
+        }
+    }
+    (removed, visited)
+}
+
 /// Walk-scoped reader claim. `acquire()` bumps this CPU's bank (SeqCst —
 /// the claim is globally visible before any subsequent pointer load
 /// executes); Drop decrements it (Release). The value is Copy-able
@@ -308,17 +808,79 @@ pub fn dentry_drain_if_quiescent(parked: bool) {
         }
         core::hint::spin_loop();
     }
+    // The parks stay in their buffers: the entries pop out one by one,
+    // at most as many as were parked when this drain began (what a
+    // concurrent writer parks after that is left for the next drain).
+    // `mem::take` used to move the whole Vec out and drop it with the
+    // entries, so every drain left a park of capacity 0 and the next
+    // park push allocated again, under the park's spinlock with
+    // interrupts off (2026-12-12, seen in the unit tests: two parks of
+    // capacity 0 right after a reserve of 1024).
     {
         let _slow = DENTRY_SLOW_READ.lock_irqsave();
-        let taken_d = core::mem::take(&mut *DENTRY_RET_DENTRY.lock_irqsave());
-        let taken_i = core::mem::take(&mut *DENTRY_RET_INODE.lock_irqsave());
-        let taken_m = core::mem::take(&mut *DENTRY_RET_MEMO.lock_irqsave());
         // Drops run inside the slow-lock scope: any cascade (a dentry's
         // child map / inode slot releasing further Arcs) cannot race a
         // banked reader, which by the scan above cannot exist now.
-        drop(taken_d);
-        drop(taken_i);
-        drop(taken_m);
+        let n = DENTRY_RET_DENTRY.lock_irqsave().len();
+        for _ in 0..n {
+            if let Some(dentry) = DENTRY_RET_DENTRY.lock_irqsave().pop() {
+                drop(dentry);
+            }
+        }
+        let n = DENTRY_RET_INODE.lock_irqsave().len();
+        for _ in 0..n {
+            let inode = DENTRY_RET_INODE.lock_irqsave().pop();
+            if let Some(inode) = inode {
+                // (reclaim) An inode whose only holder besides the cache
+                // was this slot can leave the cache once this Arc is
+                // gone: note it first (the note ring never allocates;
+                // `Drop for Dentry` does the same for the inodes that go
+                // with a dentry).
+                if Arc::strong_count(&inode) == 2 {
+                    dentry_note_inode_release(inode.ino, inode.fs_id);
+                }
+                drop(inode);
+            }
+        }
+        let n = DENTRY_RET_MEMO.lock_irqsave().len();
+        for _ in 0..n {
+            if let Some(memo) = DENTRY_RET_MEMO.lock_irqsave().pop() {
+                drop(memo);
+            }
+        }
+    }
+    // (reclaim) Outside the drain's locks and interrupt state: try the
+    // noted inodes (an inode's destructor may run here, in task context).
+    dentry_process_inode_releases();
+}
+
+/// (reclaim) Drains that gave up waiting for a reader, so far.
+pub fn dentry_drain_defers() -> u64 {
+    DENTRY_DRAIN_DEFERS.load(Ordering::Relaxed) as u64
+}
+
+/// (reclaim) Whether a park holds anything.
+pub fn dentry_parked() -> bool {
+    !DENTRY_RET_DENTRY.lock_irqsave().is_empty()
+        || !DENTRY_RET_INODE.lock_irqsave().is_empty()
+        || !DENTRY_RET_MEMO.lock_irqsave().is_empty()
+}
+
+/// (reclaim) Drop everything parked, waiting for the readers that hold
+/// the banks: a walk keeps its claim for microseconds, a preempted one
+/// until it runs again, and this caller yields so it does. Returns
+/// false when a park is still not empty after `max_ns`. Task context.
+pub fn dentry_drain_all(max_ns: u64) -> bool {
+    let start = crate::drivers::timer::monotonic_ns_since_boot();
+    loop {
+        dentry_drain_if_quiescent(true);
+        if !dentry_parked() {
+            return true;
+        }
+        if crate::drivers::timer::monotonic_ns_since_boot().saturating_sub(start) >= max_ns {
+            return false;
+        }
+        crate::sched::yield_cpu();
     }
 }
 
@@ -553,11 +1115,32 @@ pub struct Dentry {
     /// directly (the claim blocks the drain; see the reader-bank
     /// protocol comment).
     inode_ptr: AtomicPtr<Inode>,
+    /// (reclaim) Set when something took this dentry for longer than a
+    /// walk: an open file, a task's root or working directory. A
+    /// reclaim pass that finds the dentry unused clears the bit and
+    /// leaves it one more round on the reclaim list (the reference's
+    /// DCACHE_REFERENCED).
+    referenced: AtomicBool,
+}
+
+impl Drop for Dentry {
+    fn drop(&mut self) {
+        DENTRY_LIVE.fetch_sub(1, Ordering::Relaxed);
+        // (reclaim) The inode slot's reference goes with the object. When
+        // the inode cache is its only other holder, the inode can leave
+        // the cache now: note the key for the next processing point
+        // (`dentry_process_inode_releases`); this runs under the drain's
+        // locks, where the inode's destructor must not run.
+        if let Some(inode) = self.inode.lock().as_ref() {
+            dentry_note_inode_release(inode.ino, inode.fs_id);
+        }
+    }
 }
 
 impl Dentry {
     /// Create new dentry
     pub fn new(name: String) -> Self {
+        DENTRY_LIVE.fetch_add(1, Ordering::Relaxed);
         Self {
             name: Spinlock::new(name),
             parent: Spinlock::new(None),
@@ -578,7 +1161,14 @@ impl Dentry {
             big_memo: core::cell::UnsafeCell::new(None),
             big_memo_ptr: AtomicPtr::new(core::ptr::null_mut()),
             inode_ptr: AtomicPtr::new(core::ptr::null_mut()),
+            referenced: AtomicBool::new(false),
         }
+    }
+
+    /// (reclaim) A user took this dentry (an open file, a root or a
+    /// working directory): the next reclaim pass lets it go once.
+    pub fn mark_referenced(&self) {
+        self.referenced.store(true, Ordering::Relaxed);
     }
 
     /// (negative-lookup memo) The generation this negative child was
@@ -642,6 +1232,7 @@ impl Dentry {
         d.set_parent(self.clone());
         d.negative.store(true, Ordering::Release);
         d.neg_gen.store(parent_gen, Ordering::Release);
+        dentry_reclaim_add(&d);
         guard.insert(alloc::string::String::from(name), d);
         // (stat-2x lane) negative children count toward the big-table
         // threshold — their lookups should ride the tier-2 memo too.
@@ -1097,6 +1688,7 @@ impl Dentry {
                 }
             }
         }
+        dentry_reclaim_add(&child);
         let old = {
             let mut guard = self.children.lock();
             // (stat-2x lane) grow the secondary memo when the directory

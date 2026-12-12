@@ -83,6 +83,29 @@ pub fn test_icache() {
         test_fail("icache release: the same inode leaves once nobody holds it", "still cached");
     }
 
+    // Test 2c: the inode of a dentry leaves with the dentry (the note
+    // the dentry's destructor makes, tried by the next processing point)
+    let mut di = inode::Inode::new(1_600_000, inode::InodeMode::new(inode::InodeMode::S_IFREG));
+    di.fs_id = 4;
+    let di = Arc::new(di);
+    inode::icache_add(di.clone());
+    {
+        let d = Arc::new(crate::fs::dentry::Dentry::new(alloc::string::String::from("gone")));
+        d.set_inode(di.clone());
+    }
+    // The dentry is gone; this test's own reference is the inode's last
+    // holder outside the cache.
+    let early = inode::icache_lookup(1_600_000, 4).is_none();
+    drop(di);
+    crate::fs::dentry::dentry_process_inode_releases();
+    match (early, inode::icache_lookup(1_600_000, 4)) {
+        (true, _) => test_fail("icache release: the inode leaves with its dentry",
+            "the inode left the cache while it was held"),
+        (false, None) => test_pass("icache release: the inode leaves with its dentry"),
+        (false, Some(_)) => test_fail("icache release: the inode leaves with its dentry",
+            "still cached after the dentry died and the notes were tried"),
+    }
+
     // Test 3: Cache statistics
     let (hits, misses, evictions, hit_rate) = inode::icache_stats_detailed();
     test_pass(&format!("cache stats (hits={}, misses={})", hits, misses));

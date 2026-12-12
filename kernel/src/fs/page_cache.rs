@@ -2072,6 +2072,11 @@ impl PageCache {
                         flushed_targets.push((fs_id, ino));
                     }
                 }
+                // (reclaim) The pages are clean now and this engine's
+                // reference is gone: an inode nothing else holds (a file
+                // unlinked while it had dirty pages) leaves the inode
+                // cache here. Nothing happens while a file still holds it.
+                crate::fs::inode::icache_release(ino, fs_id);
             }
             if guarded {
                 WRITEBACK_GUARD.store(false, Ordering::Release);
@@ -3452,6 +3457,9 @@ impl PageCache {
                 if let Some(inode) = crate::fs::ext4::resolve_writeback_inode(fs_id, ino) {
                     crate::fs::ext4::file::ext4_flush_dirty_inode(&inode, 0, u64::MAX);
                 }
+                // (reclaim) Clean now, and the engine's reference is gone
+                // (see flush_all_dirty).
+                crate::fs::inode::icache_release(ino, fs_id);
                 // The pages this flush cleaned are THIS inode's — evict
                 // them directly instead of hoping the LRU tail reaches
                 // them past the rest of the balloon.
@@ -3593,6 +3601,9 @@ impl PageCache {
                         last.min(first + WB_WINDOW - 1),
                     );
                 }
+                // (reclaim) Clean now, and the engine's reference is gone
+                // (see flush_all_dirty).
+                crate::fs::inode::icache_release(ino, fs_id);
             }
             WRITEBACK_GUARD.store(false, Ordering::Release);
             // Loop: the clean pass at the top of the next round evicts
