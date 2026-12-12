@@ -498,6 +498,11 @@ mod imp {
     static ARENA_EVICT_FIFO: Spinlock<alloc::collections::VecDeque<RcuPtr>> =
         Spinlock::new(alloc::collections::VecDeque::new());
     static REAPER_WAKE: AtomicBool = AtomicBool::new(false);
+    /// The reaper sleeps behind a timer armed for the due jiffy of the
+    /// oldest queued entry. A release queued meanwhile is younger than
+    /// that entry, so it needs no wake: the drain that the timer starts
+    /// re-arms for the next entry.
+    static REAPER_TIMED: AtomicBool = AtomicBool::new(false);
     static REAPER_TASK: crate::safety::slot::OnceSlot<usize> =
         crate::safety::slot::OnceSlot::new();
 
@@ -562,6 +567,9 @@ mod imp {
         if REAPER_WAKE.swap(true, Ordering::AcqRel) {
             return; // already flagged
         }
+        if REAPER_TIMED.load(Ordering::Acquire) {
+            return; // the armed timer runs the drain
+        }
         if let Some(&addr) = REAPER_TASK.get() {
             crate::process::task::Task::wake_up(addr as *mut crate::process::task::Task);
         }
@@ -620,17 +628,52 @@ mod imp {
                 drop(unsafe { alloc::boxed::Box::from_raw(rc) });
             }
 
-            // Sleep unless the queue refilled (the ksoftirqd pattern:
-            // set INTERRUPTIBLE, re-check, schedule).
-            if !ARENA_EVICT_FIFO.lock_irqsave().is_empty() {
-                continue;
+            // Sleep unless an entry is due (the ksoftirqd pattern: set
+            // INTERRUPTIBLE, re-check, schedule). Entries that are queued
+            // but not old enough get a timer for the due jiffy of the
+            // oldest one, and the thread sleeps until then. It used to
+            // `continue` on any non-empty queue, which spun on the FIFO
+            // lock until the entries aged: one CPU for as long as threads
+            // kept exiting (most of an OH boot, measured 0.5-1 CPU).
+            let age = (crate::config::KERNEL_HZ as u64) / 2;
+            let front_due = {
+                let fifo = ARENA_EVICT_FIFO.lock_irqsave();
+                fifo.front().map(|p| {
+                    let due = unsafe { (*p.0).stamp }.wrapping_add(age);
+                    (due, crate::drivers::timer::get_jiffies().wrapping_sub(due) < (1 << 63))
+                })
+            };
+            let mut timer = 0u64; // 0 = not armed
+            match front_due {
+                // Reached through the PTE-busy requeue above: retry.
+                Some((_, true)) => continue,
+                Some((due, false)) => {
+                    timer = crate::timer::add_timer_wakeup(due, crate::sched::get_current_pid());
+                    if timer == 0 {
+                        continue; // no timer available: keep polling
+                    }
+                    REAPER_TIMED.store(true, Ordering::Release);
+                }
+                None => {}
             }
             if let Some(current) = crate::sched::current() {
                 current.set_state(crate::process::task::TaskState::new(
                     crate::process::task::TaskState::INTERRUPTIBLE,
                 ));
             }
-            if !ARENA_EVICT_FIFO.lock_irqsave().is_empty() {
+            let due_now = {
+                let fifo = ARENA_EVICT_FIFO.lock_irqsave();
+                fifo.front().is_some_and(|p| {
+                    crate::drivers::timer::get_jiffies()
+                        .wrapping_sub(unsafe { (*p.0).stamp }.wrapping_add(age))
+                        < (1 << 63)
+                })
+            };
+            if due_now {
+                if timer != 0 {
+                    REAPER_TIMED.store(false, Ordering::Release);
+                    crate::timer::del_timer(timer);
+                }
                 if let Some(current) = crate::sched::current() {
                     current.set_state(crate::process::task::TaskState::new(
                         crate::process::task::TaskState::RUNNING,
@@ -640,6 +683,10 @@ mod imp {
                 continue;
             }
             crate::sched::schedule();
+            if timer != 0 {
+                REAPER_TIMED.store(false, Ordering::Release);
+                crate::timer::del_timer(timer);
+            }
         }
         0
     }
