@@ -6,10 +6,11 @@
 //!
 //! Storage model: the name → value map lives on the VFS `Inode`
 //! (`Inode.xattrs`), so all filesystems that share VFS inodes get xattrs
-//! for free. Values are in-memory only:
-//! - ext4 does NOT persist them — after icache eviction of the inode (or
-//!   reboot) the attributes are gone (documented limitation; an on-disk
-//!   xattr block in the ext4 inode is future work).
+//! for free. ext4 fills the map from the disk when an inode becomes a
+//! VFS inode (fs/ext4/xattr.rs). Values a task sets are in-memory only:
+//! - ext4 does not persist them — after icache eviction of the inode (or
+//!   reboot) the attributes are gone (documented limitation; the write
+//!   side of the on-disk attribute places is future work).
 //! - rootfs/tmpfs/devfs/procfs inodes are memory-resident, so xattrs on
 //!   them survive as long as the inode does.
 //!
@@ -19,8 +20,8 @@
 //! - `security.*`    — requires CAP_SETFCAP for `security.capability`
 //!                     (commoncap), CAP_SYS_ADMIN for the rest (a real
 //!                     LSM would own these; we only store them)
-//! - `system.*`      — read-only namespace → EPERM on set, ENODATA on get
-//!                     unless present (we never store any)
+//! - `system.*`      — the two access lists of POSIX and nothing else
+//!                     (fs/posix_acl.rs says who may set them)
 //! - anything else without a `<ns>.` shape → EINVAL; unknown namespace →
 //!   EOPNOTSUPP (Linux returns EOPNOTSUPP when no handler matches).
 
@@ -30,8 +31,35 @@
 
 use alloc::vec::Vec;
 
+use core::sync::atomic::Ordering::Relaxed;
+
 use crate::errno;
-use crate::fs::inode::Inode;
+use crate::fs::inode::{setattr_attr, Inode, InodeMode};
+use crate::fs::posix_acl::{self, Entry};
+
+/// The parsed access list of an inode.
+type List = alloc::sync::Arc<[Entry]>;
+
+/// The credentials of the calling task, or those of the kernel.
+fn caller() -> crate::process::task::Cred {
+    if let Some(task) = crate::sched::current() {
+        task.cred().clone()
+    } else {
+        crate::process::task::Cred::new_init()
+    }
+}
+
+/// Whether a name is one of the two access lists.
+fn is_acl(name: &[u8]) -> bool {
+    name == posix_acl::XATTR_ACCESS || name == posix_acl::XATTR_DEFAULT
+}
+
+/// Whether the calling task is the owner of the inode, or holds a
+/// capability for it (`inode_owner_or_capable`, `privileged_wrt_inode_uidgid`).
+fn owner_or_capable(inode: &Inode, cap: u32) -> bool {
+    let cred = caller();
+    cred.fsuid == inode.uid.load(Relaxed) || crate::security::has_capability(&cred, cap)
+}
 
 /// XATTR_NAME_SELINUX (UAPI): the LSM label attribute.
 const XATTR_NAME_SELINUX: &[u8] = b"security.selinux";
@@ -126,29 +154,15 @@ fn may_set(name: &[u8]) -> Result<(), errno::Errno> {
                 Err(errno::Errno::OperationNotPermitted)
             }
         }
-        // system.* (POSIX ACLs). Linux: setxattr("system.posix_acl_access")
-        // is a REAL operation — the ACL is validated, stored, and the file
-        // mode derived from the base entries; permission is
-        // inode-owner-or-CAP_FOWNER (posix_acl_xattr_set on the handler,
-        // gated by inode_owner_or_capable). systemd's credentials helper
-        // (sd-mkdcreds) sets a base ACL on every credential file it
-        // prepares, and a blanket EPERM here killed each service start
-        // with 243/CREDENTIALS ("Failed to set up credentials: Protocol
-        // error" — safe_fork maps the helper's exit 1 to EPROTO), the
-        // ub2404 serial-getty restart loop. Accept for owner/CAP_FOWNER;
-        // the value is stored like any xattr (no ACL enforcement yet).
+        // The two access lists of POSIX are the only names of the
+        // namespace (`xattr_permission` leaves them alone, and the
+        // filesystem knows no other). Who may set a list is decided
+        // where the inode is known: `set_acl`.
         b"system" => {
-            let cred = if let Some(task) = crate::sched::current() {
-                task.cred().clone()
-            } else {
-                crate::process::task::Cred::new_init()
-            };
-            if cred.euid == 0
-                || crate::security::has_capability(&cred, crate::security::CAP_FOWNER)
-            {
+            if is_acl(name) {
                 Ok(())
             } else {
-                Err(errno::Errno::OperationNotPermitted)
+                Err(errno::Errno::OperationNotSupported)
             }
         }
         _ => Err(errno::Errno::OperationNotSupported), // unknown namespace: no handler
@@ -198,6 +212,12 @@ pub fn set(inode: &Inode, name: &[u8], value: &[u8], flags: i32) -> Result<(), e
         }
     }
 
+    // An access list goes its own way (`vfs_set_acl`): the flags of
+    // setxattr play no part in it.
+    if is_acl(name) {
+        return set_acl(inode, name, Some(value));
+    }
+
     // user.* requires write permission on the target (Linux
     // xattr_permission MAY_WRITE gate for the user namespace).
     if name.starts_with(b"user.") {
@@ -206,23 +226,245 @@ pub fn set(inode: &Inode, name: &[u8], value: &[u8], flags: i32) -> Result<(), e
         }
     }
 
+    {
+        // XATTR_CREATE fails when the name is there, XATTR_REPLACE when
+        // it is not.
+        let guard = inode.xattrs.lock();
+        let present = guard.as_ref().map(|m| m.contains_key(name)).unwrap_or(false);
+        if flags & XATTR_CREATE != 0 && present {
+            return Err(errno::Errno::FileExists);
+        }
+        if flags & XATTR_REPLACE != 0 && !present {
+            return Err(errno::Errno::NoData);
+        }
+    }
+    put(inode, name, Some(value));
+    Ok(())
+}
+
+/// Put an attribute into the map of the inode, or take it out. The
+/// parsed access list of the inode follows when the attribute is it.
+fn put(inode: &Inode, name: &[u8], value: Option<&[u8]>) {
     let mut guard = inode.xattrs.lock();
-    if flags & XATTR_CREATE != 0 {
-        if let Some(map) = guard.as_ref() {
-            if map.contains_key(name) {
-                return Err(errno::Errno::FileExists);
+    match value {
+        Some(v) => {
+            guard
+                .get_or_insert_with(alloc::collections::BTreeMap::new)
+                .insert(name.to_vec(), v.to_vec());
+        }
+        None => {
+            if let Some(map) = guard.as_mut() {
+                map.remove(name);
+                // Drop the empty map so untouched inodes never pay the
+                // locked BTreeMap allocation.
+                if map.is_empty() {
+                    *guard = None;
+                }
             }
         }
     }
-    if guard.is_none() {
-        *guard = Some(alloc::collections::BTreeMap::new());
+    if name == posix_acl::XATTR_ACCESS {
+        let list = parse_access(value);
+        inode.has_acl.store(list.is_some(), Relaxed);
+        *inode.acl_access.lock() = list;
     }
-    let map = guard.as_mut().unwrap();
-    if flags & XATTR_REPLACE != 0 && !map.contains_key(name) {
-        return Err(errno::Errno::NoData);
+}
+
+/// The parsed access list of a value in the form of the attribute:
+/// nothing for a value without an entry or for one that does not read.
+fn parse_access(value: Option<&[u8]>) -> Option<List> {
+    value
+        .and_then(|v| posix_acl::from_xattr(v).ok())
+        .filter(|l| !l.is_empty())
+        .map(alloc::sync::Arc::from)
+}
+
+/// Set or remove one of the two access lists (`set_posix_acl`,
+/// `ext4_set_acl` and `posix_acl_update_mode` of the reference). A list
+/// without an entry removes it. A list that says no more than the bits
+/// of the mode is not kept: the bits of the mode are.
+fn set_acl(inode: &Inode, name: &[u8], value: Option<&[u8]>) -> Result<(), errno::Errno> {
+    let is_default = name == posix_acl::XATTR_DEFAULT;
+    // A file that is not a directory takes no default list. To remove
+    // one from it is nothing.
+    if is_default && !inode.mode.is_directory() {
+        return match value {
+            Some(_) => Err(errno::Errno::PermissionDenied),
+            None => Ok(()),
+        };
     }
-    map.insert(name.to_vec(), value.to_vec());
+    // `may_write_xattr`: an immutable or append-only inode takes no change.
+    {
+        const FS_IMMUTABLE_FL: u32 = 0x0000_0010;
+        const FS_APPEND_FL: u32 = 0x0000_0020;
+        if inode.ioc_flags.load(Relaxed) & (FS_IMMUTABLE_FL | FS_APPEND_FL) != 0 {
+            return Err(errno::Errno::OperationNotPermitted);
+        }
+    }
+    if !owner_or_capable(inode, crate::security::CAP_FOWNER) {
+        return Err(errno::Errno::OperationNotPermitted);
+    }
+    let list = match value {
+        Some(raw) => {
+            let list = posix_acl::from_xattr(raw)?;
+            if !list.is_empty() {
+                posix_acl::valid(&list)?;
+            }
+            list
+        }
+        None => alloc::vec::Vec::new(),
+    };
+    let mut keep = !list.is_empty();
+    let mut mode = inode.mode.bits();
+    if !is_default && keep {
+        keep = posix_acl::equiv_mode(&list, &mut mode)?;
+        // posix_acl_update_mode: the setgid bit goes when the caller is
+        // not in the group of the inode and holds no CAP_FSETID.
+        let cred = caller();
+        let gid = inode.gid.load(Relaxed);
+        if cred.fsgid != gid && !cred.groups.contains(&gid)
+            && !crate::security::has_capability(&cred, crate::security::CAP_FSETID)
+        {
+            mode &= !0o2000;
+        }
+    }
+    // A list that says no more than the bits of the mode is taken away;
+    // to take away one that is not there is nothing (`ext4_set_acl`).
+    // The list first, then the bits of the mode.
+    let stored = posix_acl::to_xattr(&list);
+    put(inode, name, if keep { Some(&stored) } else { None });
+    if !is_default && mode != inode.mode.bits() {
+        let rc = inode.op_setattr(setattr_attr::ATTR_MODE, (mode & 0o7777) as u64, 0);
+        if rc != 0 {
+            return Err(errno::Errno::from_neg_i32(rc));
+        }
+    }
     Ok(())
+}
+
+/// The parsed access list of the inode when it has one, read from its
+/// attribute the first time (`get_inode_acl`).
+pub fn access_list(inode: &Inode) -> Option<List> {
+    if !inode.has_acl.load(Relaxed) {
+        return None;
+    }
+    if let Some(list) = inode.acl_access.lock().clone() {
+        return Some(list);
+    }
+    // The map is read without the lock of the list held: `put` takes
+    // the lock of the map first and then the one of the list.
+    let value = inode.xattrs.lock().as_ref().and_then(|m| m.get(posix_acl::XATTR_ACCESS).cloned());
+    let list = parse_access(value.as_deref());
+    *inode.acl_access.lock() = list.clone();
+    list
+}
+
+/// Read the access list of an inode from the attributes a filesystem
+/// put into its map when it made the inode (`ext4_iget` and the cache of
+/// the reference).
+pub fn load(inode: &Inode) {
+    let value = inode.xattrs.lock().as_ref().and_then(|m| m.get(posix_acl::XATTR_ACCESS).cloned());
+    if value.is_none() {
+        return;
+    }
+    let list = parse_access(value.as_deref());
+    inode.has_acl.store(list.is_some(), Relaxed);
+    *inode.acl_access.lock() = list;
+}
+
+/// The access list after a change of the mode (`posix_acl_chmod`):
+/// the owner, the rest and the mask take the bits of the new mode.
+pub fn acl_chmod(inode: &Inode, mode: u32) {
+    let Some(mut list) = access_list(inode) else { return };
+    let list = alloc::sync::Arc::make_mut(&mut list);
+    if posix_acl::chmod_masq(list, mode & 0o7777).is_err() {
+        return;
+    }
+    put(inode, posix_acl::XATTR_ACCESS, Some(&posix_acl::to_xattr(list)));
+}
+
+/// The default access list of a directory when it has one.
+pub fn default_list(inode: &Inode) -> Option<List> {
+    let value = inode.xattrs.lock().as_ref().and_then(|m| m.get(posix_acl::XATTR_DEFAULT).cloned());
+    parse_access(value.as_deref())
+}
+
+/// The umask of a task for an entry it creates in `dir`
+/// (`mode_strip_umask`): none when the directory has a default list,
+/// which narrows the mode instead (`acl_create`).
+pub fn umask_for(dir: &Inode, umask: u32) -> u32 {
+    if default_list(dir).is_some() {
+        0
+    } else {
+        umask
+    }
+}
+
+/// The umask of a task for an entry it creates under `path`, whose
+/// directory is not looked up yet.
+pub fn umask_for_path(path: &str, umask: u32) -> u32 {
+    if let Ok((parent, _)) = crate::fs::vfs::path_parent_and_name(path) {
+        if let Ok(found) = crate::fs::vfs::path_lookup(&parent, 0) {
+            if let Some(dir) = &found.inode {
+                return umask_for(dir, umask);
+            }
+        }
+    }
+    umask
+}
+
+/// The lists a new inode takes from its directory (`posix_acl_create`).
+#[derive(Default)]
+pub struct Inherited {
+    /// The access list of the new inode, when it says more than the
+    /// bits of its mode.
+    pub access: Option<List>,
+    /// The default list, for a directory only.
+    pub default: Option<List>,
+}
+
+impl Inherited {
+    pub fn is_empty(&self) -> bool {
+        self.access.is_none() && self.default.is_none()
+    }
+}
+
+/// What an inode created in `dir` with `mode` takes from it
+/// (`posix_acl_create` and `posix_acl_create_masq`): a directory without
+/// a default list hands nothing, and the umask of the task narrows the
+/// mode where it is asked for. With a default list the umask plays no
+/// part: the bits of the mode and the owner, the group and the rest of
+/// the list are narrowed to each other, `mode` becomes what is left, and
+/// the list is kept as the access list of the new inode only when it
+/// still names another user or another group, or has a mask. A
+/// directory takes the default list as it is. A link takes nothing.
+pub fn acl_create(dir: &Inode, mode: &mut u32) -> Result<Inherited, errno::Errno> {
+    let mut inherited = Inherited::default();
+    let kind = *mode & InodeMode::S_IFMT;
+    if kind == InodeMode::S_IFLNK {
+        return Ok(inherited);
+    }
+    let Some(default) = default_list(dir) else {
+        return Ok(inherited);
+    };
+    let mut access: alloc::vec::Vec<Entry> = default.to_vec();
+    if posix_acl::create_masq(&mut access, mode)? {
+        inherited.access = Some(alloc::sync::Arc::from(access));
+    }
+    if kind == InodeMode::S_IFDIR {
+        inherited.default = Some(default);
+    }
+    Ok(inherited)
+}
+
+/// Give a new inode the lists its directory handed it (`ext4_init_acl`).
+pub fn acl_apply(inode: &Inode, inherited: &Inherited) {
+    if let Some(list) = &inherited.default {
+        put(inode, posix_acl::XATTR_DEFAULT, Some(&posix_acl::to_xattr(list)));
+    }
+    if let Some(list) = &inherited.access {
+        put(inode, posix_acl::XATTR_ACCESS, Some(&posix_acl::to_xattr(list)));
+    }
 }
 
 /// getxattr core. `out` is the user buffer length (`size == 0` means "query
@@ -230,16 +472,14 @@ pub fn set(inode: &Inode, name: &[u8], value: &[u8], flags: i32) -> Result<(), e
 pub fn get(inode: &Inode, name: &[u8], out: Option<&mut [u8]>) -> Result<usize, errno::Errno> {
     check_name(name)?;
 
-    // Read gate (minimal): trusted.* readable only with CAP_SYS_ADMIN.
-    if name.starts_with(b"trusted.") {
-        let cred = if let Some(task) = crate::sched::current() {
-            task.cred().clone()
-        } else {
-            crate::process::task::Cred::new_init()
-        };
-        if !crate::security::has_capability(&cred, crate::security::CAP_SYS_ADMIN) {
-            return Err(errno::Errno::PermissionDenied);
-        }
+    // trusted.* is read only with CAP_SYS_ADMIN; to the others it is
+    // not there (`xattr_permission` answers ENODATA).
+    if name.starts_with(b"trusted.") && !crate::security::has_capability(&caller(), crate::security::CAP_SYS_ADMIN) {
+        return Err(errno::Errno::NoData);
+    }
+    // A link has no access list (`vfs_get_acl`).
+    if is_acl(name) && inode.mode.is_symlink() {
+        return Err(errno::Errno::OperationNotSupported);
     }
 
     let guard = inode.xattrs.lock();
@@ -280,7 +520,11 @@ pub fn list(inode: &Inode, out: Option<&mut [u8]>) -> Result<usize, errno::Errno
         }
     };
 
-    let total: usize = empty_map.keys().map(|k| k.len() + 1).sum();
+    // trusted.* is listed only with CAP_SYS_ADMIN.
+    let listed = |k: &&Vec<u8>| {
+        !k.starts_with(b"trusted.") || crate::security::has_capability(&caller(), crate::security::CAP_SYS_ADMIN)
+    };
+    let total: usize = empty_map.keys().filter(listed).map(|k| k.len() + 1).sum();
     if total > XATTR_LIST_MAX {
         return Err(errno::Errno::ArgumentListTooLong);
     }
@@ -291,7 +535,7 @@ pub fn list(inode: &Inode, out: Option<&mut [u8]>) -> Result<usize, errno::Errno
                 return Err(errno::Errno::ResultTooLarge);
             }
             let mut off = 0;
-            for k in empty_map.keys() {
+            for k in empty_map.keys().filter(listed) {
                 buf[off..off + k.len()].copy_from_slice(k);
                 buf[off + k.len()] = 0;
                 off += k.len() + 1;
@@ -305,6 +549,11 @@ pub fn list(inode: &Inode, out: Option<&mut [u8]>) -> Result<usize, errno::Errno
 pub fn remove(inode: &Inode, name: &[u8]) -> Result<(), errno::Errno> {
     check_name(name)?;
     may_set(name)?; // same permission gate as set (Linux uses __vfs_setxattr path)
+
+    // An access list goes its own way (`vfs_remove_acl`).
+    if is_acl(name) {
+        return set_acl(inode, name, None);
+    }
 
     let mut guard = inode.xattrs.lock();
     match guard.as_mut().and_then(|m| m.remove(name)) {
