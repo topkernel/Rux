@@ -20,13 +20,19 @@ Environment:
   RUX_APPEND     extra kernel cmdline (e.g. "dfx=schedtrace")
 
 Usage: serialclean-boot.py <log-path> [extra-append-args...]
+
+Exit status: 0 when the kernel came up, the shell answered the commands
+and the log carries no panic; 1 otherwise.
 """
 import os
+import re
 import subprocess
 import sys
 import time
 
-WORKTREE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+from ruxroot import repo_root
+
+WORKTREE = repo_root(__file__)
 KERNEL = os.environ.get(
     "RUX_KERNEL",
     os.path.join(WORKTREE, "target/riscv64gc-unknown-none-elf/debug/rux"),
@@ -46,6 +52,42 @@ ROOTFS = os.environ.get("RUX_ROOTFS") or _default_rootfs()
 
 # Shell commands fed to the booted mrsh, one per interval.
 SCRIPT = [b"ls /proc\n", b"cat /proc/loadavg\n", b"sync\n"]
+
+PANIC_MARKS = (b"panicked at", b"Kernel panic", b"end Kernel panic")
+# The shell's prompt carries colours: root:/# arrives as
+# ESC[1;32mroot ESC[0m: ESC[1;34m/ ESC[0m#. Every text check reads the
+# log without them.
+ANSI = re.compile(rb"\x1b\[[0-9;]*m")
+
+
+def plain(data):
+    return ANSI.sub(b"", data)
+
+
+def verdict(log_path):
+    """(passed, reason): the kernel banner, the shell prompt after each
+    command, the /proc listing and the loadavg line are in the log, and
+    no panic mark is. A log the guest never wrote (QEMU failed to start)
+    fails here instead of passing because the script reached its end."""
+    try:
+        with open(log_path, "rb") as f:
+            data = plain(f.read())
+    except OSError as e:
+        return False, f"log unreadable: {e}"
+    for mark in PANIC_MARKS:
+        if mark in data:
+            return False, mark.decode() + " in the log"
+    if b"POSIX Compatible" not in data:
+        return False, "no kernel banner in the log"
+    # The shared rootfs's shell prints a prompt (root:/# ) and no banner:
+    # one prompt for the start and one after each of the three commands.
+    if data.count(b"root:/#") < 4:
+        return False, "the shell prompt does not follow the three commands"
+    if b"loadavg" not in data or b"meminfo" not in data:
+        return False, "no listing of /proc in the log"
+    if not re.search(rb"\d+\.\d+ \d+\.\d+ \d+\.\d+ \d+/\d+ \d+", data):
+        return False, "no loadavg output in the log"
+    return True, ""
 
 
 def main():
@@ -89,10 +131,10 @@ def main():
                 break
             try:
                 with open(log_path, "rb") as f:
-                    data = f.read()
+                    data = plain(f.read())
             except OSError:
                 data = b""
-            if b"mrsh" in data[-600:] and b"POSIX shell" in data:
+            if b"root:/#" in data[-600:]:
                 break
             time.sleep(2)
         time.sleep(8)
@@ -110,8 +152,10 @@ def main():
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait()
-    print("log written to", log_path, flush=True)
+    ok, why = verdict(log_path)
+    print(f"log written to {log_path} ({'PASS' if ok else 'FAIL: ' + why})", flush=True)
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
