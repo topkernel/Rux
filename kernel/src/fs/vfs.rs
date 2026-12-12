@@ -4349,6 +4349,11 @@ pub fn vfs_unlink(pathname: &str) -> Result<(), i32> {
 
     // Call unlink through inode_operations (INV-VFSOPS-1 dispatcher;
     // unsupported errno is EROFS, the original fn-None branch).
+    // Room on the deferred-deletion queue before anything changes on
+    // disk. An inode whose last link goes away is queued by its
+    // destructor, wherever the last reference lets go (the dentry
+    // reclaim pass included), which must not allocate there.
+    crate::fs::ext4::reap_queue_reserve();
     let result = ops.call_unlink(
         parent_inode.as_ref(),
         name.as_bytes(),
@@ -4361,10 +4366,25 @@ pub fn vfs_unlink(pathname: &str) -> Result<(), i32> {
         // it — IN_DELETE on the parent (named); IN_DELETE_SELF on
         // the inode itself only when the last link went away.
         let target_inode = target_vpath.as_ref().and_then(|vp| vp.inode.clone());
-        let last_link = target_inode
+        // The in-memory link count follows the disk one; the count on
+        // the disk after the unlink decides. The other filesystems (and
+        // a disk that could not be read) still report the pre-unlink
+        // count, where the last link made it 1.
+        let disk_nlink = target_inode
             .as_ref()
-            .map(|i| inode_nlink(i) <= 1)
-            .unwrap_or(true);
+            .and_then(|ti| crate::fs::ext4::link_count_dropped(ti));
+        let last_link = match (target_inode.as_ref(), disk_nlink) {
+            (_, Some(n)) => n == 0,
+            (Some(i), None) => inode_nlink(i) <= 1,
+            (None, _) => true,
+        };
+        if last_link {
+            // The inode is being deleted: its destructor queues the
+            // freeing of its number and blocks (ext4_destroy_inode).
+            if let Some(ti) = target_inode.as_ref() {
+                ti.mark_dying();
+            }
+        }
 
         // Invalidate icache entry for the removed inode
         if let Some((ino, fs_id)) = target_ino_and_fs_id {

@@ -35,7 +35,7 @@ pub fn test_icache() {
         test_fail("icache remove", "still exists");
     }
 
-    // Test 2: LRU eviction policy
+    // Test 2: an entry leaves at its release, not when another arrives
     inode::icache_flush();
     for i in 0..100 {
         let mut inode = inode::Inode::new(i + 1000, inode::InodeMode::new(inode::InodeMode::S_IFREG));
@@ -43,7 +43,45 @@ pub fn test_icache() {
         inode::icache_add(Arc::new(inode));
     }
     let (count, size) = inode::icache_stats();
-    test_pass(&format!("LRU eviction ({}/{})", count, size));
+    let mut left = true;
+    for i in 0..100 {
+        inode::icache_release(i + 1000, 1);
+        if inode::icache_lookup(i + 1000, 1).is_some() {
+            left = false;
+        }
+    }
+    let (after, _) = inode::icache_stats();
+    match (count == 100, left, after) {
+        (true, true, 0) => test_pass(&format!(
+            "icache release: 100 unreferenced entries stay until released and all leave ({}/{})",
+            count, size)),
+        (false, _, _) => test_fail("icache release: entries stay until released",
+            &format!("{} of 100 entries after the arrivals", count)),
+        (_, false, _) => test_fail("icache release: entries leave at the release",
+            "an entry is still in the cache after its release"),
+        (_, _, n) => test_fail("icache release: entries leave at the release",
+            &format!("{} entries left after 100 releases", n)),
+    }
+
+    // Test 2b: a held inode is not released by a release attempt
+    let mut held_b = inode::Inode::new(1_500_000, inode::InodeMode::new(inode::InodeMode::S_IFREG));
+    held_b.fs_id = 3;
+    let held_b = Arc::new(held_b);
+    inode::icache_add(held_b.clone());
+    inode::icache_release(1_500_000, 3);
+    let still = inode::icache_lookup(1_500_000, 3).is_some_and(|f| Arc::ptr_eq(&f, &held_b));
+    if still {
+        test_pass("icache release: a held inode stays");
+    } else {
+        test_fail("icache release: a held inode stays", "it left the cache while held");
+    }
+    drop(held_b);
+    inode::icache_release(1_500_000, 3);
+    if inode::icache_lookup(1_500_000, 3).is_none() {
+        test_pass("icache release: the same inode leaves once nobody holds it");
+    } else {
+        test_fail("icache release: the same inode leaves once nobody holds it", "still cached");
+    }
 
     // Test 3: Cache statistics
     let (hits, misses, evictions, hit_rate) = inode::icache_stats_detailed();
@@ -91,9 +129,10 @@ pub fn test_icache() {
     }
     inode::icache_flush();
 
-    // Test 7: a held inode is not dropped when other inodes arrive at
-    // its bucket (INV-ICACHE-IDENTITY). More arrivals than buckets: every
-    // bucket sees collisions.
+    // Test 7: a held inode keeps its identity when other inodes arrive
+    // at its bucket (INV-ICACHE-IDENTITY). More arrivals than buckets:
+    // every bucket sees collisions. The arrivals stay too (nothing is
+    // evicted to make room); they leave at their release.
     let mut held = inode::Inode::new(7_000_001, inode::InodeMode::new(inode::InodeMode::S_IFREG));
     held.fs_id = 7;
     let held = Arc::new(held);
@@ -110,6 +149,29 @@ pub fn test_icache() {
         }
         Some(_) => test_fail("held inode keeps its identity under pressure", "a second object"),
         None => test_fail("held inode keeps its identity under pressure", "dropped from the cache"),
+    }
+
+    drop(held);
+    inode::icache_flush();
+
+    // Test 8: the arrivals of test 7 all leave when they are released.
+    let arrivals = inode::icache_capacity() + 64;
+    for i in 0..arrivals {
+        let mut inode = inode::Inode::new(8_000_000 + i as u64, inode::InodeMode::new(
+            inode::InodeMode::S_IFREG,
+        ));
+        inode.fs_id = 8;
+        inode::icache_add(Arc::new(inode));
+    }
+    for i in 0..arrivals {
+        inode::icache_release(8_000_000 + i as u64, 8);
+    }
+    let (left, _) = inode::icache_stats();
+    if left == 0 {
+        test_pass(&format!("icache release: {} arrivals past the bucket count all leave", arrivals));
+    } else {
+        test_fail("icache release: arrivals past the bucket count all leave",
+            &format!("{} entries left", left));
     }
 
     inode::icache_flush();

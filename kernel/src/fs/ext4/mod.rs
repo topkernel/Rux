@@ -3048,13 +3048,37 @@ fn ext4_setattr(inode: &Inode, attr: u32, arg1: u64, arg2: u64) -> i32 {
 
 /// Deferred-delete queue: (filesystem, ino) pairs reaped by the next
 /// ext4 entry point. ext4_destroy_inode runs in arbitrary Drop contexts
-/// (close_fd, scope ends inside unrelated syscalls) where taking
-/// EXT4_BIG_LOCK or issuing block I/O directly could invert lock order;
-/// destroying only QUEUES the reap, and the wrappers below drain the
-/// queue at their start under their own lock discipline.
+/// (close_fd, scope ends inside unrelated syscalls, the dentry reclaim
+/// pass with interrupts off) where taking EXT4_BIG_LOCK or issuing
+/// block I/O directly could invert lock order; destroying only QUEUES
+/// the reap, and the wrappers below drain the queue at their start
+/// under their own lock discipline.
 static PENDING_REAPS: crate::sync::spinlock::Spinlock<
     alloc::vec::Vec<(&'static Ext4FileSystem, u32)>,
 > = crate::sync::spinlock::Spinlock::new(alloc::vec::Vec::new());
+
+/// Room for one more deferred deletion. Called where the deletion is
+/// decided (vfs_unlink, in process context) before anything changes on
+/// disk: the entry is pushed by `ext4_destroy_inode`, wherever the last
+/// reference lets go, and a push that has to grow the queue there would
+/// allocate under the queue's lock. One call per queued entry keeps the
+/// queue's spare capacity ahead of its entries; the growth itself runs
+/// outside the lock.
+pub(crate) fn reap_queue_reserve() {
+    let (len, cap) = {
+        let q = PENDING_REAPS.lock();
+        (q.len(), q.capacity())
+    };
+    if len < cap {
+        return;
+    }
+    let mut grown = alloc::vec::Vec::with_capacity(cap.saturating_mul(2) + 64);
+    let mut q = PENDING_REAPS.lock();
+    if q.len() >= q.capacity() {
+        grown.extend(q.drain(..));
+        *q = grown;
+    }
+}
 
 /// Drain the deferred-delete queue. Called from ext4 entry points that
 /// already serialize on EXT4_BIG_LOCK (unlink/create/mkdir wrappers);
@@ -3073,6 +3097,30 @@ fn flush_pending_reaps() {
     }
 }
 
+/// Whether an inode belongs to this filesystem: only those carry an
+/// `Ext4FileSystem` in `private_data` (see the gate note in file.rs).
+pub(crate) fn is_ext4_inode(inode: &Inode) -> bool {
+    inode.ops.is_some_and(|o| core::ptr::eq(o as *const _, &EXT4_INODE_OPS as *const _))
+}
+
+/// Called by vfs_unlink once the entry is gone: the inode's in-memory
+/// copy follows the disk one, whose link count went down (the reference
+/// drops the in-memory i_nlink in its unlink). Without this the count
+/// stayed at the pre-unlink value, and taking the last of several links
+/// looked like an ordinary one. Returns the link count on the disk, or
+/// None when it could not be read (the caller falls back on the count
+/// the inode carried before).
+pub(crate) fn link_count_dropped(inode: &Inode) -> Option<u32> {
+    if !is_ext4_inode(inode) {
+        return None;
+    }
+    let fs = get_ext4_fs_from_inode(inode).ok()?;
+    let _guard = EXT4_BIG_LOCK.lock();
+    let disk = inode::read_inode(fs, inode.ino as u32).ok()?;
+    refresh_inode_cache(inode, fs);
+    Some(disk.i_links_count as u32)
+}
+
 /// Ext4 destroy_inode: reclaim the Box<Ext4Inode> stored in inode.sb and
 /// queue the POSIX deferred deletion.
 ///
@@ -3088,16 +3136,17 @@ fn ext4_destroy_inode(inode: &mut crate::fs::inode::Inode) {
         let _ = crate::fs::edges::box_take(ptr as *mut inode::Ext4Inode);
         inode.sb = None;
     }
-    if let Ok(fs) = get_ext4_fs_from_inode(inode) {
-        // SAFETY: read_inode only touches the block layer under the big
-        // lock taken below; queueing avoids I/O in this Drop context.
-        {
-            if let Ok(disk) = inode::read_inode(fs, inode.ino as u32) {
-                if disk.i_links_count == 0 && disk.i_dtime == 0 {
-                    let mut q = PENDING_REAPS.lock();
-                    q.push((fs, inode.ino as u32));
-                }
-            }
+    // An inode whose last link went away (vfs_unlink marked it, as the
+    // reference's i_nlink == 0 does) queues the deferred deletion; the
+    // reaper reads the disk and decides. Nothing else happens here, and
+    // no block I/O in either case: this runs wherever the last
+    // reference lets go, the dentry reclaim pass with interrupts off
+    // included. (Until 2026-12-12 every destroyed inode read its disk
+    // copy here to tell linked from unlinked, so reclaiming a walked
+    // tree issued one buffer read per inode from inside the reclaim.)
+    if inode.is_dying() {
+        if let Ok(fs) = get_ext4_fs_from_inode(inode) {
+            PENDING_REAPS.lock().push((fs, inode.ino as u32));
         }
     }
 }
