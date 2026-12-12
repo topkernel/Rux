@@ -31,12 +31,17 @@
 //!   BEFORE an empty page returns to the buddy, so a stale pointer into
 //!   a reclaimed page falls through to the buddy tripwires (loud)
 //!   instead of corrupting the slab.
-//! - Per-class spinlock (irqsave). Active-page lists are singly linked
-//! through the page headers (page-index linkage, 0 = end). A page that
-//! fills up is unlinked immediately (the scan carries its prev); an
-//! EMPTY page is physically unlinked (walk from head) and returned to
-//! the buddy while still under the class lock — no other CPU can be
-//! scanning it at that moment, so there is no use-after-reclaim race.
+//! - Per-class spinlock (irqsave). Active-page lists are doubly linked
+//!   through the page headers (page-index linkage: next 0 = end, prev
+//!   NO_PAGE = first). A page that fills up is unlinked immediately; an
+//!   EMPTY page is unlinked through its own two links and returned to
+//!   the buddy while still under the class lock, so no other CPU can be
+//!   scanning it at that moment (no use-after-reclaim race). Until
+//!   2026-12-12 the list was singly linked and an empty page was found
+//!   by walking from the head, capped at 8192 steps: harmless while
+//!   nothing freed slab objects en masse, wrong once the dentry reclaim
+//!   does, since past the cap the page went back to the buddy with the
+//!   list still naming it.
 //! - Per-CPU magazines (pa16) front the class locks: alloc pops / free
 //! pushes run under LOCAL preempt-off only (106th: irq-off became
 //! preempt-off — interrupt context is routed away from the rows, so
@@ -135,7 +140,86 @@ pub(super) struct PageHdr {
     free_head: u16, // first free object index, 0xFFFF = none
     free_count: u16,
     next_page: u32, // page INDEX of the next active page, 0 = end
-    _pad: u32,
+    prev_page: u32, // page INDEX of the previous active page, NO_PAGE = first
+}
+
+/// `prev_page` of the first page of an active list (0 is a page index).
+const NO_PAGE: u32 = u32::MAX;
+
+/// Pages of the kernel heap: a page index below this is inside the heap.
+fn heap_pages() -> usize {
+    let (heap_start, heap_end) = crate::mm::buddy_allocator::GLOBAL_ALLOCATOR.heap_bounds();
+    (heap_end - heap_start) / PAGE_SIZE
+}
+
+/// Link page `pi` in at the head of its class's active list. The page
+/// that was first gets its back link only while it is a slab page of
+/// this class; one that is not (the list names a dead page) is left
+/// alone for the scan to step over.
+// Caller holds the class lock (INV-MM-13).
+fn link_head(cache: &SmallCache, heap_start: usize, ci: usize, pi: u32) {
+    let hdr = hdr_of(heap_start + pi as usize * PAGE_SIZE);
+    let head = cache.head.load(Ordering::Relaxed) as u32;
+    hdr.next_page = head;
+    hdr.prev_page = NO_PAGE;
+    if head != 0 {
+        let first = hdr_of(heap_start + head as usize * PAGE_SIZE);
+        if first.magic == HDR_MAGIC && first.cls as usize == ci {
+            first.prev_page = pi;
+        }
+    }
+    cache.head.store(pi as usize, Ordering::Relaxed);
+}
+
+/// Take the head page out of the list: `next` is its successor and
+/// becomes the head (its back link follows). False, changing nothing,
+/// when the successor is not a page of the heap (the head was dead and
+/// its link is garbage).
+// Caller holds the class lock (INV-MM-13).
+fn relink_head(cache: &SmallCache, heap_start: usize, next: u32) -> bool {
+    if next as usize >= heap_pages() {
+        return false;
+    }
+    cache.head.store(next as usize, Ordering::Relaxed);
+    if next != 0 {
+        hdr_of(heap_start + next as usize * PAGE_SIZE).prev_page = NO_PAGE;
+    }
+    true
+}
+
+/// Take page `pi` out of its class's active list through its own two
+/// links, whatever the list's length (the reference's partial list is
+/// doubly linked for the same reason: an empty page must not cost a
+/// walk over every page that still has a free slot). Returns false,
+/// changing nothing, when the neighbours do not name the page: the
+/// list is corrupt, and the caller leaves the page alone.
+// Caller holds the class lock (INV-MM-13).
+fn unlink_active(cache: &SmallCache, heap_start: usize, pi: u32) -> bool {
+    let hdr = hdr_of(heap_start + pi as usize * PAGE_SIZE);
+    let prev = hdr.prev_page;
+    let next = hdr.next_page;
+    if next as usize >= heap_pages() {
+        return false;
+    }
+    if prev == NO_PAGE {
+        if cache.head.load(Ordering::Relaxed) != pi as usize {
+            return false;
+        }
+        cache.head.store(next as usize, Ordering::Relaxed);
+    } else {
+        if prev as usize >= heap_pages() {
+            return false;
+        }
+        let phdr = hdr_of(heap_start + prev as usize * PAGE_SIZE);
+        if phdr.next_page != pi {
+            return false;
+        }
+        phdr.next_page = next;
+    }
+    if next != 0 {
+        hdr_of(heap_start + next as usize * PAGE_SIZE).prev_page = prev;
+    }
+    true
 }
 
 #[inline]
@@ -558,21 +642,19 @@ fn alloc_locked(ci: usize, heap_start: usize) -> *mut u8 {
 
     // 1. Serve from an active page; lazy-skip dead heads.
     //
-    // WALK BOUND (the OH allocator-freeze, lb260/lb261): the unlink-skip
-    // below re-links around dead pages, but a page-list CYCLE (wild-write
-    // corruption: A->B->A with both dead) revisits forever — head=B,
-    // then head=B.next=A, then head=A.next=B ... every iteration under
-    // the class lock at IF=0, so the holder's own tick dies and the
-    // whole machine freezes (os_ds_service t548 held small_alloc class
-    // locks for the rest of the boot on both boots; ALLOC-HOLD named
-    // it). A legit class list is bounded by the heap's page count — cap
-    // the walk at 8192 pages (no legitimate single-class list approaches
-    // that); on cap, taint loudly and fall through to a FRESH page
-    // (path 2): the corrupt cycle is leaked like every other corrupt
-    // page here — "loud beats corrupt", and a leaked cycle beats a
-    // frozen machine.
+    // WALK BOUND (the OH allocator-freeze, lb260/lb261): the step-over
+    // below unlinks dead pages from the head, but a page-list CYCLE
+    // (wild-write corruption: A->B->A with both dead) revisits forever
+    // — head=B, then head=B.next=A, then head=A.next=B ... every
+    // iteration under the class lock at IF=0, so the holder's own tick
+    // dies and the whole machine freezes (os_ds_service t548 held
+    // small_alloc class locks for the rest of the boot on both boots;
+    // ALLOC-HOLD named it). Every page on the list has a free slot, so
+    // a healthy scan stops at the first one: cap the walk at 8192 pages;
+    // on cap, taint loudly and fall through to a FRESH page (path 2):
+    // the corrupt cycle is leaked like every other corrupt page here
+    // — "loud beats corrupt", and a leaked cycle beats a frozen machine.
     let mut walked: u32 = 0;
-    let mut prev: u32 = 0; // page index of the previous live link point (0 = head)
     let mut cur = cache.head.load(Ordering::Relaxed) as u32;
     while cur != 0 {
         walked += 1;
@@ -584,11 +666,13 @@ fn alloc_locked(ci: usize, heap_start: usize) -> *mut u8 {
         let page_addr = heap_start + cur as usize * PAGE_SIZE;
         let hdr = hdr_of(page_addr);
         if hdr.magic != HDR_MAGIC || hdr.state != STATE_ACTIVE || hdr.free_count == 0 {
+            // Dead page at the head: step over it (its successor's
+            // back link follows).
             let next = hdr.next_page;
-            if prev == 0 {
-                cache.head.store(next as usize, Ordering::Relaxed);
-            } else {
-                hdr_of(heap_start + prev as usize * PAGE_SIZE).next_page = next;
+            if !relink_head(cache, heap_start, next) {
+                crate::debug::taint::add_taint(crate::debug::taint::TaintFlags::BAD_PAGE);
+                cache.walk_cycles.fetch_add(1, Ordering::Relaxed);
+                break;
             }
             cur = next;
             continue;
@@ -597,13 +681,8 @@ fn alloc_locked(ci: usize, heap_start: usize) -> *mut u8 {
         if obj >= objs_per_page as usize {
             // Corrupt freelist: retire the page (leak it — loud beats corrupt).
             hdr.state = STATE_FULL;
-            let next = hdr.next_page;
-            if prev == 0 {
-                cache.head.store(next as usize, Ordering::Relaxed);
-            } else {
-                hdr_of(heap_start + prev as usize * PAGE_SIZE).next_page = next;
-            }
-            cur = next;
+            relink_head(cache, heap_start, hdr.next_page);
+            cur = hdr.next_page;
             continue;
         }
         // Lying-slot guard, alloc arm: the slot must have been FREE (bit
@@ -615,13 +694,8 @@ fn alloc_locked(ci: usize, heap_start: usize) -> *mut u8 {
                 GUARD_ALLOC_COLLIDE.fetch_add(1, Ordering::Relaxed);
                 crate::debug::taint::add_taint(crate::debug::taint::TaintFlags::BAD_PAGE);
                 hdr.state = STATE_FULL;
-                let next = hdr.next_page;
-                if prev == 0 {
-                    cache.head.store(next as usize, Ordering::Relaxed);
-                } else {
-                    hdr_of(heap_start + prev as usize * PAGE_SIZE).next_page = next;
-                }
-                cur = next;
+                relink_head(cache, heap_start, hdr.next_page);
+                cur = hdr.next_page;
                 continue;
             }
         } else {
@@ -633,12 +707,7 @@ fn alloc_locked(ci: usize, heap_start: usize) -> *mut u8 {
         hdr.free_count -= 1;
         if hdr.free_count == 0 {
             hdr.state = STATE_FULL;
-            let next = hdr.next_page;
-            if prev == 0 {
-                cache.head.store(next as usize, Ordering::Relaxed);
-            } else {
-                hdr_of(heap_start + prev as usize * PAGE_SIZE).next_page = next;
-            }
+            relink_head(cache, heap_start, hdr.next_page);
         }
         cache.obj_allocs.fetch_add(1, Ordering::Relaxed);
         return ptr as *mut u8;
@@ -659,8 +728,9 @@ fn alloc_locked(ci: usize, heap_start: usize) -> *mut u8 {
     hdr.state = STATE_ACTIVE;
     hdr.free_head = 0;
     hdr.free_count = objs_per_page;
-    hdr.next_page = cache.head.load(Ordering::Relaxed) as u32;
-    cache.head.store(pi as usize, Ordering::Relaxed);
+    if pi != 0 {
+        link_head(cache, heap_start, ci, pi);
+    }
     cache.pages_created.fetch_add(1, Ordering::Relaxed);
     // Freelist chain through the free objects' first u16.
     let mut i = 0usize;
@@ -683,7 +753,9 @@ fn alloc_locked(ci: usize, heap_start: usize) -> *mut u8 {
     hdr.free_count -= 1;
     if hdr.free_count == 0 {
         hdr.state = STATE_FULL;
-        cache.head.store(hdr.next_page as usize, Ordering::Relaxed);
+        if pi != 0 {
+            relink_head(cache, heap_start, hdr.next_page);
+        }
     }
     cache.obj_allocs.fetch_add(1, Ordering::Relaxed);
     poison_check(ptr as usize, s);
@@ -888,37 +960,21 @@ fn flush_batch(entries: &[usize], ci: usize, heap_start: usize) {
         cache.obj_frees.fetch_add(1, Ordering::Relaxed);
 
         if hdr.free_count as usize == objs_per_page {
-            // Page empty: physically unlink (walk from head) and mark it
-            // reclaimed under the class lock, so no other CPU can be
-            // mid-scan on this page; the buddy free itself runs after
-            // the unlock below. A later batch entry on this page cannot
-            // exist here — its slot would be un-accounted, so the page
-            // could not have reached free_count == objs_per_page.
+            // Page empty: unlink and mark it reclaimed under the class
+            // lock, so no other CPU can be mid-scan on this page; the
+            // buddy free itself runs after the unlock below. A later
+            // batch entry on this page cannot exist here — its slot
+            // would be un-accounted, so the page could not have reached
+            // free_count == objs_per_page.
             let pi = ((page - heap_start) / PAGE_SIZE) as u32;
-            let mut prev: u32 = 0;
-            let mut cur = cache.head.load(Ordering::Relaxed) as u32;
-            // Cycle cap (see alloc_locked's WALK BOUND — a corrupted
-            // list must never loop under the class lock at IF=0).
-            let mut steps: u32 = 0;
-            while cur != 0 {
-                steps += 1;
-                if steps > 8192 {
-                    crate::debug::taint::add_taint(crate::debug::taint::TaintFlags::BAD_PAGE);
-                    cache.walk_cycles.fetch_add(1, Ordering::Relaxed);
-                    break;
-                }
-                let a = heap_start + cur as usize * PAGE_SIZE;
-                if cur == pi {
-                    let next = hdr_of(a).next_page;
-                    if prev == 0 {
-                        cache.head.store(next as usize, Ordering::Relaxed);
-                    } else {
-                        hdr_of(heap_start + prev as usize * PAGE_SIZE).next_page = next;
-                    }
-                    break;
-                }
-                prev = cur;
-                cur = hdr_of(a).next_page;
+            if !unlink_active(cache, heap_start, pi) {
+                // The list does not name this page where its links say
+                // it is. Leaked like every other corrupt page (loud
+                // beats corrupt): handing the buddy a page the list
+                // still walks would corrupt whatever gets it next.
+                crate::debug::taint::add_taint(crate::debug::taint::TaintFlags::BAD_PAGE);
+                cache.walk_cycles.fetch_add(1, Ordering::Relaxed);
+                continue;
             }
             hdr.state = STATE_FULL;
             hdr.magic = 0;
@@ -934,8 +990,9 @@ fn flush_batch(entries: &[usize], ci: usize, heap_start: usize) {
             // Became partially free again: relink at the list head.
             hdr.state = STATE_ACTIVE;
             let pi = ((page - heap_start) / PAGE_SIZE) as u32;
-            hdr.next_page = cache.head.load(Ordering::Relaxed) as u32;
-            cache.head.store(pi as usize, Ordering::Relaxed);
+            if pi != 0 {
+                link_head(cache, heap_start, ci, pi);
+            }
         }
     }
     drop(_aw);
@@ -970,6 +1027,21 @@ pub fn live_stats_kib() -> (u64, u64) {
             .saturating_sub(c.pages_reclaimed.load(Ordering::Relaxed)) as u64;
     }
     (obj_bytes / 1024, pages * 4)
+}
+
+/// (created, reclaimed) slab pages of class `ci`, lifetime counts.
+pub fn class_pages(ci: usize) -> (usize, usize) {
+    let c = &CACHES[ci];
+    (
+        c.pages_created.load(Ordering::Relaxed),
+        c.pages_reclaimed.load(Ordering::Relaxed),
+    )
+}
+
+/// Times class `ci` found its active list corrupt (a cycle, a page the
+/// list does not name), lifetime count.
+pub fn class_walk_cycles(ci: usize) -> usize {
+    CACHES[ci].walk_cycles.load(Ordering::Relaxed)
 }
 
 /// Leg-16 census peek: dump the first two qwords of up to `per_page`

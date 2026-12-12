@@ -16,6 +16,7 @@
 // covered by the OH soak (wildwrite-hunt line validation ladder).
 
 use crate::mm::small_alloc;
+use alloc::format;
 use super::{test_pass, test_fail, test_group_start};
 
 const SIZES: [usize; 8] = [8, 16, 32, 64, 128, 256, 512, 1024];
@@ -268,6 +269,93 @@ pub fn test_small_alloc() {
         test_pass("600-object span, strided partial free, realloc");
     } else {
         test_fail("600-object span, strided partial free, realloc", "null or duplicate ptr");
+    }
+
+    // ---- Test 6b: empty pages leave a long active list ----
+    // The active list is doubly linked (2026-12-12): a page that becomes
+    // empty is taken out through its own two links, wherever it sits.
+    // Here every page is made partially free first (all of them on the
+    // list at once), then emptied from the far end, so each empty page
+    // is unlinked from the middle or the tail of the list. Up to 16
+    // frees (the magazine's depth) stay in this CPU's magazine, each
+    // holding its own page back: they are the tolerance.
+    {
+        const S: usize = 1024;
+        const PER_PAGE: usize = (4096 - S) / S;
+        const PAGES: usize = 128;
+        let n = PAGES * PER_PAGE;
+        let corrupt_before = small_alloc::class_walk_cycles(SIZES.len() - 1);
+        let reclaimed_before = small_alloc::class_pages(SIZES.len() - 1).1;
+        let mut v: alloc::vec::Vec<usize> = alloc::vec::Vec::with_capacity(n);
+        let mut ok = true;
+        for _ in 0..n {
+            let p = small_alloc::alloc(S, S) as usize;
+            if p == 0 {
+                ok = false;
+                break;
+            }
+            v.push(p);
+        }
+        ok = ok && all_distinct(&v);
+        // The pages every slot of which this test holds.
+        let mut by_page: alloc::collections::BTreeMap<usize, alloc::vec::Vec<usize>> =
+            alloc::collections::BTreeMap::new();
+        for &p in &v {
+            by_page.entry(p & !(4096 - 1)).or_default().push(p);
+        }
+        let owned: alloc::vec::Vec<&alloc::vec::Vec<usize>> =
+            by_page.values().filter(|objs| objs.len() == PER_PAGE).collect();
+        for objs in &owned {
+            small_alloc::free(objs[0]);
+        }
+        for objs in owned.iter().rev() {
+            for &p in objs[1..].iter() {
+                small_alloc::free(p);
+            }
+        }
+        // The same pages are asked for again: the list must still walk.
+        let mut again: alloc::vec::Vec<usize> = alloc::vec::Vec::with_capacity(n);
+        for _ in 0..n {
+            let p = small_alloc::alloc(S, S) as usize;
+            if p == 0 {
+                ok = false;
+                break;
+            }
+            again.push(p);
+        }
+        ok = ok && all_distinct(&again);
+        for &p in &again {
+            small_alloc::free(p);
+        }
+        drop(v);
+        let (held, returned, corrupt) = (
+            owned.len(),
+            small_alloc::class_pages(SIZES.len() - 1).1.saturating_sub(reclaimed_before),
+            small_alloc::class_walk_cycles(SIZES.len() - 1).saturating_sub(corrupt_before),
+        );
+        if !ok {
+            test_fail("empty pages leave a long active list", "null or duplicate ptr");
+        } else if corrupt != 0 {
+            test_fail(
+                "empty pages leave a long active list",
+                &format!("the list was found corrupt {} times", corrupt),
+            );
+        } else if held < PAGES / 2 {
+            test_fail(
+                "empty pages leave a long active list",
+                &format!("only {} pages fully held", held),
+            );
+        } else if returned + 16 < held {
+            test_fail(
+                "empty pages leave a long active list",
+                &format!("{} pages held, {} returned", held, returned),
+            );
+        } else {
+            test_pass(&format!(
+                "empty pages leave a long active list ({} held, {} returned)",
+                held, returned
+            ));
+        }
     }
 
     // ---- Test 7 (last on purpose): double-free smoke ----
