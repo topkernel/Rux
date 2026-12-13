@@ -552,6 +552,9 @@ pub struct NetlinkSocket {
     coldboot_served: core::sync::atomic::AtomicBool,
     /// Wait queue for blocking recv.
     pub wait_queue: WaitQueueHead,
+    /// Registry id of the socket's File (set when the descriptor is
+    /// installed): the edge-triggered epoll re-arm below.
+    epoll_fid: core::sync::atomic::AtomicU64,
     /// Stored socket options (SOL_SOCKET subset).
     pub options: Spinlock<SocketOptions>,
 }
@@ -618,7 +621,24 @@ impl NetlinkSocket {
             closed: Spinlock::new(false),
             coldboot_served: core::sync::atomic::AtomicBool::new(false),
             wait_queue: WaitQueueHead::new(),
+            epoll_fid: core::sync::atomic::AtomicU64::new(0),
             options: Spinlock::new(SocketOptions::new()),
+        }
+    }
+
+    /// Bind the socket's File's registry id (netlink_socket_install).
+    pub fn set_epoll_fid(&self, fid: u64) {
+        self.epoll_fid.store(fid, core::sync::atomic::Ordering::Release);
+    }
+
+    /// Readiness rose (a message was queued): re-arm the edge-triggered
+    /// epoll entries of this socket. The reference's delivery wakes the
+    /// socket's sk_wq, where ep_poll_callback is queued; here the
+    /// callers woke that queue first (epoll_notify_file_after_wake).
+    pub fn notify_epoll(&self) {
+        let fid = self.epoll_fid.load(core::sync::atomic::Ordering::Acquire);
+        if fid != 0 {
+            crate::fs::event_notify::epoll_notify_file_after_wake(fid);
         }
     }
 
@@ -654,6 +674,7 @@ impl NetlinkSocket {
             origin: NlOrigin::kernel(0),
         });
         self.wait_queue.wake_up_all();
+        self.notify_epoll();
     }
 
     /// Kernel-originated unicast message (one recvmsg delivers it whole).
@@ -1290,6 +1311,7 @@ pub fn netlink_send_unicast(
         origin: NlOrigin::sender(sock, 0),
     });
     dst.wait_queue.wake_up_all();
+    dst.notify_epoll();
     Ok(buf.len())
 }
 
@@ -1431,6 +1453,7 @@ pub fn uevent_broadcast(payload: &[u8]) {
                     origin: NlOrigin::kernel(UEVENT_GROUP_MASK),
                 });
                 sock.wait_queue.wake_up_all();
+                sock.notify_epoll();
             }
             true
         }
@@ -1447,6 +1470,7 @@ pub fn uevent_push_direct(sock: &Arc<NetlinkSocket>, payload: &[u8]) {
         origin: NlOrigin::kernel(1),
     });
     sock.wait_queue.wake_up_all();
+    sock.notify_epoll();
 }
 
 /// Userspace MULTICAST send — the monitor protocol's transmit half.
@@ -1482,6 +1506,7 @@ pub fn netlink_multicast_send(sender: &Arc<NetlinkSocket>, payload: &[u8], group
                     origin,
                 });
                 sock.wait_queue.wake_up_all();
+                sock.notify_epoll();
                 delivered += 1;
             }
             true
@@ -1610,6 +1635,7 @@ fn netlink_socket_install(
     let file = Arc::new(File::new(FileFlags::new(flags)));
     file.set_ops(&NETLINK_OPS);
     file.set_private_data(Arc::into_raw(socket.clone()) as *mut u8);
+    socket.set_epoll_fid(file.file_id);
 
     let fdtable = match crate::sched::get_current_fdtable() {
         Some(t) => t,
