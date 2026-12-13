@@ -1268,6 +1268,24 @@ Rules:
     mapping, read for a readable one. Suite tests, group `sys_mlock
     populate`.
 
+32. A copy of a page table copies every entry that carries state, the
+    ones that are not present included. A swapped-out page is an entry
+    that is not present: it names the slot that holds the page. The
+    child of a fork gets that entry and a reference on the slot
+    (`copy_nonpresent_pte`: `swap_duplicate`, then the entry; a slot
+    without a reference makes the fork fail). Here the copy skipped
+    every entry that was not present, on three architectures, and a
+    child got a zero page where the parent had data in swap: 512 of
+    512 pages lost in a reproducer, and an empty environment for every
+    test the scan runner started after a memory pressure test had
+    swapped its heap out (2026-12-13, arch/x86_64/mm/mm_ops.rs,
+    arch/aarch64/mm/mm_ops.rs, arch/unsafe.rs). A slot takes one
+    reference per entry that names it, as `swap_map` does: from the
+    swap-out for each entry it replaced, from the fork, released by the
+    last. When a walk meets an entry it does not handle, look up what
+    the reference does with that entry before going on. Suite test,
+    group `swap slot references`.
+
 - [ ] Reference implementation consulted (diff cites the function)?
 - [ ] A name of an attribute that the reference acts on (a list of
       POSIX, a security label, a capability of a file): is it acted on
@@ -1392,6 +1410,10 @@ Rules:
       failed fault's errno, stop on a pending fatal signal, and call
       `cond_resched()` once per page (suite test, group `sys_mlock
       populate`)?
+- [ ] A walk of a page table that copies, clears or counts entries:
+      what does it do with an entry that is not present (a swap entry,
+      a migration entry), and is that the reference's handling of it
+      (suite test, group `swap slot references`)?
 
 ## 6. Error handling and panic discipline
 

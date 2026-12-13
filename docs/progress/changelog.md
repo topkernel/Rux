@@ -4,6 +4,30 @@ This document records important changes and fixes to the Rux kernel.
 
 ## [Unreleased]
 
+### 2026-12-13: a fork inherits the swap entries of its parent
+
+A child of a fork got zero pages where the parent had pages in swap.
+The page-table copy of a fork skipped every entry that was not
+present, on the three architectures, and a swapped-out page is such an
+entry. The parent kept its data; the child lost the content of every
+page the parent had in swap. In the LTP list it showed as an empty
+environment for every test the scan runner started after `oom01` had
+swapped its heap out: `ptrace06`, `open12` and `openat02` failed for
+want of `PATH`. A reproducer that swaps 512 pages out and forks lost
+512 pages of 512; with the fix none.
+
+Two commits. A swap slot carries one reference per page-table entry
+that names it (`swap_duplicate`, `swap_free_slot`), as the reference's
+`swap_map[]` does; before, the first release freed the slot under
+whoever else still held the entry, and the swap-out of a page mapped
+in several places wrote nothing when the unmap was partial. And
+`copy_nonpresent_pte()` for a swap entry: the child gets the parent's
+entry and takes the reference.
+
+LTP over the full list: PASS 1101 against 1097 on main, FAIL 183
+against 186; the one test reported worse crashes alone on both
+kernels. Report: `docs/test/2026-12-13-fork-inherits-swap-entries.md`.
+
 ### 2026-12-13: cgroup.procs, cgroup.kill and the populate loop of mlock
 
 Five commits, `0ecec029e` to `7ddc68a06`, from the tests of the LTP

@@ -6090,3 +6090,83 @@ power off parks the calling CPU and the guest runs on; with 8 vCPUs
 the NMI watchdog reports its own sender threads as hard-locked after
 the tests of a scan are over; `CLONE_NEWCGROUP` is accepted as a
 no-op.
+
+## Fork and swap round (2026-12-13): a fork dropped every page that was
+## in swap (ltp-fixes lane)
+
+Evidence: a reproducer fills 512 pages with a pattern and builds an
+environment on the heap, waits 70 s, runs LTP `oom01` to swap its cold
+pages out, and forks without touching anything itself. The child found
+512 of 512 pages wrong and 0 environment variables where the parent had
+15; the parent's own pages were intact. In the LTP list the same defect
+ran under another name: the scan runner is pid 1 of the guest, `oom01`
+swaps its heap out, and every test it starts afterwards is a fork of it
+with an empty environment. `ptrace06` failed behind `oom01` in four
+runs of four and passed in two runs of two without it; `open12`
+(`Couldn't find 'mkfs.ext2' in $PATH`) and `openat02` (`execlp()
+failed`) sat behind it in the full list. Report:
+`docs/test/2026-12-13-fork-inherits-swap-entries.md`.
+
+What is fixed, the commits `bb66ad0c7` and `a0c8b2ebc`:
+
+1. **The child inherits the swap entries of its parent.**
+   `copy_page_table_cow` passed over every entry that was not present,
+   on three architectures. It is the reference's
+   `copy_nonpresent_pte()` for a swap entry now: the child's entry is
+   the parent's, and `swap_duplicate()` takes the reference on the
+   slot. An entry whose slot carries no reference is stale, and the
+   fork fails instead of installing it.
+2. **A slot counts its references**, as `swap_map[]` does: the
+   allocation carries the first, each further page-table entry that
+   names the slot takes one, the last release frees it. Before, the
+   first release freed the slot under whoever else held the entry. The
+   swap-out of a page mapped in several places counts one reference
+   per entry it replaced, and its partial case writes the page before
+   the entries it replaced can read the slot.
+
+Where the defect lived: in the three page-table walkers that copy
+(`arch/x86_64/mm/mm_ops.rs`, `arch/aarch64/mm/mm_ops.rs`,
+`arch/unsafe.rs` of riscv64), one line of logic in each, which went on
+past an entry that is not present without asking what it names. The
+access to the tables is audited unsafe code and did nothing wrong; the
+loss came from the decision. No kernel data structure was overwritten:
+a child read zeros where the parent's data was. A test of the list did
+not report it by its own name; it showed as tests behind `oom01`
+failing for want of `PATH`, and it took a probe that prints the
+environment and a reproducer without exec or environment to find the
+copy.
+
+Measured after the round, the kernel before it in brackets (main
+`f74f198c4`, whose kernel is the one built at `7ddc68a06`):
+
+- Reproducer: 0 of 512 pages wrong in the child (512), 15 environment
+  variables (0).
+- Behind `oom01` in one boot: a probe reads 8 variables (0);
+  `ptrace06` passes (fails).
+- Unit suites 3216 (3215) on x86_64 and 3331 (3330) on riscv64.
+- The LTP list of 1795 tests: PASS 1101 (1097), FAIL 183 (186), CRASH
+  27 (26), TIMEOUT 3 (5), TCONF 448; no kernel panic, no lost boot, no
+  journal abort in 19 boots. `shm_test` is reported worse (TIMEOUT to
+  CRASH) and crashes alone on both kernels.
+- Tier 1 on the release kernel: 25 of 26 rows in band: idle share
+  97.4, tick 100 per second on both CPUs, context switches 2898 per
+  second, reclaim 0, free memory 1591 MB; null 67 ns, clock_gettime
+  86 ns, read 395 ns, write 69 ns, nanosleep of 1 ms p99 1.047 ms.
+  The syscall-rate row is the tool's ring overrun (37,442 records
+  dropped).
+- pbench, two boards each, interleaved, in µs: fork + exec 86.8
+  (85.4), fork + exit 47.5 (46.8), COW fault 0.646 (0.651), null 0.050
+  (0.055), clock_gettime 0.070 (0.070), context switch 0.235 (0.235),
+  open + close 0.751 (0.786), open + cached read + close 1.087 (1.127),
+  append 0.827 (0.766), mkdir + rmdir 51.4 (46.8), unlink 12.7 (11.4),
+  write + fsync 6113 (6063), sleep of 1 ms 4.101 (3.681). The rows on
+  the slow side move with one board of four (the second of this
+  kernel's); the first board reads as main's. The fork rows are the
+  ones this round touches: + 1.6 and + 1.4 percent.
+
+Open after the round: a page-table copy that fails leaves the tree it
+built (the references it took on the pages, the page-table pages, the
+slot references); the other entries that are not present (a migration
+entry, a marker) are still not inherited; there is no swap cache, so a
+page that stays mapped somewhere and is swapped in from its entry is a
+second copy; `VmSwap` reports 0.
