@@ -128,6 +128,14 @@ pub struct SwapDevice {
     used_slots: AtomicUsize,
     /// Slot usage bitmap (1 bit per slot)
     slot_bitmap: Spinlock<Vec<u8>>,
+    /// References per slot (the reference's swap_map[]): how many PTEs
+    /// hold a swap entry for the slot. The bitmap bit is set exactly
+    /// while the count is non-zero. One per PTE the swap-out replaced,
+    /// plus one for every fork that inherited the entry. A page shared
+    /// by any number of processes takes that many references: there is
+    /// no ceiling to reach (the reference continues its count past
+    /// SWAP_MAP_MAX on continuation pages).
+    slot_refs: Spinlock<Vec<u32>>,
     /// Whether this device is enabled
     enabled: AtomicUsize,
 }
@@ -185,6 +193,7 @@ impl SwapDevice {
             max_slots: 0,
             used_slots: AtomicUsize::new(0),
             slot_bitmap: Spinlock::new(Vec::new()),
+            slot_refs: Spinlock::new(Vec::new()),
             enabled: AtomicUsize::new(0),
         }
     }
@@ -333,6 +342,7 @@ pub fn swap_activate(
         dev.max_slots = max_slots;
         dev.used_slots.store(0, Ordering::Release);
         *dev.slot_bitmap.lock() = bitmap;
+        *dev.slot_refs.lock() = alloc::vec![0u32; max_slots];
         dev.enabled.store(1, Ordering::Release);
     }
 
@@ -354,6 +364,7 @@ pub fn swap_deactivate() -> Result<(), i32> {
         dev.enabled.store(0, Ordering::Release);
         dev.disk.store(0, Ordering::Release);
         *dev.slot_bitmap.lock() = Vec::new();
+        *dev.slot_refs.lock() = Vec::new();
     }
     Ok(())
 }
@@ -418,9 +429,11 @@ pub fn swap_alloc_slot() -> Option<(u32, u64)> {
                         if slot >= max_slots {
                             break;
                         }
-                        // Mark as used
+                        // Mark as used: bitmap bit, one reference (the
+                        // PTE the caller is about to install)
                         bitmap[byte_idx] |= 1 << bit;
                         drop(bitmap);
+                        dev.slot_refs.lock()[slot] = 1;
                         dev.used_slots.fetch_add(1, Ordering::Release);
                         return Some((dev.swap_type, slot as u64));
                     }
@@ -431,7 +444,14 @@ pub fn swap_alloc_slot() -> Option<(u32, u64)> {
     None
 }
 
-/// Free a swap slot.
+/// Drop one PTE reference on a swap slot (the reference's
+/// free_swap_and_cache() / swap_free()).
+///
+/// A swapped-out page may be referenced by more than one PTE: forks
+/// inherit the entry. The slot stays allocated until the last reference
+/// is gone — a PTE that still holds the entry must never find its slot
+/// handed to another page. Releasing a slot that carries no reference
+/// is a no-op.
 pub fn swap_free_slot(swap_type: u32, offset: u64) {
     if (swap_type as usize) >= MAX_SWAP_DEVICES {
         return;
@@ -439,6 +459,18 @@ pub fn swap_free_slot(swap_type: u32, offset: u64) {
     if let Some(dev) = swap_dev(swap_type as usize) {
         if !dev.is_enabled() || (offset as usize) >= dev.max_slots {
             return;
+        }
+
+        {
+            let mut refs = dev.slot_refs.lock();
+            if refs.is_empty() || refs[offset as usize] == 0 {
+                return;
+            }
+            if refs[offset as usize] > 1 {
+                refs[offset as usize] -= 1;
+                return;
+            }
+            refs[offset as usize] = 0;
         }
 
         let byte_idx = (offset as usize) / 8;
@@ -450,6 +482,52 @@ pub fn swap_free_slot(swap_type: u32, offset: u64) {
         }
         drop(bitmap);
         dev.used_slots.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// Take one more PTE reference on an allocated slot (the reference's
+/// swap_duplicate()) — a fork copying a swapped-out page's entry into
+/// the child, a swap-out replacing a further PTE.
+///
+/// Returns false when the slot carries no reference: the entry is
+/// stale (released under an entry that still names it) and must not
+/// be installed anywhere else.
+pub fn swap_duplicate(swap_type: u32, offset: u64) -> bool {
+    if (swap_type as usize) >= MAX_SWAP_DEVICES {
+        return false;
+    }
+    if let Some(dev) = swap_dev(swap_type as usize) {
+        if !dev.is_enabled() || (offset as usize) >= dev.max_slots {
+            return false;
+        }
+
+        let mut refs = dev.slot_refs.lock();
+        if refs.is_empty() {
+            return false;
+        }
+        let r = &mut refs[offset as usize];
+        if *r == 0 {
+            return false;
+        }
+        *r = r.saturating_add(1);
+        true
+    } else {
+        false
+    }
+}
+
+/// References a slot carries right now (0: not allocated).
+pub fn swap_slot_refs(swap_type: u32, offset: u64) -> u32 {
+    match swap_dev(swap_type as usize) {
+        Some(dev) if dev.is_enabled() && (offset as usize) < dev.max_slots => {
+            let refs = dev.slot_refs.lock();
+            if refs.is_empty() {
+                0
+            } else {
+                refs[offset as usize]
+            }
+        }
+        _ => 0,
     }
 }
 

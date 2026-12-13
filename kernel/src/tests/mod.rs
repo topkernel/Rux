@@ -282,6 +282,8 @@ pub mod page_allocator;
 #[cfg(feature = "unit-test")]
 pub mod mm_pcp;
 #[cfg(feature = "unit-test")]
+pub mod swap_refs;
+#[cfg(feature = "unit-test")]
 pub mod buffer_state;
 #[cfg(feature = "unit-test")]
 pub mod file_buffer;
@@ -732,6 +734,7 @@ pub fn run_all_tests() {
 
     test_group_start("mm_pcp");
     mm_pcp::test_pcp_pagesets();
+    swap_refs::test_swap_slot_refs();
 
     test_group_start("buffer_state");
     buffer_state::test_buffer_state();

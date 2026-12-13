@@ -572,9 +572,11 @@ fn shrink_inactive_list(
 ///      write were silently lost when the PTE was replaced afterwards
 ///      (review 4.12). A fault in the small [PTE-installed, write-done]
 ///      window waits on the slot's pending-write mark (swap.rs).
-///      Multi-mapping pages keep the legacy write-first order (the
-///      swap-in/free-slot race on the remaining PTEs is not handled
-///      without a swap cache).
+///      Multi-mapping pages keep the legacy write-first order. The slot
+///      carries one reference per PTE that took the entry and is
+///      released with the last one (forks inherit entries the same way),
+///      so a swap-in or a teardown on one side cannot free it under the
+///      others.
 ///   3. Free the physical page
 fn reclaim_anonymous_pages(nr_to_scan: usize, sc: &mut ScanControl) -> usize {
     use super::rmap::try_to_unmap_with_swap;
@@ -715,7 +717,7 @@ fn reclaim_anonymous_pages(nr_to_scan: usize, sc: &mut ScanControl) -> usize {
                 // the write must clear the mark (swap slot leak arms below).
                 swap::swap_mark_pending(swap_type, swap_offset);
                 let unmapped = try_to_unmap_with_swap(p, swap_entry);
-                if unmapped > 0 && !p.is_mapped() {
+                if unmapped > 0 {
                     super::page_alloc::gate_note_phase(
                         super::page_alloc::GATE_PHASE_SWAPW,
                     );
@@ -738,28 +740,44 @@ fn reclaim_anonymous_pages(nr_to_scan: usize, sc: &mut ScanControl) -> usize {
                         );
                     }
 
-                    p.clear_flag(PageFlag::Anonymous);
-                    p.clear_flag(PageFlag::SwapBacked);
-                    p.set_index(0);
+                    account_entry_refs(swap_type, swap_offset, unmapped);
 
-                    // Remove from LRU
-                    super::lru::page_remove_lru(p);
+                    if !p.is_mapped() {
+                        p.clear_flag(PageFlag::Anonymous);
+                        p.clear_flag(PageFlag::SwapBacked);
+                        p.set_index(0);
 
-                    // Drop reference; free if last holder
-                    let refcount = p.put_page_site(crate::debug::driftwatch::S_VMSCAN_SWAP);
-                    // R14-1 (F10): free ONLY when WE took it to zero.
-                    if refcount == 0 {
-                        free_page(phys);
-                        reclaimed += 1;
-                        VS_FREED.fetch_add(1, Relaxed);
+                        // Remove from LRU
+                        super::lru::page_remove_lru(p);
+
+                        // Drop reference; free if last holder
+                        let refcount = p.put_page_site(crate::debug::driftwatch::S_VMSCAN_SWAP);
+                        // R14-1 (F10): free ONLY when WE took it to zero.
+                        if refcount == 0 {
+                            free_page(phys);
+                            reclaimed += 1;
+                            VS_FREED.fetch_add(1, Relaxed);
+                        } else {
+                            VS_PUTNZ.fetch_add(1, Relaxed);
+                            crate::pr_warn!(
+                                "vmscan: swapped-out page refcount={} (slot leaked)",
+                                refcount
+                            );
+                        }
                     } else {
-                        VS_PUTNZ.fetch_add(1, Relaxed);
+                        // Partial unmap: a mapping that appeared between the
+                        // mapcount check and the walk keeps the page resident.
+                        // The PTEs that took the entry read the slot, so the
+                        // write above is theirs too; the slot is released
+                        // when the last of them is gone. (The write used to
+                        // be skipped here: those PTEs swapped in whatever
+                        // the device held in the slot.)
+                        VS_PARTIAL.fetch_add(1, Relaxed);
                         crate::pr_warn!(
-                            "vmscan: swapped-out page refcount={} (slot leaked)",
-                            refcount
+                            "vmscan: partial unmap during swap-out (page stays mapped)"
                         );
                     }
-                } else if unmapped == 0 {
+                } else {
                     // No PTE was replaced: the entry was never installed,
                     // so the slot is genuinely unused — clear the pre-set
                     // in-flight mark and free it.
@@ -780,16 +798,6 @@ fn reclaim_anonymous_pages(nr_to_scan: usize, sc: &mut ScanControl) -> usize {
                     if p.test_flag(PageFlag::RmapOverflow) {
                         VS_U0OVF.fetch_add(1, Relaxed);
                     }
-                } else {
-                    // Partial unmap: at least one PTE now references the swap
-                    // entry — freeing the slot would be a UAF. Leak it (and
-                    // clear the in-flight mark: the write never happened, so
-                    // a swap-in must not wait on it).
-                    swap::swap_clear_pending(swap_type, swap_offset);
-                    VS_PARTIAL.fetch_add(1, Relaxed);
-                    crate::pr_warn!(
-                        "vmscan: partial unmap during swap-out (slot leaked)"
-                    );
                 }
             } else {
                 // Multi-mapping page — legacy order: write first, then unmap.
@@ -804,6 +812,7 @@ fn reclaim_anonymous_pages(nr_to_scan: usize, sc: &mut ScanControl) -> usize {
 
                 // Replace PTEs with swap entry
                 let unmapped = try_to_unmap_with_swap(p, swap_entry);
+                account_entry_refs(swap_type, swap_offset, unmapped);
 
                 if unmapped > 0 && !p.is_mapped() {
                     // Successfully swapped out — clean up and free
@@ -843,7 +852,7 @@ fn reclaim_anonymous_pages(nr_to_scan: usize, sc: &mut ScanControl) -> usize {
                 } else {
                     VS_PARTIAL.fetch_add(1, Relaxed);
                     crate::pr_warn!(
-                        "vmscan: partial unmap during swap-out (slot leaked)"
+                        "vmscan: partial unmap during swap-out (page stays mapped)"
                     );
                 }
             }
@@ -851,4 +860,19 @@ fn reclaim_anonymous_pages(nr_to_scan: usize, sc: &mut ScanControl) -> usize {
     }
 
     reclaimed
+}
+
+/// One slot reference per PTE that took a swap entry: the allocation
+/// carried the first, each further PTE (a fork's copy of the mapping)
+/// takes one more.
+fn account_entry_refs(swap_type: u32, swap_offset: u64, unmapped: i32) {
+    for _ in 1..unmapped {
+        if !swap::swap_duplicate(swap_type, swap_offset) {
+            crate::pr_warn!(
+                "vmscan: swap slot (type={}, off={}) carries no reference",
+                swap_type, swap_offset
+            );
+            break;
+        }
+    }
 }
