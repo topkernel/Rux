@@ -23351,8 +23351,10 @@ pub mod aarch64 {
                             core::ptr::write_bytes(va.bits() as *mut u8, 0, PAGE_SIZE as usize);
                             }
                         }
+                        // stamp() counts the frame (it raises `live`
+                        // when the bit is new); a second increment here
+                        // counted every frame twice until 2026-12-14.
                         PT_LEDGER.stamp((phys >> PAGE_SHIFT) as u64);
-                        PT_LEDGER.live.fetch_add(1, Ordering::Relaxed);
                         Some(phys as u64)
                     }
                 }

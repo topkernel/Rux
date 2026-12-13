@@ -403,8 +403,11 @@ impl PtLedger {
         }
     }
 
+    /// Frames that carry a live table stamp: the stamps taken less the
+    /// stamps returned (the twins count their ledger bitmaps).
     pub fn live_count(&self) -> usize {
         self.live.load(Ordering::Acquire)
+            .saturating_sub(self.freed.load(Ordering::Acquire))
     }
 
     /// Bitmap index for a ppn (None outside the ledger window)
