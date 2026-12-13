@@ -435,11 +435,17 @@ impl Zone {
                             self.free_pages.load(Ordering::Relaxed)
                         );
                     }
-                    self.free_area[0].free_list.store(next, Ordering::Release);
-                    drained += 1;
-                    leaked += 1;
-                    head = next;
-                    continue;
+                        self.free_area[0].free_list.store(next, Ordering::Release);
+                        // The next block is first now.
+                        if next != FREE_LIST_NULL {
+                            if let Some(p) = super::edges::page_of(next) {
+                                p.set_prev_free(FREE_LIST_NULL);
+                            }
+                        }
+                        drained += 1;
+                        leaked += 1;
+                        head = next;
+                        continue;
                 }
                 // A clear OnFreelist here (rc==0) is counter/list desync —
                 // the pop itself relinks the frame consistently; report the
@@ -455,6 +461,12 @@ impl Zone {
                 }
                 // Pop: head := next (Release pairs with the free-side push).
                 self.free_area[0].free_list.store(next, Ordering::Release);
+                // The next block is first now.
+                if next != FREE_LIST_NULL {
+                    if let Some(p) = super::edges::page_of(next) {
+                        p.set_prev_free(FREE_LIST_NULL);
+                    }
+                }
                 // Descriptor init INSIDE the zone lock (review MM-H2):
                 // leaving refcount=0 (free-looking) outside the lock let a
                 // concurrent free path treat these pages as buddies and
@@ -569,19 +581,27 @@ impl Zone {
                     // covers exactly those).
                     let excess = block_n - n_take;
                     if excess > 0 {
-                        let mut h = self.free_area[0].free_list.load(Ordering::Acquire);
-                        for j in (0..excess).rev() {
-                            if let Some(p) = page_desc(block + n_take + j) {
+                        let first = block + n_take;
+                        let old_head = self.free_area[0].free_list.load(Ordering::Acquire);
+                        // The members go on the list in address order, the
+                        // first of them ahead of the old head.
+                        for j in 0..excess {
+                            if let Some(p) = page_desc(first + j) {
                                 // SAFETY: member of the just-popped block;
                                 // zone lock held.
                                                             p.set_refcount(0);
                                 p.set_order(0);
-                                p.set_next_free(h);
+                                p.set_next_free(if j + 1 < excess { first + j + 1 } else { old_head });
+                                p.set_prev_free(if j == 0 { FREE_LIST_NULL } else { first + j - 1 });
                                 p.set_flag(PageFlag::OnFreelist);
                             }
-                            h = block + n_take + j;
                         }
-                        self.free_area[0].free_list.store(h, Ordering::Release);
+                        if old_head != FREE_LIST_NULL {
+                            if let Some(p) = page_desc(old_head) {
+                                p.set_prev_free(first + excess - 1);
+                            }
+                        }
+                        self.free_area[0].free_list.store(first, Ordering::Release);
                         self.free_area[0].nr_free.fetch_add(excess, Ordering::Relaxed);
                     }
                     continue;
@@ -961,7 +981,7 @@ impl Zone {
         }
     }
 
-    /// Add block to free list
+    /// Add block to free list (at the head, the reference's list_add)
     fn add_to_free_list(&self, pfn: usize, order: usize) {
         // R25-4: every page joining a freelist takes refcount 0 — split
         // buddies previously re-entered with the parent allocation's
@@ -980,8 +1000,16 @@ impl Zone {
         if let Some(page) = page_desc(pfn) {
             // SAFETY: pfn is from alloc_pages (valid), lock is held.
                     page.set_next_free(head);
+            page.set_prev_free(FREE_LIST_NULL);
             page.set_flag(PageFlag::OnFreelist);
             page.set_order(order as u8);
+        }
+        // The old head is no longer first.
+        if head != FREE_LIST_NULL {
+            if let Some(first) = page_desc(head) {
+                // head came from this free list under the zone lock (INV-MM-2).
+                first.set_prev_free(pfn);
+            }
         }
 
         // Set new head
@@ -997,9 +1025,15 @@ impl Zone {
         // Update Page descriptor's free list pointers
         if let Some(page) = page_desc(pfn) {
             // SAFETY: pfn is within zone range, called during init (single-threaded).
-                    page.set_next_free(head);
+            page.set_next_free(head);
+            page.set_prev_free(FREE_LIST_NULL);
             page.set_order(order as u8);
             page.set_flag(PageFlag::OnFreelist);
+        }
+        if head != FREE_LIST_NULL {
+            if let Some(first) = page_desc(head) {
+                first.set_prev_free(pfn);
+            }
         }
 
         // Set new head
@@ -1010,44 +1044,44 @@ impl Zone {
         self.free_pages.fetch_add(1usize << order, Ordering::Relaxed);
     }
 
-    /// Remove block from free list
+    /// Remove block from free list: the reference's list_del — two
+    /// pointer updates whatever the block's position (every buddy merge
+    /// takes its buddy out of the list, and the lists hold thousands of
+    /// blocks; walking to the block from the head kept the zone lock and
+    /// interrupts off for seconds on one munmap).
     fn remove_from_free_list(&self, pfn: usize, order: usize) {
         let head = self.free_area[order].free_list.load(Ordering::Acquire);
-
-        if head == pfn {
-            // Removing head, get next from Page descriptor
-            let next = {
-                // pfn is from the free list, lock held (INV-MM-2).
-                match super::edges::page_ref_of(pfn) {
-                    Some(page) => page.next_free(),
-                    None => FREE_LIST_NULL,
+        match super::edges::page_ref_of(pfn) {
+            // pfn is on the free list, lock held (INV-MM-2).
+            Some(page) => {
+                let prev = page.prev_free();
+                let next = page.next_free();
+                if head == pfn {
+                    debug_assert!(prev == FREE_LIST_NULL);
+                    self.free_area[order].free_list.store(next, Ordering::Release);
+                } else {
+                    debug_assert!(super::edges::page_ref_of(prev)
+                        .is_some_and(|before| before.next_free() == pfn));
+                    if let Some(before) = super::edges::page_ref_of(prev) {
+                        before.set_next_free(next);
+                    }
                 }
-            };
-            self.free_area[order].free_list.store(next, Ordering::Release);
-        } else {
-            // Need to walk the list to find and remove
-            let mut prev = head;
-            loop {
-                if prev == FREE_LIST_NULL {
-                    break;
+                debug_assert!(next == FREE_LIST_NULL
+                    || super::edges::page_ref_of(next)
+                        .is_some_and(|after| after.prev_free() == pfn));
+                if next != FREE_LIST_NULL {
+                    if let Some(after) = super::edges::page_ref_of(next) {
+                        after.set_prev_free(if head == pfn { FREE_LIST_NULL } else { prev });
+                    }
                 }
-
-                // prev_page from the chain, lock held (INV-MM-2).
-                let Some(prev_page) = super::edges::page_of(prev) else {
-                    break;
-                };
-
-                let next = prev_page.next_free();
-                if next == pfn {
-                    // Found it, update prev's next pointer
-                    let new_next = match super::edges::page_ref_of(pfn) {
-                        Some(target) => target.next_free(),
-                        None => FREE_LIST_NULL,
-                    };
-                    prev_page.set_next_free(new_next);
-                    break;
+            }
+            // No descriptor for a block said to be on the list: the old
+            // stance for a missing descriptor, kept — drop the rest of
+            // the list it heads.
+            None => {
+                if head == pfn {
+                    self.free_area[order].free_list.store(FREE_LIST_NULL, Ordering::Release);
                 }
-                prev = next;
             }
         }
 

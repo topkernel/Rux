@@ -195,6 +195,8 @@ pub enum PageType {
 /// - rmap_alt: 48 bytes (rmap slots 1..3: (mm ptr, vpn) pairs)
 /// - _type: 4 bytes (page type)
 /// - next_free: 8 bytes (free list pointer, for allocator)
+/// - prev_free: 8 bytes (free list back pointer; the field fills the
+///   struct's tail padding, the descriptor stays 128 bytes)
 /// - lru_next: 8 bytes (LRU next PFN)
 /// - lru_prev: 8 bytes (LRU prev PFN — doubly-linked LRU, O(1) unlink)
 ///
@@ -254,6 +256,15 @@ pub struct Page {
     /// Free list pointer (for allocator internal use)
     next_free: AtomicUsize,
 
+    /// Free list back pointer: the PFN of the block ahead of this one on
+    /// its zone free list, FREE_LIST_NULL (usize::MAX) at the head. The
+    /// zone's free lists are doubly linked (the reference's page->lru):
+    /// taking a block out of the middle of a list — what every buddy
+    /// merge does — then does not depend on where the block sits. Only
+    /// meaningful while PageFlag::OnFreelist is set; set together with
+    /// next_free by the list operations in mm/zone.rs.
+    prev_free: AtomicUsize,
+
     /// LRU next pointer (PFN of next page in LRU list, 0 = end of list)
     /// Used for doubly-linked LRU lists; separate from mapping/index (rmap).
     lru_next: AtomicUsize,
@@ -263,6 +274,10 @@ pub struct Page {
     /// walk per reclaim (review 4.11).
     lru_prev: AtomicUsize,
 }
+
+// The vmemmap reservation is sized for a 128-byte descriptor; a field
+// that does not fit the padding would index past it.
+const _: () = assert!(core::mem::size_of::<Page>() == 128);
 
 /// Map count initial offset value (-1 means unmapped)
 pub const PAGE_MAPCOUNT_BIAS: i32 = -1;
@@ -429,6 +444,7 @@ impl Page {
             },
             _type: AtomicU32::new(PageType::Normal as u32),
             next_free: AtomicUsize::new(usize::MAX),  // FREE_LIST_NULL
+            prev_free: AtomicUsize::new(usize::MAX),  // FREE_LIST_NULL
             lru_next: AtomicUsize::new(0),
             lru_prev: AtomicUsize::new(0),
         }
@@ -461,6 +477,7 @@ impl Page {
         // hits were all false positives). Reset it here; the criterion is
         // reliable again.
         self.next_free.store(usize::MAX, Ordering::Release);
+        self.prev_free.store(usize::MAX, Ordering::Release);
         self.flags.clear(PageFlag::OnFreelist);
     }
 
@@ -852,6 +869,18 @@ impl Page {
     #[inline]
     pub(crate) fn set_next_free(&self, pfn: usize) {
         self.next_free.store(pfn, Ordering::Release);
+    }
+
+    /// Get the free list back pointer (FREE_LIST_NULL at the head)
+    #[inline]
+    pub(crate) fn prev_free(&self) -> usize {
+        self.prev_free.load(Ordering::Acquire)
+    }
+
+    /// Set the free list back pointer
+    #[inline]
+    pub(crate) fn set_prev_free(&self, pfn: usize) {
+        self.prev_free.store(pfn, Ordering::Release);
     }
 
     // ========== Buddy allocator operations ==========
