@@ -59,4 +59,6 @@ timeout "$TIMEOUT" qemu-system-riscv64 -M virt -accel tcg,thread=single \
   -append "root=/dev/vda rw init=/test/ltpscan console=ttyS0 $EXTRA" \
   > "$LOG" 2>&1 || true
 echo "=== log: $LOG (tail) ==="
-grep -E "^RES\||ALLOCTHROW|blocked for more|DEADLOCK|panic" "$LOG" | tail -10 | cut -c1-180
+# -a: the kernel's NMI-context reports can put NUL bytes into the serial
+# log; without it grep answers "binary file matches" and prints no line.
+grep -aE "^RES\||ALLOCTHROW|blocked for more|DEADLOCK|panic" "$LOG" | tail -10 | cut -c1-180
