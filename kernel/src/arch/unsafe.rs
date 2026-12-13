@@ -5787,18 +5787,6 @@ pub mod riscv64 {
                         let pte1 = parent_table1.get(vpn1);
 
                         if !pte1.is_valid() {
-                            // copy_nonpresent_pte(): a swapped-out page is
-                            // inherited — the child takes the same swap entry
-                            // and a reference on the slot.
-                            if crate::mm::swap::is_swap_entry(pte1.bits()) {
-                                if !crate::mm::swap::swap_duplicate(
-                                    crate::mm::swap::swap_entry_type(pte1.bits()),
-                                    crate::mm::swap::swap_entry_offset(pte1.bits()),
-                                ) {
-                                    return None;
-                                }
-                                child_table1_ref.set(vpn1, pte1);
-                            }
                             continue;
                         }
 
@@ -5839,6 +5827,20 @@ pub mod riscv64 {
                             let pte0 = parent_table0.get(vpn0);
 
                             if !pte0.is_valid() {
+                                // copy_nonpresent_pte(): a swapped-out page is
+                                // inherited — the child takes the same swap entry
+                                // and a reference on the slot. The entry sits
+                                // in the leaf table: a swap-out replaces leaf
+                                // PTEs, never a pointer of the level above.
+                                if crate::mm::swap::is_swap_entry(pte0.bits()) {
+                                    if !crate::mm::swap::swap_duplicate(
+                                        crate::mm::swap::swap_entry_type(pte0.bits()),
+                                        crate::mm::swap::swap_entry_offset(pte0.bits()),
+                                    ) {
+                                        return None;
+                                    }
+                                    child_table0_ref.set(vpn0, pte0);
+                                }
                                 continue;
                             }
 
