@@ -317,34 +317,110 @@ static OOM_KILL_DISABLE: core::sync::atomic::AtomicU8 =
 // Content application (writes)
 // ============================================================================
 
+/// strstrip(): drop the leading and trailing isspace() bytes of a write.
 fn trim(input: &[u8]) -> &str {
-    let s = core::str::from_utf8(input).unwrap_or("");
-    s.trim()
+    fn is_space(b: u8) -> bool {
+        matches!(b, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
+    }
+    let mut start = 0;
+    let mut end = input.len();
+    while start < end && is_space(input[start]) {
+        start += 1;
+    }
+    while end > start && is_space(input[end - 1]) {
+        end -= 1;
+    }
+    core::str::from_utf8(&input[start..end]).unwrap_or("")
+}
+
+/// kstrtoint(text, 0) on a stripped text: an optional sign, then "0x"/"0X"
+/// hexadecimal, a leading "0" octal, or decimal digits. EINVAL when no
+/// digit follows or a character is left over, ERANGE when the value does
+/// not fit an int.
+pub(crate) fn kstrtoint(text: &str) -> Result<i32, i32> {
+    let einval = errno::Errno::InvalidArgument.as_neg_i32();
+    let erange = errno::Errno::ResultTooLarge.as_neg_i32();
+    let bytes = text.as_bytes();
+    let (negative, mut digits) = match bytes.first() {
+        Some(b'-') => (true, &bytes[1..]),
+        Some(b'+') => (false, &bytes[1..]),
+        _ => (false, bytes),
+    };
+    // _parse_integer_fixup_radix(): base 0 autodetects.
+    let radix: u32 = if digits.first() == Some(&b'0') {
+        if matches!(digits.get(1), Some(b'x' | b'X')) {
+            digits = &digits[2..];
+            16
+        } else {
+            8
+        }
+    } else {
+        10
+    };
+    let mut magnitude = 0u64;
+    let mut consumed = 0usize;
+    let mut out_of_range = false;
+    for &b in digits {
+        // _parse_integer(): stops at the first character that is not a digit.
+        let digit = match char::from(b).to_digit(radix) {
+            Some(d) => d,
+            None => break,
+        };
+        consumed += 1;
+        match magnitude
+            .checked_mul(u64::from(radix))
+            .and_then(|v| v.checked_add(u64::from(digit)))
+        {
+            Some(v) => magnitude = v,
+            None => out_of_range = true,
+        }
+    }
+    if consumed == 0 {
+        return Err(einval);
+    }
+    // _kstrtoull(): one newline may follow the digits; nothing else may.
+    let rest = &digits[consumed..];
+    let rest = if rest.first() == Some(&b'\n') { &rest[1..] } else { rest };
+    if !rest.is_empty() {
+        return Err(einval);
+    }
+    if out_of_range {
+        return Err(erange);
+    }
+    let value = if negative {
+        -(magnitude as i128)
+    } else {
+        magnitude as i128
+    };
+    i32::try_from(value).map_err(|_| erange)
 }
 
 fn apply_procs(node: &Arc<CgroupNode>, input: &str) -> i32 {
-    match input.parse::<u32>() {
-        Ok(pid) => match cgroup::cgroup_migrate_target(pid)
-            .map(|task| cgroup::cgroup_attach_task(node, task))
-        {
-            Ok(()) => 0,
-            Err(e) => e,
-        },
-        Err(_) => errno::Errno::InvalidArgument.as_neg_i32(),
+    // cgroup_procs_write_start(): a number that does not parse (an
+    // out-of-range one included) or a negative pid is EINVAL.
+    let pid = match kstrtoint(input) {
+        Ok(pid) if pid >= 0 => pid as u32,
+        _ => return errno::Errno::InvalidArgument.as_neg_i32(),
+    };
+    match cgroup::cgroup_migrate_target(pid)
+        .map(|task| cgroup::cgroup_attach_task(node, task))
+    {
+        Ok(()) => 0,
+        Err(e) => e,
     }
 }
 
 /// cgroup.kill write (cgroup_kill_write): "1" SIGKILLs every task of the
 /// cgroup and of its descendants. A value that is not an integer is
-/// EINVAL; any other integer is ERANGE.
+/// EINVAL; any other integer, or one out of int range, is ERANGE.
 pub(crate) fn apply_kill(node: &Arc<CgroupNode>, input: &str) -> i32 {
-    match input.parse::<i32>() {
+    match kstrtoint(input) {
+        Err(e) => e,
         Ok(1) => {
             cgroup::cgroup_kill(node);
             0
         }
         Ok(_) => errno::Errno::ResultTooLarge.as_neg_i32(),
-        Err(_) => errno::Errno::InvalidArgument.as_neg_i32(),
     }
 }
 

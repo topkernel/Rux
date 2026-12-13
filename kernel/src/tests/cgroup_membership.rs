@@ -148,6 +148,37 @@ pub fn test_cgroup_membership() {
         test_fail("cgroup.kill", "unexpected errno for a refused value or for 1");
     }
 
+    // 7. kstrtoint(text, 0): base autodetect, the newline tail, and the
+    //    EINVAL / ERANGE split.
+    let einval = -crate::errno::constants::EINVAL;
+    let erange = -crate::errno::constants::ERANGE;
+    let parsed = [
+        ("0", Ok(0)),
+        ("313", Ok(313)),
+        ("+5", Ok(5)),
+        ("-5", Ok(-5)),
+        ("0x10", Ok(16)),
+        ("010", Ok(8)),
+        ("1\n", Ok(1)),
+        ("", Err(einval)),
+        ("0x", Err(einval)),
+        ("08", Err(einval)),
+        ("5x", Err(einval)),
+        ("5 5", Err(einval)),
+        ("1\n\n", Err(einval)),
+        ("2147483648", Err(erange)),
+        ("-2147483649", Err(erange)),
+        ("99999999999999999999999", Err(erange)),
+    ];
+    let parsed_ok = parsed
+        .iter()
+        .all(|(text, want)| crate::fs::cgroup::kstrtoint(text) == *want);
+    if parsed_ok {
+        test_pass("cgroup control-file number parsing matches kstrtoint(text, 0)");
+    } else {
+        test_fail("kstrtoint", "a case of the base-autodetect/errno table failed");
+    }
+
     // Cleanup: detach the synthetic task, take it out of the pid hash,
     // drop the two cgroups. Both held members during the test; once the
     // last one has left each must be removable.
