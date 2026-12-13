@@ -4366,6 +4366,7 @@ pub fn sys_signalfd4_impl(args: SyscallArgs) -> i64 {
     signalfd_register(
         current,
         &edges::boxed_ref(sfd_ptr as *const SignalFd).wait_queue as *const _,
+        file.file_id,
     );
 
     let new_fd = match fdtable.alloc_fd() {

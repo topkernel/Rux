@@ -689,7 +689,7 @@ pub fn epoll_wake_unregister(file_id: u64, ep: *mut u8) {
 /// Wrapper so the raw-pointer registry is `Send` (access under the lock).
 pub struct SignalfdWakeRegistry {
     pub bindings: alloc::vec::Vec<
-        (*mut crate::process::task::Task, *const crate::process::wait::WaitQueueHead),
+        (*mut crate::process::task::Task, *const crate::process::wait::WaitQueueHead, u64),
     >,
 }
 
@@ -719,28 +719,44 @@ pub fn signalfd_notify_task(task: *mut crate::process::task::Task) {
             );
         }
     }
-    for (owner, wq) in registry.bindings.iter() {
+    // Registry ids of the descriptors woken below (the epoll re-arm runs
+    // after the registry lock is released: it takes the epoll locks).
+    let mut fids = [0u64; 16];
+    let mut n_fids = 0usize;
+    for (owner, wq, fid) in registry.bindings.iter() {
         if *owner == task {
             // wq points into a boxed SignalFd alive until its close op
             // unregisters it (close runs only on the last Arc ref) —
             // INV-SYSC-2 reachability arm.
             boxed_ref(*wq as *mut crate::process::wait::WaitQueueHead).wake_up_all();
+            if n_fids < fids.len() {
+                fids[n_fids] = *fid;
+                n_fids += 1;
+            }
         }
+    }
+    drop(registry);
+    // Readiness rose (a masked signal is pending): re-arm the
+    // edge-triggered epoll entries of these descriptors, after the wake
+    // above ordered it (epoll_notify_file_after_wake).
+    for fid in &fids[..n_fids] {
+        epoll_notify_file_after_wake(*fid);
     }
 }
 
 pub fn signalfd_register(
     task: *mut crate::process::task::Task,
     wq: *const crate::process::wait::WaitQueueHead,
+    fid: u64,
 ) {
     let mut registry = SIGNALFD_WAKE_REGISTRY.lock_irqsave();
-    if !registry.bindings.iter().any(|(t, q)| *t == task && *q == wq) {
-        registry.bindings.push((task, wq));
+    if !registry.bindings.iter().any(|(t, q, _)| *t == task && *q == wq) {
+        registry.bindings.push((task, wq, fid));
     }
 }
 
 pub fn signalfd_unregister(wq: *const crate::process::wait::WaitQueueHead) {
     let mut registry = SIGNALFD_WAKE_REGISTRY.lock_irqsave();
-    registry.bindings.retain(|(_, q)| *q != wq);
+    registry.bindings.retain(|(_, q, _)| *q != wq);
 }
 
