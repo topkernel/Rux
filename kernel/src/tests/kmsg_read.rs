@@ -199,8 +199,10 @@ pub fn test_kmsg_read() {
     }
 
     // A reader that waits ends when it is sent a signal: the read returns
-    // the restart sentinel, and the signal is handled on the way out.
+    // the restart sentinel (on the way out to user mode the signal path
+    // restarts the read, or reports EINTR).
     let mut ended = false;
+    let mut note = alloc::format!("kthread spawn failed");
     if let Some(thread) = start_reader(0) {
         let parked = wait_until(|| {
             thread.state().is_interruptible() || outcome_set()
