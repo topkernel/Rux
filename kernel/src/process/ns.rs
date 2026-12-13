@@ -1408,71 +1408,71 @@ pub fn setns(fd: i32, nstype: u64) -> Result<(), i32> {
     Ok(())
 }
 
-/// setns(CLONE_NEWNS) root re-anchoring — the pivot_root counterpart.
+/// setns(CLONE_NEWNS): the caller's root AND working directory become the
+/// target namespace's root.
 ///
-/// Reference behavior: switching mount namespaces revalidates the task's
-/// fs->root/cwd against the NEW namespace's mount tree; when the root is
-/// not reachable there it is reset to the new ns's root. Rux has one
-/// global dentry tree, so the ns "root" is the pivot anchor recorded by
-/// sys_pivot_root (a dentry distinct from the global root ⇔ this ns was
-/// pivoted). Two directions matter for OH beget's sandbox model:
-///  - EnterDefaultNamespace: a task pivoted into the sandbox jumps back
-///    to the real "/" (init does this right after `make sandbox ...`;
-///    without it init stays jailed → mkdir /storage/media ENOENT →
-///    StartUser(100) never runs → no launcher).
-///  - EnterSandbox: a task entering the pivoted sandbox ns gets the
-///    sandbox root as its "/" (every /system/bin service child).
-/// A plain-chrooted (non-pivot) task keeps its jail across setns —
-/// chroot is fs state, not namespace state.
+/// Reference mntns_install(): once the new namespace is installed the
+/// caller's fs_struct gets the namespace root as both pwd and root
+/// (`set_fs_pwd(fs, &root); set_fs_root(fs, &root);`), whatever they were
+/// before. A chroot or pivot_root jail does not survive a setns, and
+/// neither does a cwd that lies inside a sandbox skeleton: OH init builds
+/// each sandbox in a private namespace (chdir(rootPath), pivot_root,
+/// umount2(".", MNT_DETACH)) and returns to the default namespace with
+/// setns. The cwd must come back to "/" with it, because every service
+/// init forks afterwards inherits it, and a default-namespace service
+/// that resolves a relative path against the skeleton directory sees
+/// none of the sandbox's binds (appspawn's
+/// opendir("system/lib64/extensionability") failed with ENOENT, so no
+/// extension ability could be loaded).
+///
+/// Rux has one global dentry tree, so the namespace root is the pivot
+/// target dentry recorded by sys_pivot_root (a dentry distinct from the
+/// global root ⇔ this namespace was pivoted); an unpivoted namespace has
+/// the global root. The cwd is recorded WITH its dentry so that relative
+/// lookups start at the namespace root.
 fn reanchor_root_for_mnt_ns(task: &mut Task, ns: &Arc<MountNamespace>) {
     let Some(fs) = task.fs_arc() else { return };
+    let was_pivoted = fs.root_is_pivot();
+    let root_moves = |to: &Arc<crate::fs::dentry::Dentry>| {
+        fs.root_dentry()
+            .map_or(true, |rd| !Arc::ptr_eq(&rd, to))
+    };
     let global_root = crate::fs::vfs::get_vfs_root();
     let ns_root = ns
         .root
         .lock()
         .clone()
         .or_else(|| global_root.clone());
-    // Pivoted ⇔ the ns root anchor is not the global VFS root.
-    let ns_is_pivoted = match (&ns_root, &global_root) {
-        (Some(n), Some(g)) => !Arc::ptr_eq(n, g),
-        // No global root recorded (pre-boot): treat as non-pivoted.
-        (Some(_), None) => false,
-        (None, _) => false,
-    };
+    let Some(ns_root) = ns_root else { return };
 
-    if ns_is_pivoted {
-        let pivot_root = ns_root.unwrap();
-        let same_root = fs
-            .root_dentry()
-            .map(|rd| Arc::ptr_eq(&rd, &pivot_root))
-            .unwrap_or(false);
-        if !same_root {
-            let path = pivot_root.build_path();
-            fs.set_root_with_dentry(path.as_bytes(), Some(pivot_root));
-            fs.set_root_is_pivot(true);
-            // cwd outside the new root resets to it (pivot discipline).
-            let cwd = task.get_cwd();
-            let cwd_norm = crate::fs::path::path_normalize(
-                core::str::from_utf8(&cwd).unwrap_or("/"),
-            );
-            if cwd_norm != "/" && !cwd_norm.starts_with(path.as_str()) {
-                fs.set_cwd(b"/");
-            }
-            crate::pr_info!(
-                "setns-mnt: pid {} re-anchored into pivoted ns root '{}'",
-                task.pid(),
-                path
-            );
-        }
-    } else if fs.root_is_pivot() {
-        // Leaving a pivoted ns for a non-pivoted one: root back to "/".
-        if let Some(g) = global_root.as_ref() {
-            fs.set_root_with_dentry(b"/", Some(g.clone()));
-            fs.set_root_is_pivot(false);
+    let is_global = global_root
+        .as_ref()
+        .map_or(false, |g| Arc::ptr_eq(g, &ns_root));
+    if is_global {
+        // The namespace root is the global root: the plain unjailed state
+        // (no root dentry recorded, so lookups keep their fast path).
+        let moves = root_moves(global_root.as_ref().unwrap());
+        fs.set_root(b"/");
+        fs.set_cwd(b"/");
+        fs.set_root_is_pivot(false);
+        if was_pivoted && moves {
             crate::pr_info!(
                 "setns-mnt: pid {} pivoted root reset to '/' (default ns)",
                 task.pid()
             );
         }
+        return;
+    }
+    let moves = root_moves(&ns_root);
+    let path = ns_root.build_path();
+    fs.set_root_with_dentry(path.as_bytes(), Some(ns_root.clone()));
+    fs.set_root_is_pivot(true);
+    fs.set_cwd_with_dentry(path.as_bytes(), Some(ns_root));
+    if moves {
+        crate::pr_info!(
+            "setns-mnt: pid {} re-anchored into pivoted ns root '{}'",
+            task.pid(),
+            path
+        );
     }
 }
