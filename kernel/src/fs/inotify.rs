@@ -159,6 +159,9 @@ pub struct InotifyInstance {
     inner: Spinlock<InotifyInner>,
     /// Readers blocked on an empty queue.
     wait_queue: WaitQueueHead,
+    /// Registry id of the instance's File (set by inotify_init1 before
+    /// the descriptor exists): the edge-triggered epoll re-arm below.
+    epoll_fid: core::sync::atomic::AtomicU64,
 }
 
 impl InotifyInstance {
@@ -171,6 +174,23 @@ impl InotifyInstance {
                 overflow: false,
             }),
             wait_queue: WaitQueueHead::new(),
+            epoll_fid: core::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// Bind the instance's File's registry id (inotify_init1).
+    pub fn set_epoll_fid(&self, fid: u64) {
+        self.epoll_fid.store(fid, Ordering::Release);
+    }
+
+    /// Readiness rose (an event was queued): re-arm the edge-triggered
+    /// epoll entries of this instance. The reference's event wake runs
+    /// ep_poll_callback off the file's wait queue; here the callers
+    /// woke that queue first (epoll_notify_file_after_wake).
+    fn notify_epoll(&self) {
+        let fid = self.epoll_fid.load(Ordering::Acquire);
+        if fid != 0 {
+            crate::fs::event_notify::epoll_notify_file_after_wake(fid);
         }
     }
 
@@ -267,6 +287,7 @@ impl InotifyInstance {
             }
         }
         self.wait_queue.wake_up_all();
+        self.notify_epoll();
     }
 }
 
@@ -468,6 +489,7 @@ pub fn inotify_init1(flags: u32) -> Result<usize, i32> {
     let instance = Arc::new(InotifyInstance::new());
     // Ownership: the raw Arc reference lives in private_data until the
     // close op reclaims it (pipe.rs discipline).
+    instance.set_epoll_fid(file.file_id);
     file.set_private_data(Arc::into_raw(instance) as *mut u8);
 
     // (unsafe-slim r3) get_file_fd_install is safe (un-signed, verified).
@@ -625,6 +647,7 @@ pub fn inotify_rm_watch(fd: usize, wd: i32) -> Result<(), i32> {
 
     // Wake readers parked on the queue we just appended to.
     instance.wait_queue.wake_up_all();
+    instance.notify_epoll();
     Ok(())
 }
 
