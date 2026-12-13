@@ -144,7 +144,12 @@ static NMI_RECV: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS]
 /// Serviced-tick count (procfs TIMER_COUNT) snapshot taken at the
 /// previous NMI. is_hardlockup compares consecutive samples.
 static PREV_TICKS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
-/// Consecutive NMIs with a frozen tick count.
+/// When the previous sample was taken (the NMI the PREV_TICKS value
+/// came from). A frozen count says something only between two samples
+/// that are a period apart; see nmi_entry.
+static PREV_TS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+/// Consecutive samples with a frozen tick count, each pair of them a
+/// period apart.
 static STREAK: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 /// When the tick count last ADVANCED (the streak base — elapsed is
 /// measured from here, matching the reference's touch_ts semantics).
@@ -493,7 +498,9 @@ pub fn nmi_entry(regs: *mut crate::arch::pt_regs::PtRegs, cpu: usize) {
     let now = now_ns();
     let ticks = crate::fs::procfs::interrupts::timer_count(cpu);
     let prev = PREV_TICKS[cpu].load(Ordering::Acquire);
+    let prev_at = PREV_TS[cpu].load(Ordering::Acquire);
     PREV_TICKS[cpu].store(ticks, Ordering::Release);
+    PREV_TS[cpu].store(now, Ordering::Release);
 
     if prev == 0 {
         // First sample for this CPU (or the CPU has never ticked — the
@@ -510,6 +517,21 @@ pub fn nmi_entry(regs: *mut crate::arch::pt_regs::PtRegs, cpu: usize) {
         PROGRESS_TS[cpu].store(now, Ordering::Release);
         STREAK[cpu].store(0, Ordering::Release);
         REPORTED[cpu].store(false, Ordering::Release);
+        return;
+    }
+
+    // A frozen count is evidence only between two samples that are a
+    // period apart. The reference's samples are spaced by the overflow
+    // period of its own perf counter; these arrive as NMI IPIs, and one
+    // NMI can run this handler again without a second one being sent
+    // (measured with the per-CPU counters read through the debugger's
+    // stub: a pass that delivers one NMI per CPU ran the handler twice
+    // on four of them). Samples microseconds apart read the same count
+    // on a healthy CPU, and a third one met the two-sample rule: the
+    // false "stuck for 0s" report of about every second boot. Such a
+    // sample is not a new one: it changes nothing, and the streak keeps
+    // its value for the next sample a period away.
+    if now.saturating_sub(prev_at) < period_ns() / 2 {
         return;
     }
 
