@@ -1286,6 +1286,63 @@ Rules:
     the reference does with that entry before going on. Suite test,
     group `swap slot references`.
 
+33. A walk that builds a structure step by step and can stop part-way
+    releases what it built, or hands it to the one caller that can. The
+    fork's page-table copy returned on every failure after the child's
+    root was allocated (a page-table page that could not be had, a
+    stale swap entry) and left the part of the tree it had built: the
+    references and the map counts it had taken on the parent's pages,
+    the page-cache pins, the slot references and the page-table pages.
+    A fork that failed for want of memory under memory pressure made
+    the pressure worse, by 130 frames per fork in the test (2026-12-14,
+    arch/x86_64/mm/mm_ops.rs, arch/aarch64/mm/mm_ops.rs,
+    arch/unsafe.rs, mm/mm_struct.rs `release_partial_fork_tree`). The
+    release runs where no lock is held that it needs: the teardown
+    takes PTE sections of its own and may schedule, and on two
+    architectures the copy runs under the parent's PTE section. Suite
+    test, group `fork copy failure`.
+
+34. Storage that stands for a hole starts zeroed, where it is
+    allocated, and an allocation flag is honored by the allocator that
+    defines it. `__GFP_ZERO` was declared, named in the allocation
+    trace event, and read by no allocation (the reference's
+    `prep_new_page` zeroes the block). A `FileBuffer` took its
+    page-backed chunk without zeroing, so the part of a chunk nobody
+    had written, a hole of the file, read back the previous owner's
+    bytes of the block (2026-12-14, mm/page_alloc.rs, fs/buffer.rs).
+    The unit test that covers it passed by luck of what the freed
+    block held; a test that frees frames just before it made it fail
+    on x86_64 and on every riscv64 run. Suite tests, groups `__GFP_ZERO`
+    and `file_buffer`.
+
+35. A change that has a copy per architecture is exercised on each
+    architecture by a suite test. The inheritance of rule 32 went on
+    riscv64 into the loop over the level above the leaf table, where a
+    swap entry never sits; x86_64 and aarch64 had it in the leaf loop.
+    The reproducer ran on x86_64 only, and the suite test of that
+    round covered the slot table alone. The copy test of 2026-12-14
+    found it (`failed=false`: on riscv64 the fork went through a
+    stale entry). Write the test before the second copy, and run the
+    suite on every architecture the change has a copy for.
+
+36. A mapping that has a backing object merges only where its offset
+    continues the neighbour's extent, for every type that has a backing
+    object; two attachments of one shared memory segment are two
+    records. And a detach removes the records of its own attachment,
+    as `ksys_shmdt` walks them (a whole attachment, or the fragments
+    an mprotect or a munmap left), not the record that contains the
+    address. Here shared memory was let off the offset test (a rule of
+    2026-09-23), two adjacent attachments became one record, and the
+    first `shmdt` of the pair removed the other thread's attachment
+    too: LTP `shm_test`, a thread dead with SIGSEGV one page before
+    the end of its segment, and `shmt08` (2026-12-13, mm/vma.rs
+    `can_merge`, ipc/sysv_shm.rs `shmdt_pieces`). An attach that names
+    no address chooses the address and inserts the record under one
+    write hold, as `do_shmat` holds `mmap_write_lock` across
+    `get_unmapped_area` and `mmap_region`; chosen under a read hold
+    and inserted later, two threads got the same gap and the second
+    attach failed with ENOMEM. Suite test, group `shm attach pair`.
+
 - [ ] Reference implementation consulted (diff cites the function)?
 - [ ] A name of an attribute that the reference acts on (a list of
       POSIX, a security label, a capability of a file): is it acted on
@@ -1414,6 +1471,21 @@ Rules:
       what does it do with an entry that is not present (a swap entry,
       a migration entry), and is that the reference's handling of it
       (suite test, group `swap slot references`)?
+- [ ] A function that takes references, pins or pages step by step and
+      can return early: what releases them on each early return, is the
+      release run where no lock is held that the release takes itself,
+      and does a test stop it part-way and compare the counts (suite
+      test, group `fork copy failure`)?
+- [ ] A caller that needs zeroed memory: does the allocation ask for it
+      (`__GFP_ZERO`, `get_zeroed_page`), and does its test dirty the
+      storage first (suite tests, groups `__GFP_ZERO`, `file_buffer`)?
+- [ ] A change that has a copy per architecture: does one suite test
+      reach the changed code on each architecture, and was the suite
+      run on each (rule 35)?
+- [ ] A change to the merge rule of mapping records, to how a mapping
+      is placed, or to a detach: does a test map one object twice at
+      adjacent addresses, detach one, and place mappings from several
+      threads at once (suite test, group `shm attach pair`)?
 
 ## 6. Error handling and panic discipline
 

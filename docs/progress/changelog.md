@@ -4,6 +4,36 @@ This document records important changes and fixes to the Rux kernel.
 
 ## [Unreleased]
 
+### 2026-12-14: a failed fork copy releases its tree, a file hole reads zeros, riscv64 inherits the swap entry
+
+Seven commits, `1a0a037da` to `6983f56d7`, from the tests of the LTP
+list and from the unit test written for the first of them.
+
+- The page-table copy of a fork released nothing when it failed after
+  the child's root was allocated: the references taken on the parent's
+  pages, the page-cache pins, the swap slot references and the
+  page-table pages stayed taken, on the three architectures (130
+  frames per failed fork in the test). The copy hands the root back and
+  the caller releases it with the walk a child's exit runs.
+- A `FileBuffer` took its page-backed chunk without zeroing, so the
+  hole of a file read back the previous owner's bytes of the block. The
+  allocator did not act on `__GFP_ZERO`; it zeroes the block now, and
+  the chunk asks for it.
+- The swap entry inheritance of 2026-12-13 stood on riscv64 in the loop
+  above the leaf table and did nothing there; it is in the leaf loop.
+- Two attachments of one shared memory segment are two mapping records,
+  a detach removes its own, and an attach that names no address is
+  placed and inserted under one write hold. LTP `shm_test` died with
+  SIGSEGV in every scan and `shmt08` had failed since at least
+  2026-12-11. The two commits are the irqstack lane's.
+- The aarch64 page-table ledger counted each frame twice and a mapped
+  kernel page once more; `live_count()` now reports the frames that
+  carry a stamp.
+
+LTP over the full list: PASS 1102 against 1101, CRASH 26 against 27,
+FAIL 182 against 183; no test reported worse. Report:
+`docs/test/2026-12-14-fork-copy-release.md`.
+
 ### 2026-12-13: a fork inherits the swap entries of its parent
 
 A child of a fork got zero pages where the parent had pages in swap.

@@ -6170,3 +6170,104 @@ slot references); the other entries that are not present (a migration
 entry, a marker) are still not inherited; there is no swap cache, so a
 page that stays mapped somewhere and is swapped in from its entry is a
 second copy; `VmSwap` reports 0.
+
+## Fork copy release round (2026-12-14): a failed copy kept its tree, a
+## file hole held old bytes, and riscv64 did not inherit the swap entry
+## (ltp-fixes lane)
+
+Evidence: a suite test stops the fork's page-table copy part-way, with
+a stale swap entry behind 64 pages in 64 leaf tables, and compares the
+counts before and after the failed fork. On the kernel before, the
+page-table ledger stood at 276 frames against 146 before: the copy's
+root, one upper table, 64 middle tables and 64 leaf tables stayed
+allocated, and every page kept the reference and the map count the copy
+had taken. The same suite run failed `gap zeros`, a test that had
+passed by luck of what a freed block held: the page-backed chunk of a
+`FileBuffer` was taken without zeroing, and the hole of the file read
+back the previous owner's bytes. On riscv64 the new test failed with
+`failed=false`: the swap entry inheritance of the round before stood in
+the loop above the leaf table and the fork went through the stale
+entry. Report: `docs/test/2026-12-14-fork-copy-release.md`.
+
+What is fixed, the commits `1a0a037da` to `6983f56d7`:
+
+1. **A copy that fails releases what it built.** `copy_page_table_cow`
+   hands the root back through a `partial` argument, and the caller
+   releases it (`release_partial_fork_tree`) with the walk a child's
+   exit runs: the references, the page-cache pins, the slot references
+   and the page-table pages. The release runs where no lock is held
+   that it needs; on riscv64 and aarch64 the copy runs under the
+   parent's PTE section and the release comes after it.
+2. **A hole starts zeroed.** The page allocator acts on `__GFP_ZERO`
+   (`prep_new_page` zeroes the block there), and the chunk of a
+   `FileBuffer` asks for it.
+3. **The swap entry is inherited on riscv64**, in the leaf loop.
+4. **Two attachments of one segment are two records** (the merge rule
+   asks for offset continuity for every type with a backing object,
+   as `can_vma_merge_after` and `_before` do); **a detach removes its
+   own attachment** (the fragment walk of `ksys_shmdt`); **an attach
+   that names no address is placed and inserted under one write hold**
+   (`do_shmat` holds `mmap_write_lock` across `get_unmapped_area` and
+   `mmap_region`). Two commits of the irqstack lane.
+5. **The aarch64 page-table ledger counts each frame once**: `stamp()`
+   is the only raise, and `live_count()` reports the stamps not
+   returned. It counted every frame twice and every kernel page
+   mapped once more.
+
+Where the defects lived: in decisions made by audited unsafe walkers
+and by safe code alike. The copy returned early without an undo; the
+allocator ignored a flag it declared; the inheritance stood one level
+too high in the riscv64 copy; the merge rule exempted one type from a
+test the reference makes on all. No kernel data structure was
+overwritten by the first three: pages and frames stayed allocated, and
+a reader saw old bytes. The fourth removed a mapping under a thread
+that was writing to it. The new test is what found three of the four;
+the fourth was found by a reproducer of the irqstack lane.
+
+Measured after the round, the kernel before it in brackets (main
+`27d69d8eb`, whose kernel is the one built at `a0c8b2ebc`):
+
+- The copy test: 0 frames and 0 references left behind by a failed
+  fork (130 frames, and a reference and a map count on each of 64
+  pages).
+- `__GFP_ZERO`: a dirty block comes back zeroed (with its bytes).
+- `gap zeros`: three rounds of three read zeros (failed three of
+  three).
+- Unit suites 3242 (3216) on x86_64 and 3357 (3331) on riscv64: 26
+  and 26 tests added. On aarch64 the four new groups pass; the suite
+  there stops at `ext4 extent tree walk` on main's tree as well.
+- The aarch64 ledger after a failed fork: 0 frames in the count for
+  the 130 the copy built (260).
+- The LTP list of 1795 tests: PASS 1102 (1101), FAIL 182 (183), CRASH
+  26 (27), TIMEOUT 4 (3), TCONF 448; no test reported worse, no kernel
+  panic, no boot lost, no journal abort in 19 boots. `shmt08` passes
+  (failed); `shm_test` runs to its wall clock with 0 `segfault` lines
+  (3).
+- Tier 1 on the release kernel: 24 of 26 rows in band in the
+  isolated rerun: idle share 97.9, tick 100 per second on both CPUs,
+  context switches 2939 per second, reclaim 0, free memory 1600 MB;
+  null 62 ns, read 398 ns, write 68 ns, nanosleep of 1 ms p99 1.074 ms.
+  The syscall-rate row is the tool's ring overrun (42,587 records
+  dropped). The clock_gettime row (109 against 85.5 ± 17.1) is out of
+  band on main's kernel as well: 123 and 107 there against 109 and 114
+  here, interleaved; the release binary that read 88 ns on 2026-12-13
+  reads 116 now. The kernel is not what moved (report, "Gates").
+- pbench, two boards each, interleaved, in µs: fork + exec 84.0
+  (84.4), fork + exit 46.3 (46.2), COW fault 0.636 (0.646), anonymous
+  fault 0.010 (0.010), null 0.050 (0.050), clock_gettime 0.070
+  (0.070), context switch 0.230 (0.230), open + close 0.701 (0.706),
+  open + cached read + close 0.992 (0.992), append 0.902 (0.902),
+  mkdir + rmdir 62.9 (61.3), unlink 14.4 (18.9), write + fsync 5746
+  (6153), sleep of 1 ms 4.497 (4.485). Every row within ± 20 percent;
+  the largest difference is the 24 percent on the fast side of unlink.
+
+Open after the round: Tier 1's clock_gettime row reads 107 to 123 ns
+since 02:46 on 2026-12-14 against 77 to 91 before, on the same release
+binary (88 at 21:50 on 2026-12-13, 116 at 05:51 on 2026-12-14); the
+cause is not found and the gate's baseline for that row no longer
+holds. `proc01` stops its boot in every scan. A write to a loop device
+node reads and writes
+back every 4 KiB block synchronously (the slow part of every `mke2fs`
+in the list; not measured yet); the `ext4` instance registry has 8
+slots and refuses the ninth; the other entries that are not present
+are still not inherited; there is no swap cache; `VmSwap` reports 0.
