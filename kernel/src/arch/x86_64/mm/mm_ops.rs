@@ -2534,6 +2534,22 @@ pub fn copy_page_table_cow(
                             let pte1 = parent_pt.get(vpn1);
 
                     if !pte1.is_valid() {
+                        // copy_nonpresent_pte(): a swapped-out page is
+                        // inherited. The child gets the same swap entry and
+                        // takes a reference on the slot; skipping it handed
+                        // the child a blank page where the parent keeps its
+                        // data (every fork of a process with pages in swap).
+                        // Other non-present leaves (migration entry,
+                        // PROT_NONE marker) are not inherited.
+                        if crate::mm::swap::is_swap_entry(pte1.bits()) {
+                            if !crate::mm::swap::swap_duplicate(
+                                crate::mm::swap::swap_entry_type(pte1.bits()),
+                                crate::mm::swap::swap_entry_offset(pte1.bits()),
+                            ) {
+                                return None;
+                            }
+                            child_pt_ref.set(vpn1, pte1);
+                        }
                         continue;
                     }
 

@@ -1143,6 +1143,18 @@ pub fn copy_page_table_cow(
                     // per-leaf locking here (the lock is not reentrant).
                     let e3 = pt3.get(l3);
                     if !e3.is_valid() {
+                        // copy_nonpresent_pte(): a swapped-out page is
+                        // inherited — the child takes the same swap entry
+                        // and a reference on the slot.
+                        if crate::mm::swap::is_swap_entry(e3.bits()) {
+                            if !crate::mm::swap::swap_duplicate(
+                                crate::mm::swap::swap_entry_type(e3.bits()),
+                                crate::mm::swap::swap_entry_offset(e3.bits()),
+                            ) {
+                                return None;
+                            }
+                            ct3.set(l3, e3);
+                        }
                         continue;
                     }
 
