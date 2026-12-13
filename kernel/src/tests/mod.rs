@@ -759,6 +759,9 @@ pub fn run_all_tests() {
     // cgroup v2 membership hooks on a synthetic task (attach / migrate /
     // fork-inherit / exit-leave): kernel/src/tests/cgroup_membership.rs.
     cgroup_membership::test_cgroup_membership();
+    // cgroup.procs migration permission with the opener's credentials:
+    // kernel/src/tests/cgroup_membership.rs.
+    cgroup_membership::test_cgroup_procs_write_permission();
     // timerfd_create clockid set (kernel/src/tests/timerfd_clockids.rs).
     timerfd_clockids::test_timerfd_clockids();
 

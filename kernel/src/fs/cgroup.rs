@@ -45,7 +45,9 @@ use core::sync::atomic::Ordering;
 use crate::errno;
 use crate::fs::inode::file_type;
 use crate::fs::inode::{Inode, InodeMode, Ino, INodeOps, VfsDirEntry};
+use crate::fs::permission::generic_permission;
 use crate::fs::superblock::{FileSystemType, SuperBlock};
+use crate::process::task::Cred;
 use crate::sched::cgroup::{self, CgroupIattr, CgroupNode, LIMIT_MAX};
 
 // ============================================================================
@@ -395,19 +397,90 @@ pub(crate) fn kstrtoint(text: &str) -> Result<i32, i32> {
     i32::try_from(value).map_err(|_| erange)
 }
 
-fn apply_procs(node: &Arc<CgroupNode>, input: &str) -> i32 {
+/// cgroup_is_descendant(): is `node` `ancestor` itself or below it?
+fn is_descendant(node: &CgroupNode, ancestor: &CgroupNode) -> bool {
+    let mut current = node;
+    loop {
+        if core::ptr::eq(current, ancestor) {
+            return true;
+        }
+        match current.parent.as_deref() {
+            Some(parent) => current = parent,
+            None => return false,
+        }
+    }
+}
+
+/// cgroup_may_write(): may `opener` write the cgroup.procs of `node`?
+/// The inode is built for the check only; no private data is attached.
+fn cgroup_may_write(node: &CgroupNode, opener: &Cred) -> bool {
+    generic_permission(
+        &file_inode_of(node, CgroupFileKind::CgroupProcs),
+        crate::fs::permission::MAY_WRITE,
+        opener,
+    )
+}
+
+/// cgroup_procs_write_permission(): the task that opened the migration file
+/// must be allowed to write the cgroup.procs of the common ancestor of the
+/// migrating task's cgroup (`src`; the root for a task outside the
+/// hierarchy) and of the destination.
+///
+/// The check runs with the OPENER's credentials (the reference overrides
+/// them with file->f_cred), not the writer's. A privileged task must not
+/// migrate through an fd a lesser task opened (LTP cgroup_core01), and an
+/// fd a privileged task opened is not a delegation.
+pub(crate) fn cgroup_procs_write_permission(
+    src: Option<&CgroupNode>,
+    dst: &CgroupNode,
+    opener: &Cred,
+) -> Result<(), i32> {
+    // Find the common ancestor: walk up from src until dst is below it.
+    let mut common = match src {
+        Some(src) => src,
+        None => {
+            let mut top = dst;
+            while let Some(parent) = top.parent.as_deref() {
+                top = parent;
+            }
+            top
+        }
+    };
+    while !is_descendant(dst, common) {
+        match common.parent.as_deref() {
+            Some(parent) => common = parent,
+            None => break,
+        }
+    }
+    if cgroup_may_write(common, opener) {
+        Ok(())
+    } else {
+        Err(errno::Errno::PermissionDenied.as_neg_i32())
+    }
+}
+
+fn apply_procs(node: &Arc<CgroupNode>, input: &str, opener: Option<&Cred>) -> i32 {
     // cgroup_procs_write_start(): a number that does not parse (an
     // out-of-range one included) or a negative pid is EINVAL.
     let pid = match kstrtoint(input) {
         Ok(pid) if pid >= 0 => pid as u32,
         _ => return errno::Errno::InvalidArgument.as_neg_i32(),
     };
-    match cgroup::cgroup_migrate_target(pid)
-        .map(|task| cgroup::cgroup_attach_task(node, task))
-    {
-        Ok(()) => 0,
-        Err(e) => e,
+    let task = match cgroup::cgroup_migrate_target(pid) {
+        Ok(task) => task,
+        Err(e) => return e,
+    };
+    // cgroup_attach_permissions, with the credentials of the opener. A
+    // file opened without a task (kernel-internal) has none to judge.
+    if let Some(opener) = opener {
+        if let Err(e) =
+            cgroup_procs_write_permission(cgroup::task_cgroup(task), node, opener)
+        {
+            return e;
+        }
     }
+    cgroup::cgroup_attach_task(node, task);
+    0
 }
 
 /// cgroup.kill write (cgroup_kill_write): "1" SIGKILLs every task of the
@@ -533,12 +606,17 @@ fn apply_pids_max(node: &CgroupNode, input: &str) -> i32 {
     0
 }
 
-fn apply_content(node: &Arc<CgroupNode>, kind: CgroupFileKind, buf: &[u8]) -> i32 {
+fn apply_content(
+    node: &Arc<CgroupNode>,
+    kind: CgroupFileKind,
+    buf: &[u8],
+    opener: Option<&Cred>,
+) -> i32 {
     let input = trim(buf);
     match kind {
         CgroupFileKind::CgroupProcs | CgroupFileKind::Tasks => {
             // SAFETY: node is a live Arc for the duration of the write.
-            apply_procs(node, input)
+            apply_procs(node, input, opener)
         }
         CgroupFileKind::CgroupSubtreeControl => {
             // SAFETY: see above.
@@ -760,6 +838,17 @@ fn make_dir_inode(node: Arc<CgroupNode>) -> Arc<Inode> {
 
 /// Build a control-file inode.
 fn make_file_inode(node: Arc<CgroupNode>, kind: CgroupFileKind) -> Arc<Inode> {
+    let mut inode = file_inode_of(&node, kind);
+    inode.ops = Some(&CGROUP_INODE_OPS);
+    // SAFETY: see make_dir_inode.
+    inode.private_data = Some(leak_ino_data(node, kind));
+    Arc::new(inode)
+}
+
+/// The control-file inode of `node` with its type, default mode and stored
+/// attributes — what `make_file_inode` builds before the ops and the
+/// private data go in. For checks that only read the attributes.
+fn file_inode_of(node: &CgroupNode, kind: CgroupFileKind) -> Inode {
     let writable = CONTROL_FILES
         .iter()
         .find(|(_, k, _)| *k == kind)
@@ -767,15 +856,12 @@ fn make_file_inode(node: Arc<CgroupNode>, kind: CgroupFileKind) -> Arc<Inode> {
         .unwrap_or(false);
     let mode = if writable { 0o644 } else { 0o444 };
     let mut inode = Inode::new(
-        ino_of_file(&node, kind),
+        ino_of_file(node, kind),
         InodeMode::new(InodeMode::S_IFREG | mode),
     );
     inode.fs_id = crate::fs::inode::FS_ID_CGROUPFS;
-    inode.ops = Some(&CGROUP_INODE_OPS);
-    apply_iattr(&inode, &node, kind);
-    // SAFETY: see make_dir_inode.
-    inode.private_data = Some(leak_ino_data(node, kind));
-    Arc::new(inode)
+    apply_iattr(&inode, node, kind);
+    inode
 }
 
 /// The chmod/chown slot of one inode of `node`: the directory is the
@@ -1113,8 +1199,17 @@ fn cgroupfs_open(inode: &Inode, file: &crate::fs::File) -> i32 {
         None => return 0,
     };
     let content = generate_content(&data.node, data.kind);
+    // file->f_cred for the migration files: cgroup_procs_write_permission
+    // judges the write with the credentials of the opener.
+    let opener = match (data.kind, crate::sched::current()) {
+        (CgroupFileKind::CgroupProcs | CgroupFileKind::Tasks, Some(task)) => {
+            Some(Box::new(task.cred().clone()))
+        }
+        _ => None,
+    };
     let snapshot = Box::new(CgroupFileContent {
         data: content,
+        opener,
     });
     file.set_private_data(Box::into_raw(snapshot) as *mut u8);
     0
@@ -1163,6 +1258,10 @@ pub static CGROUP_INODE_OPS: INodeOps = INodeOps {
 /// Read-side snapshot stored in file.private_data at open time.
 struct CgroupFileContent {
     data: Vec<u8>,
+    /// The credentials of the task that opened the file (the reference's
+    /// file->f_cred), kept for the migration files only: the permission
+    /// to migrate is judged with them, not with the writer's.
+    opener: Option<Box<Cred>>,
 }
 
 fn cgroupfs_file_read(file: &crate::fs::File, buf: &mut [u8]) -> isize {
@@ -1199,7 +1298,9 @@ fn cgroupfs_file_write(file: &crate::fs::File, buf: &[u8]) -> isize {
         Some(d) => d,
         None => return errno::Errno::InvalidArgument.as_neg_i32() as isize,
     };
-    let ret = apply_content(&data.node, data.kind, buf);
+    let opener = crate::fs::edges::file_privdata_ref::<CgroupFileContent>(file)
+        .and_then(|content| content.opener.as_deref());
+    let ret = apply_content(&data.node, data.kind, buf, opener);
     if ret != 0 {
         ret as isize
     } else {

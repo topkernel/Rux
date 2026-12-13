@@ -117,18 +117,26 @@ pub fn test_cgroup_membership() {
     }
 
     // 5. The pid a cgroup.procs write names (cgroup_procs_write_start):
-    //    "0" is the calling task. The pid hash holds the per-CPU idle
-    //    tasks under pid 0, so a literal 0 that reaches the lookup returns
-    //    an idle task, whose membership made the destination cgroup
-    //    permanent EBUSY for rmdir. An unknown pid is ESRCH.
-    let caller = crate::sched::current().map(|c| c as *const Task);
-    let zero_is_caller = match cgroup::cgroup_migrate_target(0) {
-        Ok(t) => caller == Some(t as *const Task) && t.pid() != 0,
-        Err(_) => false,
+    //    "0" is the calling task — its thread-group leader — resolved
+    //    BEFORE the pid hash lookup. The hash holds the per-CPU idle tasks
+    //    under pid 0, so a literal 0 that reaches the lookup returns an
+    //    idle task, whose membership made the destination cgroup
+    //    permanent EBUSY for rmdir. This suite runs in the boot context, a
+    //    task without a thread group: there the answer must be ESRCH (old
+    //    code: an idle task). An unknown pid is ESRCH as well.
+    let esrch = -crate::errno::constants::ESRCH;
+    let zero_ok = match crate::sched::current() {
+        Some(caller) if caller.tgid() != 0 => {
+            let caller = caller as *const Task;
+            match cgroup::cgroup_migrate_target(0) {
+                Ok(t) => core::ptr::eq(t as *const Task, caller),
+                Err(_) => false,
+            }
+        }
+        _ => cgroup::cgroup_migrate_target(0).err() == Some(esrch),
     };
-    let unknown_is_esrch =
-        cgroup::cgroup_migrate_target(T_PID + 5).err() == Some(-crate::errno::constants::ESRCH);
-    if zero_is_caller && unknown_is_esrch {
+    let unknown_is_esrch = cgroup::cgroup_migrate_target(T_PID + 5).err() == Some(esrch);
+    if zero_ok && unknown_is_esrch {
         test_pass("a cgroup.procs write of 0 names the calling task, an unknown pid is ESRCH");
     } else {
         test_fail("cgroup.procs pid resolution", "0 did not name the calling task or an unknown pid was not ESRCH");
@@ -192,5 +200,105 @@ pub fn test_cgroup_membership() {
         test_pass("a cgroup whose members have left is removable");
     } else {
         test_fail("cgroup rmdir", "a cgroup without members or children refused rmdir");
+    }
+}
+
+/// cgroup.procs migration permission (cgroup_procs_write_permission): the
+/// opener of the migration file must be allowed to write the cgroup.procs
+/// of the common ancestor of the source and the destination, judged with
+/// the OPENER's credentials.
+pub fn test_cgroup_procs_write_permission() {
+    use crate::fs::cgroup::{cgroup_procs_write_permission, CgroupFileKind};
+    use crate::process::task::Cred;
+    use crate::sched::cgroup::CgroupIattr;
+
+    test_group_start("cgroup.procs write permission");
+
+    let eacces = crate::errno::Errno::PermissionDenied.as_neg_i32();
+    // root -> ktest-com -> {ktest-src, ktest-dst}, and root -> ktest-out
+    let root = match cgroup_root() {
+        Some(r) => r,
+        None => {
+            test_skip("cgroup.procs write permission", "cgroup root not initialized");
+            return;
+        }
+    };
+    let created = cgroup::cgroup_create(&root, "ktest-com")
+        .and_then(|com| {
+            cgroup::cgroup_create(&com, "ktest-src")?;
+            cgroup::cgroup_create(&com, "ktest-dst")?;
+            cgroup::cgroup_create(&root, "ktest-out")?;
+            Ok(com)
+        });
+    let com = match created {
+        Ok(com) => com,
+        Err(e) => {
+            test_skip("cgroup.procs write permission", &alloc::format!("cgroup create failed: {}", e));
+            return;
+        }
+    };
+    let lookup = |parent: &alloc::sync::Arc<cgroup::CgroupNode>, name: &str| {
+        cgroup::cgroup_lookup_child(parent, name).unwrap()
+    };
+    let src = lookup(&com, "ktest-src");
+    let dst = lookup(&com, "ktest-dst");
+    let out = lookup(&root, "ktest-out");
+
+    // The opener's credentials: root, and a plain user.
+    let root_cred = Cred::new_init();
+    let mut user_cred = Cred::new_init();
+    user_cred.uid = 1000;
+    user_cred.euid = 1000;
+    user_cred.suid = 1000;
+    user_cred.fsuid = 1000;
+    user_cred.cap_effective = crate::security::capability::Cap::EMPTY;
+    user_cred.cap_permitted = crate::security::capability::Cap::EMPTY;
+    let user = &user_cred;
+    let migrate = |s: Option<&cgroup::CgroupNode>, d: &cgroup::CgroupNode, opener: &Cred| {
+        cgroup_procs_write_permission(s, d, opener)
+    };
+    let src_node = alloc::sync::Arc::as_ref(&src);
+    let dst_node = alloc::sync::Arc::as_ref(&dst);
+    let out_node = alloc::sync::Arc::as_ref(&out);
+
+    // 1. The common ancestor's cgroup.procs is root's: root may migrate,
+    //    a plain user may not — neither from a cgroup nor from outside
+    //    the hierarchy.
+    let root_migrates = migrate(Some(src_node), dst_node, &root_cred).is_ok()
+        && migrate(None, dst_node, &root_cred).is_ok();
+    let user_refused = migrate(Some(src_node), dst_node, user) == Err(eacces)
+        && migrate(None, dst_node, user) == Err(eacces);
+    if root_migrates && user_refused {
+        test_pass("cgroup.procs migration needs write access to the common ancestor's file");
+    } else {
+        test_fail("cgroup.procs write permission", "root was refused or a plain user was allowed");
+    }
+
+    // 2. Delegation: cgroup.procs of the common ancestor made the user's
+    //    (the stored chown the VFS inode is built from).
+    {
+        let mut slot = com.file_iattr.lock();
+        if slot.is_none() {
+            *slot = Some((0..16).map(|_| CgroupIattr::new()).collect());
+        }
+        if let Some(table) = slot.as_deref() {
+            table[CgroupFileKind::CgroupProcs as usize]
+                .uid
+                .store(1000, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    let delegated = migrate(Some(src_node), dst_node, user).is_ok();
+    // ...and it stops at the delegation boundary: a destination outside
+    // the delegated subtree has the undelegated root as common ancestor.
+    let bounded = migrate(Some(src_node), out_node, user) == Err(eacces)
+        && migrate(None, dst_node, user) == Err(eacces);
+    if delegated && bounded {
+        test_pass("a delegated common ancestor admits its user, and only inside it");
+    } else {
+        test_fail("cgroup.procs delegation", "the delegated user was refused or crossed the boundary");
+    }
+
+    for (parent, name) in [(&com, "ktest-src"), (&com, "ktest-dst"), (&root, "ktest-out"), (&root, "ktest-com")] {
+        let _ = cgroup::cgroup_rmdir(parent, name);
     }
 }
