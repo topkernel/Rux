@@ -2657,38 +2657,6 @@ fn sys_mremap_inner(args: [u64; 6]) -> i64 {
         None => return mmap_error::ENOMEM,
     };
 
-    // CFI-shadow forensics: musl's shadow fill is
-    // mremap(tmp, len, len, MREMAP_MAYMOVE|MREMAP_FIXED, slice). By
-    // mremap time the slice VMA is PROT_READ (the fill mprotects it
-    // first), so a VMA-shape filter can't catch the move — and MREMAP_FIXED
-    // is rare outside CFI/JIT moves anyway: always trace it.
-    if (flags & MREMAP_FIXED) != 0 {
-        // cfi4 (22nd): promoted pr_debug -> pr_info. The comment below
-        // already says "always trace it" but pr_debug never shows at
-        // LOGLEVEL=6 — and lb348's mprotect-ENOMEM desync happened
-        // INSIDE this fill cycle, 270ms before two canary deaths. The
-        // call is boot-time-rare (per-DSO fill), volume is bounded.
-        // 24th session: bounded it for real — the per-THREAD slice moves
-        // make this 4.5-8.2k lines/boot (lb353-355), the largest single
-        // print class on the roll kernel and a named wedge-window
-        // amplifier (print-path CPU keeps binder picks at seconds). The
-        // cfi4 hunt is decoded; a 60-line presence sample keeps the
-        // shape identifiable.
-        static MRC_N: core::sync::atomic::AtomicUsize =
-            core::sync::atomic::AtomicUsize::new(0);
-        if MRC_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 60 {
-            // HOTPATH-PRINT: MREMAP-CFI presence sample; budget MRC_N<60, CFI-shadow shape filter
-            crate::pr_info!(
-                "MREMAP-CFI pid {} old {:#x} len {:#x} -> new {:#x} ({})",
-                crate::process::current_pid(),
-                old_addr,
-                old_size_aligned,
-                new_addr_arg,
-                new_size_aligned
-            );
-        }
-    }
-
     // 1. Find VMA covering old_addr (full attributes: the remap paths
     // below reinstall the mapping through AddressSpace::mmap, which
     // builds a fresh VMA carrying only range/flags/type — fd, file size
