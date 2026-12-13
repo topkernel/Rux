@@ -808,6 +808,14 @@ pub(crate) struct BufBlock {
     /// launcher floor this is ~210MB of the 831MB heap). On alloc
     /// pressure these blocks are reclaimed (see alloc_new_buf).
     pub(crate) reply_done: bool,
+    /// Entries of the offsets array whose references this block holds in
+    /// the receiver's process: a handle it acquired, or a local reference
+    /// on one of its own nodes (flat binder objects; fds and
+    /// BINDER_TYPE_PTR carry none). Raised under WORLD as each object is
+    /// translated; whoever releases the block's objects takes them all
+    /// back and zeroes the count (release_block_objects), so a release
+    /// racing the sender's own failure release touches each object once.
+    pub(crate) objects: usize,
 }
 
 pub(crate) struct BinderAlloc {
@@ -882,6 +890,7 @@ impl BinderAlloc {
                 buf_id,
                 txn: None,
                 reply_done: false,
+                objects: 0,
             });
             self.blocks.sort_by_key(|b| b.off);
             self.free_async_space -= need;
@@ -919,6 +928,7 @@ impl BinderAlloc {
             // corruption). Reset both stale markers on every reuse.
             b.txn = None;
             b.reply_done = false;
+            b.objects = 0;
             if b.len > need {
                 let rest = BufBlock {
                     off: o + need,
@@ -932,6 +942,7 @@ impl BinderAlloc {
                     buf_id: 0,
                     txn: None,
                     reply_done: false,
+                    objects: 0,
                 };
                 b.len = need;
                 self.blocks.push(rest);
@@ -948,17 +959,17 @@ impl BinderAlloc {
     /// the buffer was freed and it kept an async (oneway) transaction
     /// alive, Some(none) when freed without one, None when the pointer
     /// does not match a freeable buffer.
+    /// Offset of the buffer `user_ptr` names when the owner's
+    /// BC_FREE_BUFFER may free it: free_buf's test, without the free.
+    fn freeable_off(&self, user_ptr: u64) -> Option<usize> {
+        let d = usize::try_from(user_ptr.checked_sub(self.user_base)?).ok()?;
+        let b = self.blocks.iter().find(|b| b.off == d && !b.free)?;
+        b.allow_user_free.then_some(d)
+    }
+
     pub(crate) fn free_buf(&mut self, user_ptr: u64) -> Option<Option<Arc<BinderTxn>>> {
-        let Some(d) = user_ptr.checked_sub(self.user_base) else {
-            return None;
-        };
-        let d = d as usize;
-        let Some(idx) = self.blocks.iter().position(|b| b.off == d && !b.free) else {
-            return None;
-        };
-        if !self.blocks[idx].allow_user_free {
-            return None;
-        }
+        let d = self.freeable_off(user_ptr)?;
+        let idx = self.blocks.iter().position(|b| b.off == d)?;
         let was_async = self.blocks[idx].async_block;
         let ds = self.blocks[idx].data_size;
         let os = self.blocks[idx].offsets_size;
@@ -1055,19 +1066,23 @@ fn sweep_stale_async(
     alloc.last_sweep_j = now;
     let mut reclaimed = 0usize;
     let mut slot_holders: Vec<Arc<BinderTxn>> = Vec::new();
-    for b in alloc.blocks.iter_mut() {
-        if b.free {
-            continue;
+    let is_stale = |b: &BufBlock| match b.txn.as_ref() {
+        Some(t) => {
+            // SAFETY: WORLD held; pick_j is written under WORLD.
+            let pj = t.pick_j_rd(world);
+            pj != 0 && now.wrapping_sub(pj) > GRACE_J
         }
-        let stale = match b.txn.as_ref() {
-            Some(t) => {
-                // SAFETY: WORLD held; pick_j is written under WORLD.
-                let pj = t.pick_j_rd(world);
-                pj != 0 && now.wrapping_sub(pj) > GRACE_J
-            }
-            None => b.reply_done,
-        };
-        if !stale {
+        None => b.reply_done,
+    };
+    // A buffer taken back here gives up the references its objects took,
+    // as one the owner frees does.
+    for b in alloc.blocks.iter() {
+        if !b.free && is_stale(b) {
+            release_block_objects(world, target, b.off);
+        }
+    }
+    for b in alloc.blocks.iter_mut() {
+        if b.free || !is_stale(b) {
             continue;
         }
         if let Some(t) = b.txn.take() {
@@ -2927,6 +2942,18 @@ pub fn binder_close(file: &crate::fs::File) -> i32 {
                     finish_work(world, &proc, Work::Transaction(parked));
                 }
             }
+            // Buffers this process was handed and never freed give back the
+            // references their objects took in it, as the incomplete
+            // transactions above did (the buffer release of
+            // binder_release_work and binder_alloc_release).
+            if let Some(alloc) = proc.im(world).alloc.as_mut() {
+                for i in 0..alloc.blocks.len() {
+                    if !alloc.blocks[i].free {
+                        let off = alloc.blocks[i].off;
+                        release_block_objects(world, &proc, off);
+                    }
+                }
+            }
             // Async buffers still held by userspace keep oneway txns
             // alive — release their node slots too.
             if let Some(alloc) = proc.im(world).alloc.as_mut() {
@@ -2969,6 +2996,7 @@ fn finish_work(world: &World, dying: &Arc<BinderProc>, wk: Work) {
             if let Some(b) = alloc.blocks.iter_mut().find(|b| b.off == t.buffer_off) {
                 b.allow_user_free = true;
             }
+            release_block_objects(world, dying, t.buffer_off);
             let user_ptr = alloc.user_base + t.buffer_off as u64;
             let _ = alloc.free_buf(user_ptr);
         }
@@ -3537,6 +3565,7 @@ pub fn binder_mmap_handler(
         buf_id: 0,
         txn: None,
         reply_done: false,
+        objects: 0,
     });
     {
         let mut w = world_lock();
@@ -4613,6 +4642,17 @@ fn binder_thread_write(
                         let mut w = world_lock();
                         {
                             let world = w.as_mut().unwrap();
+                            // binder_free_buf: the references the
+                            // transaction's objects took in this process go
+                            // back with the buffer.
+                            let freeable = pm(world, proc)
+                                .im(world)
+                                .alloc
+                                .as_ref()
+                                .and_then(|a| a.freeable_off(data_ptr));
+                            if let Some(off) = freeable {
+                                release_block_objects(world, proc, off);
+                            }
                             let txn = match pm(world, proc).im(world).alloc.as_mut() {
                                 Some(alloc) => alloc.free_buf(data_ptr),
                                 None => None,
@@ -4689,141 +4729,56 @@ fn binder_thread_write(
                 ptr += 4;
                 let strong = cmd == BC_ACQUIRE || cmd == BC_RELEASE;
                 let increment = cmd == BC_INCREFS || cmd == BC_ACQUIRE;
-                let mut wake_owner: Option<Arc<BinderProc>> = None;
+                let mut handled = true;
                 {
                     let w = world_lock();
                     {
                         let world = w.as_ref().unwrap();
+                        // binder_update_ref_for_handle. binder_get_ref_
+                        // olocked: a strong command needs a reference with
+                        // a strong count ("tried to use weak ref as strong
+                        // ref").
                         let ridx = pm(world, proc)
                             .im(world)
                             .refs
                             .iter()
-                            .position(|r| r.desc == desc);
-                        // Linux binder_thread_write special case: an
-                        // INCREMENT on handle 0 (the context-manager
-                        // proxy every BpBinder(0) takes on creation)
-                        // resolves to the context-manager node via
-                        // binder_inc_ref_for_node, creating the ref if
-                        // this proc does not have one yet. Without it,
-                        // every OH process's first samgr proxy ref was
-                        // dropped on the floor.
+                            .position(|r| r.desc == desc && (!strong || r.strong != 0));
+                        // The reference's handle-0 case (binder_thread_
+                        // write): an increment on handle 0 with no
+                        // reference is the context manager's proxy, which
+                        // every BpBinder(0) takes on creation; it resolves
+                        // to the context-manager node and takes the
+                        // reference there. The manager itself may not hold
+                        // handle 0 (the reference fails the write with
+                        // EINVAL; here the command is dropped).
                         let ridx = match (ridx, increment && desc == 0) {
                             (Some(i), _) => Some(i),
                             (None, true) => {
                                 let mgr = world.mgr_node[proc.ctx as usize].clone();
                                 match mgr {
                                     Some(mgr) if mgr.proc_id != proc.id => {
-                                        let p = pm(world, proc);
-                                        if let Some(i) = p
-                                            .im(world)
-                                            .refs
-                                            .iter()
-                                            .position(|r| Arc::ptr_eq(&r.node, &mgr))
-                                        {
-                                            Some(i)
-                                        } else {
-                                            // Create with zero counts (the
-                                            // normal increment path below
-                                            // brings them to 1/0 or 0/1),
-                                            // pinning the node like
-                                            // get_or_create_ref does.
-                                            let d = p.im(world).next_desc;
-                                            p.im(world).next_desc += 1;
-                                            mgr.st(world).internal_strong_refs += 1;
-                                            p.im(world).refs.push(BinderRef {
-                                                desc: d,
-                                                node: mgr.clone(),
-                                                strong: 0,
-                                                weak: 0,
-                                                death: None,
-                                            });
-                                            let i = p.im(world).refs.len() - 1;
-                                            if let Some(owner) = world
-                                                .procs
-                                                .iter()
-                                                .find(|o| o.id == mgr.proc_id)
-                                            {
-                                                owner.im(world).todo.push_back(Work::Node(mgr.clone()));
-                                                if wake_owner.is_none() {
-                                                    wake_owner = Some(owner.clone());
-                                                }
-                                            }
-                                            Some(i)
-                                        }
+                                        get_or_create_ref(world, proc, &mgr, strong, NodeWorkList::None)
                                     }
                                     _ => None,
                                 }
                             }
                             (None, false) => None,
                         };
-                        let Some(ridx) = ridx else {
-                            drop(w);
-                            // HOTPATH-PRINT: protocol-error path only (malformed/failing transaction), not the happy path
-                            crate::pr_info!("binder: pid {} ref command on invalid handle {}", proc.pid, desc);
-                            continue;
+                        handled = match ridx {
+                            Some(i) => {
+                                if increment {
+                                    ref_inc(world, proc, i, strong, NodeWorkList::None)
+                                } else {
+                                    ref_dec(world, proc, i, strong)
+                                }
+                            }
+                            None => false,
                         };
-                        let node = pm(world, proc).im(world).refs[ridx].node.clone();
-                        let owner = world.procs.iter().find(|p| p.id == node.proc_id).cloned();
-                        let ns = node.st(world);
-
-                        if increment {
-                            if strong {
-                                pm(world, proc).im(world).refs[ridx].strong += 1;
-                                ns.internal_strong_refs += 1;
-                            } else {
-                                pm(world, proc).im(world).refs[ridx].weak += 1;
-                            }
-                        } else {
-                            let (s, wk) = {
-                                let r = &mut pm(world, proc).im(world).refs[ridx];
-                                (r.strong, r.weak)
-                            };
-                            if strong {
-                                if s == 0 {
-                                    drop(w);
-                                    // HOTPATH-PRINT: protocol-error path only (malformed/failing transaction), not the happy path
-                                    crate::pr_info!("binder: pid {} BC_RELEASE on 0 strong refs", proc.pid);
-                                    continue;
-                                }
-                                let r = &mut pm(world, proc).im(world).refs[ridx];
-                                r.strong -= 1;
-                                if r.strong == 0 && ns.internal_strong_refs > 0 {
-                                    ns.internal_strong_refs -= 1;
-                                }
-                            } else {
-                                if wk == 0 {
-                                    drop(w);
-                                    // HOTPATH-PRINT: protocol-error path only (malformed/failing transaction), not the happy path
-                                    crate::pr_info!("binder: pid {} BC_DECREFS on 0 weak refs", proc.pid);
-                                    continue;
-                                }
-                                let r = &mut pm(world, proc).im(world).refs[ridx];
-                                r.weak -= 1;
-                            }
-                            if pm(world, proc).im(world).refs[ridx].strong == 0
-                                && pm(world, proc).im(world).refs[ridx].weak == 0
-                            {
-                                let desc = pm(world, proc).im(world).refs[ridx].desc;
-                                pm(world, proc).im(world).refs.remove(ridx);
-                                // Drop a still-queued death notification for
-                                // the removed handle (binder_free_ref
-                                // dequeues ref->death->work).
-                                pm(world, proc).im(world).todo.retain(|wk| {
-                                    !matches!(wk, Work::DeadBinder { desc: d, .. } if *d == desc)
-                                });
-                            }
-                        }
-                        // Ref-state change: queue BINDER_WORK_NODE to the
-                        // owner (read derives the actual BR_*_REFS from
-                        // the counters; a no-op if nothing transitioned).
-                        if let Some(owner) = &owner {
-                            owner.im(world).todo.push_back(Work::Node(node.clone()));
-                            wake_owner = Some(owner.clone());
-                        }
                     }
                 }
-                if let Some(owner) = wake_owner {
-                    wake_proc_one(&owner, 0);
+                if !handled {
+                    // HOTPATH-PRINT: protocol-error path only (malformed/failing transaction), not the happy path
+                    crate::pr_info!("binder: pid {} ref command on invalid handle {}", proc.pid, desc);
                 }
             }
             BC_INCREFS_DONE | BC_ACQUIRE_DONE => {
@@ -4878,26 +4833,28 @@ fn binder_thread_write(
                         );
                         continue;
                     }
+                    let strong = cmd == BC_ACQUIRE_DONE;
                     let ns = node.st(world);
-                    if cmd == BC_ACQUIRE_DONE {
-                        if !ns.pending_strong_ref {
-                            drop(w);
-                            // HOTPATH-PRINT: protocol-error path only (malformed/failing transaction), not the happy path
-                            crate::pr_info!("binder: BC_ACQUIRE_DONE without pending acquire");
-                            continue;
-                        }
-                        ns.pending_strong_ref = false;
-                        ns.local_strong_refs -= 1;
-                    } else {
-                        if !ns.pending_weak_ref {
-                            drop(w);
-                            // HOTPATH-PRINT: protocol-error path only (malformed/failing transaction), not the happy path
-                            crate::pr_info!("binder: BC_INCREFS_DONE without pending increfs");
-                            continue;
-                        }
-                        ns.pending_weak_ref = false;
-                        ns.local_weak_refs -= 1;
+                    if !(if strong { ns.pending_strong_ref } else { ns.pending_weak_ref }) {
+                        drop(w);
+                        // HOTPATH-PRINT: protocol-error path only (malformed/failing transaction), not the happy path
+                        crate::pr_info!(
+                            "binder: {} without a pending {}",
+                            if strong { "BC_ACQUIRE_DONE" } else { "BC_INCREFS_DONE" },
+                            if strong { "acquire" } else { "increfs" }
+                        );
+                        continue;
                     }
+                    if strong {
+                        ns.pending_strong_ref = false;
+                    } else {
+                        ns.pending_weak_ref = false;
+                    }
+                    // The local reference the read side took for its report
+                    // goes back like any other (binder_dec_node_nilocked):
+                    // a node that nothing else holds gets its work queued,
+                    // and the owner reads BR_RELEASE / BR_DECREFS.
+                    node_dec(world, &node, strong, false);
                 }
             }
             BC_ENTER_LOOPER => {
@@ -5883,7 +5840,7 @@ fn binder_transaction(
                             return;
                         }
                     };
-                    if !translate_object(proc, thread, &mut obj, &target) {
+                    if !translate_object(proc, thread, &mut obj, &target, block_off) {
                         fail_txn_after_fixups(&target, block_off, &installed_fds, target_node.as_ref(), reply, oneway, Some(thread), in_reply_to.as_ref(), err_cmd);
                         // HOTPATH-PRINT: protocol-error path only (malformed/failing transaction), not the happy path
                         crate::pr_info!(
@@ -6844,6 +6801,7 @@ fn release_block(proc: &Arc<BinderProc>, off: usize) {
             if let Some(b) = alloc.blocks.iter_mut().find(|b| b.off == off) {
                 b.allow_user_free = true;
             }
+            release_block_objects(world, proc, off);
             let user_ptr = alloc.user_base + off as u64;
             let _ = alloc.free_buf(user_ptr);
         }
@@ -6931,223 +6889,487 @@ fn close_installed_fds(installed: &[(u32, usize)]) {
 /// binder_enqueue_thread_work(thread, tcomplete)).
 enum NodeWorkList<'a> {
     Thread(&'a Arc<BinderThread>),
-    /// The owner's process list plus a pick-one wake. Used where the
-    /// sender is not the owner: its own list cannot carry the owner's
-    /// node work.
-    Proc,
+    /// No list (the reference's NULL target_list): the owner is not told
+    /// about the reference here, and an increment that would have nothing
+    /// to tell it with fails (node_inc).
+    None,
 }
 
 /// flat_binder_object translation across processes: local binder -> handle
 /// for the target, handle -> handle rebind (or back to a local binder when
 /// the target IS the sender).
+///
+/// `block_off` is the transaction's block in the target's allocation. A
+/// reference the translation takes in the target is recorded on that block
+/// in the same WORLD hold (BufBlock::objects): whoever releases the block's
+/// objects gives it back.
 fn translate_object(
     sender: &Arc<BinderProc>,
     thread: &Arc<BinderThread>,
     obj: &mut FlatBinderObject,
     target: &Arc<BinderProc>,
+    block_off: usize,
 ) -> bool {
-    let mut wake_owner: Option<Arc<BinderProc>> = None;
-    let result = {
-        let mut w = world_lock();
-        {
-            let world = w.as_mut().unwrap();
-            match obj.hdr_type {
-                BINDER_TYPE_BINDER | BINDER_TYPE_WEAK_BINDER => {
-                    let strong = obj.hdr_type == BINDER_TYPE_BINDER;
-                    let ptr = (obj.handle as u64) | ((obj._handle_pad as u64) << 32);
-                    // reg_tgid must be the registering THREAD's TGID
-                    // (sc161 bug: current_pid() is the per-task tid, so
-                    // worker-registered nodes got reg_tgid=worker_tid and
-                    // the ownership gate rejected every reader).
-                    let reg_tgid = crate::sched::current()
-                        .map(|t| { (*t).tgid() } as u32)
-                        .unwrap_or(0);
-                    // sc167 node-identity parity: on Linux every forked
-                    // child is a FRESH binder proc with its own node
-                    // space, so two byte-identical siblings can each own
-                    // a stub at the same VA. In THIS shared proc the node
-                    // key is therefore (ptr, reg_tgid), not ptr alone —
-                    // a bare-ptr lookup would hand sibling B's
-                    // registration to sibling A's live node (and route
-                    // B's incoming transactions into A, the cross-child
-                    // black hole), or to a dead predecessor's node.
-                    let node = {
-                        let sp = pm(world, sender);
-                        match sp
-                            .im(world)
-                            .nodes
-                            .iter()
-                            .find(|n| n.ptr == ptr && n.reg_tgid == reg_tgid)
-                            .cloned()
-                        {
-                            Some(n) => n,
-                            None => {
-                                let n = Arc::new(BinderNode::new(
-                                    world.next_id,
-                                    ptr,
-                                    obj.cookie,
-                                    sender.id,
-                                    reg_tgid,
-                                    obj.flags,
-                                ));
-                                world.next_id += 1;
-                                sp.im(world).nodes.push(n.clone());
-                                n
-                            }
-                        }
-                    };
-                    // The sender owns the node: its own list carries the
-                    // owner-side reference command (binder_translate_binder
-                    // passes &thread->todo).
-                    let desc = get_or_create_ref(
-                        world,
-                        target,
-                        &node,
-                        strong,
-                        NodeWorkList::Thread(thread),
-                        &mut wake_owner,
-                    );
-                    obj.hdr_type = if strong { BINDER_TYPE_HANDLE } else { BINDER_TYPE_WEAK_HANDLE };
-                    obj.handle = desc;
-                    obj._handle_pad = 0;
-                    obj.cookie = 0;
-                    true
-                }
-                BINDER_TYPE_HANDLE | BINDER_TYPE_WEAK_HANDLE => {
-                    let strong = obj.hdr_type == BINDER_TYPE_HANDLE;
-                    // Reference parity (binder.c 2238,
-                    // binder_get_node_from_ref with need_strong_ref for
-                    // BINDER_TYPE_HANDLE): a strong handle whose ref
-                    // strong count is zero is invalid ("tried to use
-                    // weak ref as strong ref").
-                    let node = pm(world, sender)
-                        .im(world)
-                        .refs
-                        .iter()
-                        .find(|r| r.desc == obj.handle && (!strong || r.strong != 0))
-                        .map(|r| r.node.clone());
-                    let Some(node) = node else { return false };
-                    // Sending a handle BACK to the node's owner restores
-                    // the local BINDER_TYPE_*BINDER object.
-                    let target_is_owner =
-                        world.procs.iter().any(|p| Arc::ptr_eq(p, target) && p.id == node.proc_id);
-                    if target_is_owner {
-                        obj.hdr_type = if strong { BINDER_TYPE_BINDER } else { BINDER_TYPE_WEAK_BINDER };
-                        obj.handle = node.ptr as u32;
-                        obj._handle_pad = (node.ptr >> 32) as u32;
-                        obj.cookie = node.cookie;
-                        return true;
-                    }
-                    let desc = get_or_create_ref(
-                        world,
-                        target,
-                        &node,
-                        strong,
-                        NodeWorkList::Proc,
-                        &mut wake_owner,
-                    );
-                    obj.handle = desc;
-                    obj._handle_pad = 0;
-                    true
-                }
-                BINDER_TYPE_FD | BINDER_TYPE_FDA | BINDER_TYPE_PTR => {
-                    // Handled by the fd/sg machinery in binder_transaction
-                    // BEFORE the world lock (fd-table ops never run under
-                    // WORLD). Reaching here means a re-parse bug.
-                    // HOTPATH-PRINT: protocol-error path only (malformed/failing transaction), not the happy path
-                    crate::pr_info!("binder: object type {:#x} reached node translation", obj.hdr_type);
-                    false
-                }
-                _ => {
-                    crate::pr_info!("binder: object type {:#x} unsupported in S1", obj.hdr_type);
-                    false
-                }
-            }
-        }
-    };
-    if let Some(owner) = wake_owner {
-        wake_proc_one(&owner, 0);
+    let mut w = world_lock();
+    let world = w.as_mut().unwrap();
+    // A reference taken for a process that is gone could never be
+    // released: its close has already run.
+    if !proc_alive(world, target) || target.im(world).is_dead {
+        return false;
     }
-    result
+    if !translate_object_locked(world, sender, thread, obj, target) {
+        return false;
+    }
+    if let Some(b) = pm(world, target)
+        .im(world)
+        .alloc
+        .as_mut()
+        .and_then(|a| a.blocks.iter_mut().find(|b| b.off == block_off && !b.free))
+    {
+        b.objects += 1;
+    }
+    true
 }
 
-/// binder_inc_ref_for_node: take or create `proc`'s reference on `node`
-/// and raise it by one. A new reference holds the node alive (internal
-/// strong). The owner is told about the reference (node work on `list`)
-/// when its count of that kind in `proc` goes 0 -> 1 and it has not
-/// reported that kind yet (binder_inc_ref_olocked ->
-/// binder_inc_node_nilocked).
+/// translate_object with WORLD held.
 /// INV-BINDER-HELD (unsafe-slim r3): un-signed; token-checked accessors.
-fn get_or_create_ref(
+fn translate_object_locked(
     world: &mut World,
-    proc: &Arc<BinderProc>,
-    node: &Arc<BinderNode>,
-    strong: bool,
-    list: NodeWorkList,
-    wake_owner: &mut Option<Arc<BinderProc>>,
-) -> u32 {
-    let p = pm(world, proc);
-    let mut report = false;
-    if let Some(r) = p.im(world).refs.iter_mut().find(|r| Arc::ptr_eq(&r.node, node)) {
-        let fresh = if strong { r.strong == 0 } else { r.weak == 0 };
-        if strong {
-            r.strong += 1;
-            let ns = node.st(world);
-            ns.internal_strong_refs += 1;
-        } else {
-            r.weak += 1;
+    sender: &Arc<BinderProc>,
+    thread: &Arc<BinderThread>,
+    obj: &mut FlatBinderObject,
+    target: &Arc<BinderProc>,
+) -> bool {
+    match obj.hdr_type {
+        BINDER_TYPE_BINDER | BINDER_TYPE_WEAK_BINDER => {
+            let strong = obj.hdr_type == BINDER_TYPE_BINDER;
+            let ptr = (obj.handle as u64) | ((obj._handle_pad as u64) << 32);
+            // reg_tgid must be the registering THREAD's TGID
+            // (sc161 bug: current_pid() is the per-task tid, so
+            // worker-registered nodes got reg_tgid=worker_tid and
+            // the ownership gate rejected every reader).
+            let reg_tgid = crate::sched::current()
+                .map(|t| { (*t).tgid() } as u32)
+                .unwrap_or(0);
+            // sc167 node-identity parity: on Linux every forked
+            // child is a FRESH binder proc with its own node
+            // space, so two byte-identical siblings can each own
+            // a stub at the same VA. In THIS shared proc the node
+            // key is therefore (ptr, reg_tgid), not ptr alone —
+            // a bare-ptr lookup would hand sibling B's
+            // registration to sibling A's live node (and route
+            // B's incoming transactions into A, the cross-child
+            // black hole), or to a dead predecessor's node.
+            let node = {
+                let sp = pm(world, sender);
+                match sp
+                    .im(world)
+                    .nodes
+                    .iter()
+                    .find(|n| n.ptr == ptr && n.reg_tgid == reg_tgid)
+                    .cloned()
+                {
+                    Some(n) => n,
+                    None => {
+                        let n = Arc::new(BinderNode::new(
+                            world.next_id,
+                            ptr,
+                            obj.cookie,
+                            sender.id,
+                            reg_tgid,
+                            obj.flags,
+                        ));
+                        world.next_id += 1;
+                        sp.im(world).nodes.push(n.clone());
+                        n
+                    }
+                }
+            };
+            // The sender owns the node: its own list carries the
+            // owner-side reference command (binder_translate_binder
+            // passes &thread->todo).
+            let Some(ridx) = get_or_create_ref(
+                world,
+                target,
+                &node,
+                strong,
+                NodeWorkList::Thread(thread),
+            ) else {
+                return false;
+            };
+            obj.hdr_type = if strong { BINDER_TYPE_HANDLE } else { BINDER_TYPE_WEAK_HANDLE };
+            obj.handle = target.im(world).refs[ridx].desc;
+            obj._handle_pad = 0;
+            obj.cookie = 0;
+            true
         }
-        if fresh {
-            let ns = node.st(world);
-            report = if strong { !ns.has_strong_ref } else { !ns.has_weak_ref };
+        BINDER_TYPE_HANDLE | BINDER_TYPE_WEAK_HANDLE => {
+            let strong = obj.hdr_type == BINDER_TYPE_HANDLE;
+            // Reference parity (binder.c 2238,
+            // binder_get_node_from_ref with need_strong_ref for
+            // BINDER_TYPE_HANDLE): a strong handle whose ref
+            // strong count is zero is invalid ("tried to use
+            // weak ref as strong ref").
+            let node = pm(world, sender)
+                .im(world)
+                .refs
+                .iter()
+                .find(|r| r.desc == obj.handle && (!strong || r.strong != 0))
+                .map(|r| r.node.clone());
+            let Some(node) = node else { return false };
+            // Sending a handle BACK to the node's owner restores
+            // the local BINDER_TYPE_*BINDER object and takes a local
+            // reference of that kind on the node (binder_translate_handle).
+            let target_is_owner =
+                world.procs.iter().any(|p| Arc::ptr_eq(p, target) && p.id == node.proc_id);
+            if target_is_owner {
+                if !node_inc(world, &node, strong, false, NodeWorkList::None) {
+                    return false;
+                }
+                obj.hdr_type = if strong { BINDER_TYPE_BINDER } else { BINDER_TYPE_WEAK_BINDER };
+                obj.handle = node.ptr as u32;
+                obj._handle_pad = (node.ptr >> 32) as u32;
+                obj.cookie = node.cookie;
+                return true;
+            }
+            let Some(ridx) = get_or_create_ref(world, target, &node, strong, NodeWorkList::None)
+            else {
+                return false;
+            };
+            obj.handle = target.im(world).refs[ridx].desc;
+            obj._handle_pad = 0;
+            true
         }
-        if report {
-            queue_node_work(world, node, list, wake_owner);
+        BINDER_TYPE_FD | BINDER_TYPE_FDA | BINDER_TYPE_PTR => {
+            // Handled by the fd/sg machinery in binder_transaction
+            // BEFORE the world lock (fd-table ops never run under
+            // WORLD). Reaching here means a re-parse bug.
+            // HOTPATH-PRINT: protocol-error path only (malformed/failing transaction), not the happy path
+            crate::pr_info!("binder: object type {:#x} reached node translation", obj.hdr_type);
+            false
         }
-        return r.desc;
+        _ => {
+            crate::pr_info!("binder: object type {:#x} unsupported in S1", obj.hdr_type);
+            false
+        }
     }
-    let desc = p.im(world).next_desc;
-    p.im(world).next_desc += 1;
-    {
-        let ns = node.st(world);
-        ns.internal_strong_refs += 1;
-        report = if strong { !ns.has_strong_ref } else { !ns.has_weak_ref };
-    }
-    p.im(world).refs.push(BinderRef {
-        desc,
-        node: node.clone(),
-        strong: if strong { 1 } else { 0 },
-        weak: if strong { 0 } else { 1 },
-        death: None,
-    });
-    if report {
-        queue_node_work(world, node, list, wake_owner);
-    }
-    desc
 }
 
 /// Put the node work on the list a new reference names. The sending
 /// thread's own list takes it unmarked: the thread is inside the write
-/// that raised the reference and reads the list in the same ioctl. The
-/// process list takes it with a pick-one wake of the owner's readers.
-/// INV-BINDER-HELD (unsafe-slim r3): un-signed; token-checked accessors.
-fn queue_node_work(
-    world: &mut World,
+/// that raised the reference and reads the list in the same ioctl.
+/// INV-BINDER-HELD (unsafe-slim r3): WORLD held; token-checked accessors.
+fn queue_node_work(world: &World, node: &Arc<BinderNode>, list: NodeWorkList) {
+    if let NodeWorkList::Thread(t) = list {
+        t.st(world).todo.push_back(Work::Node(node.clone()));
+    }
+}
+
+/// True when a node work item for `node` waits on one of its owner's lists
+/// (the reference's `list_empty(&node->work.entry)`).
+fn node_work_pending(world: &World, node: &Arc<BinderNode>) -> bool {
+    let Some(owner) = world.procs.iter().find(|p| p.id == node.proc_id) else {
+        return false;
+    };
+    let is_it = |wk: &Work| matches!(wk, Work::Node(n) if Arc::ptr_eq(n, node));
+    let oim = owner.im(world);
+    oim.todo.iter().any(is_it) || oim.threads.iter().any(|t| t.st(world).todo.iter().any(is_it))
+}
+
+/// binder_inc_node_nilocked: raise one of a node's reference counts by one.
+///
+/// `internal` counts what handles in other processes hold on the node: the
+/// strong count behind every such handle, and the weak count those handles
+/// keep alive. Otherwise the count is the owner's own. The owner is told
+/// about references of a kind it has not been told of yet by putting the
+/// node's work on `list`; with no list nothing is reported, and the
+/// increment fails where the reference's does: a strong increment on a
+/// node no handle holds (the context manager's node excepted once the
+/// owner was told of its strong side), or a weak one the owner has not
+/// been told of and is not about to be.
+/// INV-BINDER-HELD (unsafe-slim r3): WORLD held; token-checked accessors.
+fn node_inc(
+    world: &World,
     node: &Arc<BinderNode>,
+    strong: bool,
+    internal: bool,
     list: NodeWorkList,
-    wake_owner: &mut Option<Arc<BinderProc>>,
-) {
-    match list {
-        NodeWorkList::Thread(t) => t.st(world).todo.push_back(Work::Node(node.clone())),
-        NodeWorkList::Proc => {
-            if let Some(owner) = world.procs.iter().find(|p| p.id == node.proc_id) {
-                owner.im(world).todo.push_back(Work::Node(node.clone()));
-                if wake_owner.is_none() {
-                    *wake_owner = Some(owner.clone());
-                }
+) -> bool {
+    let ns = node.st(world);
+    if strong {
+        if internal {
+            let is_mgr = world
+                .mgr_node
+                .iter()
+                .any(|m| matches!(m, Some(m) if Arc::ptr_eq(m, node)));
+            if matches!(list, NodeWorkList::None)
+                && ns.internal_strong_refs == 0
+                && !(is_mgr && ns.has_strong_ref)
+            {
+                return false;
+            }
+            ns.internal_strong_refs += 1;
+        } else {
+            ns.local_strong_refs += 1;
+        }
+        if !ns.has_strong_ref && !matches!(list, NodeWorkList::None) {
+            queue_node_work(world, node, list);
+        }
+        return true;
+    }
+    if !internal {
+        ns.local_weak_refs += 1;
+    }
+    if !ns.has_weak_ref {
+        if matches!(list, NodeWorkList::None) {
+            if !node_work_pending(world, node) {
+                return false;
+            }
+        } else {
+            queue_node_work(world, node, list);
+        }
+    }
+    true
+}
+
+/// binder_dec_node_nilocked: lower one of a node's reference counts.
+/// Nothing is visible to the owner while a count of that kind remains
+/// (strong: either strong count; weak: a local weak count or any handle).
+/// When the last one goes, the node's work goes on the owner's list if
+/// the owner is alive and was told about that kind: the read side derives
+/// BR_RELEASE / BR_DECREFS from the counts.
+/// INV-BINDER-HELD (unsafe-slim r3): WORLD held; token-checked accessors.
+fn node_dec(world: &World, node: &Arc<BinderNode>, strong: bool, internal: bool) {
+    let owner = world.procs.iter().find(|p| p.id == node.proc_id).cloned();
+    let ns = node.st(world);
+    if strong {
+        if internal {
+            if ns.internal_strong_refs > 0 {
+                ns.internal_strong_refs -= 1;
+            }
+        } else if ns.local_strong_refs > 0 {
+            ns.local_strong_refs -= 1;
+        }
+        if ns.strong() {
+            return;
+        }
+    } else {
+        if !internal && ns.local_weak_refs > 0 {
+            ns.local_weak_refs -= 1;
+        }
+        if ns.local_weak_refs > 0 || node_external_refs(world, node) > 0 {
+            return;
+        }
+    }
+    if let Some(owner) = owner {
+        if ns.has_strong_ref || ns.has_weak_ref {
+            // The pick-one wake of unpin_txn_node: one parked reader is
+            // woken once WORLD is released.
+            owner.im(world).todo.push_back(Work::Node(node.clone()));
+            let pick = owner
+                .im(world)
+                .threads
+                .iter()
+                .filter(|t| {
+                    let x = t.st(world);
+                    x.waiting_for_proc_work && x.todo.is_empty() && x.txn_stack.is_empty()
+                })
+                .max_by_key(|t| t.st(world).park_seq)
+                .cloned();
+            if let Some(t) = pick {
+                defer_wake_thread(t);
             }
         }
     }
+}
+
+/// binder_inc_ref_olocked: raise the reference at `ridx`. The node's count
+/// of that kind moves only when the reference's own count goes 0 -> 1: a
+/// handle's second strong reference adds nothing to the node.
+/// INV-BINDER-HELD (unsafe-slim r3): WORLD held; token-checked accessors.
+fn ref_inc(world: &World, proc: &Arc<BinderProc>, ridx: usize, strong: bool, list: NodeWorkList) -> bool {
+    let node = proc.im(world).refs[ridx].node.clone();
+    if strong {
+        if proc.im(world).refs[ridx].strong == 0
+            && !node_inc(world, &node, true, true, list)
+        {
+            return false;
+        }
+        proc.im(world).refs[ridx].strong += 1;
+    } else {
+        if proc.im(world).refs[ridx].weak == 0
+            && !node_inc(world, &node, false, true, list)
+        {
+            return false;
+        }
+        proc.im(world).refs[ridx].weak += 1;
+    }
+    true
+}
+
+/// binder_cleanup_ref_olocked: forget a reference that has no use left
+/// (its last count went, or its process is closing). The counts it still
+/// has are lowered on the node, it stops counting as a handle of that
+/// node, a queued death notification for its handle is dropped
+/// (binder_free_ref dequeues ref->death->work), and the node's weak side
+/// is lowered: every reference keeps its node weakly alive, which is what
+/// lets the read side report BR_DECREFS.
+/// INV-BINDER-HELD (unsafe-slim r3): WORLD held; token-checked accessors.
+fn ref_cleanup(world: &World, proc: &Arc<BinderProc>, ridx: usize) {
+    let node = proc.im(world).refs[ridx].node.clone();
+    let (desc, strong) = {
+        let r = &proc.im(world).refs[ridx];
+        (r.desc, r.strong)
+    };
+    if strong > 0 {
+        node_dec(world, &node, true, true);
+    }
+    proc.im(world).refs.remove(ridx);
+    proc.im(world).todo.retain(|wk| {
+        !matches!(wk, Work::DeadBinder { desc: d, .. } if *d == desc)
+    });
+    node_dec(world, &node, false, true);
+}
+
+/// binder_dec_ref_olocked: lower the reference at `ridx`; a reference
+/// whose last count goes is cleaned up. Returns false when the reference
+/// had no count of that kind (the reference's "invalid dec" user error:
+/// nothing changes).
+/// INV-BINDER-HELD (unsafe-slim r3): WORLD held; token-checked accessors.
+fn ref_dec(world: &World, proc: &Arc<BinderProc>, ridx: usize, strong: bool) -> bool {
+    let node = proc.im(world).refs[ridx].node.clone();
+    {
+        let r = &mut proc.im(world).refs[ridx];
+        if strong {
+            if r.strong == 0 {
+                return false;
+            }
+            r.strong -= 1;
+        } else {
+            if r.weak == 0 {
+                return false;
+            }
+            r.weak -= 1;
+        }
+    }
+    let r = &proc.im(world).refs[ridx];
+    if strong && r.strong == 0 {
+        node_dec(world, &node, true, true);
+    }
+    let r = &proc.im(world).refs[ridx];
+    if r.strong == 0 && r.weak == 0 {
+        ref_cleanup(world, proc, ridx);
+    }
+    true
+}
+
+/// binder_transaction_buffer_release: give back what the translation of
+/// the first `objects` entries of this block's offsets array took in
+/// `proc` (the receiver's process): a handle it acquired is lowered, a
+/// local reference on one of its own nodes is lowered. Fds are the
+/// receiver's to close once the transaction was delivered; a failed one's
+/// installs are closed by the sender.
+///
+/// The reference's first step here, lowering the buffer's local strong
+/// reference on the target node, is not done: in Rux that reference is
+/// the transaction's pin (binder_transaction / unpin_txn_node), which a
+/// synchronous transaction drops at its reply and an oneway one at the
+/// owner's close.
+/// INV-BINDER-HELD (unsafe-slim r3): WORLD held; token-checked accessors.
+fn release_buffer_objects(world: &World, proc: &Arc<BinderProc>, block: &TxnBlock, objects: usize) {
+    for i in 0..objects {
+        let Some(obj_off) = block.offsets_entry(i) else { continue };
+        let Some(obj) = block.data_obj::<FlatBinderObject>(obj_off) else { continue };
+        match obj.hdr_type {
+            BINDER_TYPE_HANDLE | BINDER_TYPE_WEAK_HANDLE => {
+                // binder_dec_ref_for_handle: a strong handle needs a
+                // reference with a strong count.
+                let strong = obj.hdr_type == BINDER_TYPE_HANDLE;
+                let ridx = pm(world, proc)
+                    .im(world)
+                    .refs
+                    .iter()
+                    .position(|r| r.desc == obj.handle && (!strong || r.strong != 0));
+                if let Some(ridx) = ridx {
+                    ref_dec(world, proc, ridx, strong);
+                }
+            }
+            BINDER_TYPE_BINDER | BINDER_TYPE_WEAK_BINDER => {
+                let ptr = (obj.handle as u64) | ((obj._handle_pad as u64) << 32);
+                let node = proc.im(world).nodes.iter().find(|n| n.ptr == ptr).cloned();
+                if let Some(node) = node {
+                    node_dec(world, &node, obj.hdr_type == BINDER_TYPE_BINDER, false);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Release the objects of the block at offset `off` in `proc`'s allocation
+/// and take its count, so that each object is given back once (see
+/// BufBlock::objects). No allocation, or no block in use at `off`: nothing
+/// is held.
+/// INV-BINDER-HELD (unsafe-slim r3): WORLD held; token-checked accessors.
+fn release_block_objects(world: &World, proc: &Arc<BinderProc>, off: usize) {
+    let Some(alloc) = proc.im(world).alloc.as_mut() else { return };
+    let Some(i) = alloc.blocks.iter().position(|b| b.off == off && !b.free) else { return };
+    let objects = core::mem::replace(&mut alloc.blocks[i].objects, 0);
+    if objects == 0 {
+        return;
+    }
+    let b = &alloc.blocks[i];
+    let view = TxnBlock::new(
+        alloc.kvirt,
+        alloc.npages * PAGE_SIZE,
+        off,
+        b.data_size,
+        b.offsets_size,
+        b.extra_size,
+        alloc.user_base,
+    );
+    release_buffer_objects(world, proc, &view, objects);
+}
+
+/// binder_inc_ref_for_node: take or create `proc`'s reference on `node`
+/// and raise it by one. Returns the reference's index in `proc`'s list,
+/// or None where the increment fails (see node_inc); a reference created
+/// for a failed increment is removed again.
+/// INV-BINDER-HELD (unsafe-slim r3): WORLD held; token-checked accessors.
+fn get_or_create_ref(
+    world: &World,
+    proc: &Arc<BinderProc>,
+    node: &Arc<BinderNode>,
+    strong: bool,
+    list: NodeWorkList,
+) -> Option<usize> {
+    if let Some(ridx) = pm(world, proc)
+        .im(world)
+        .refs
+        .iter()
+        .position(|r| Arc::ptr_eq(&r.node, node))
+    {
+        return if ref_inc(world, proc, ridx, strong, list) {
+            Some(ridx)
+        } else {
+            None
+        };
+    }
+    let desc = proc.im(world).next_desc;
+    proc.im(world).next_desc += 1;
+    proc.im(world).refs.push(BinderRef {
+        desc,
+        node: node.clone(),
+        strong: 0,
+        weak: 0,
+        death: None,
+    });
+    let ridx = proc.im(world).refs.len() - 1;
+    if !ref_inc(world, proc, ridx, strong, list) {
+        proc.im(world).refs.remove(ridx);
+        return None;
+    }
+    Some(ridx)
 }
 
 // ============================================================================
@@ -8177,7 +8399,7 @@ pub(crate) mod test_support {
                 _handle_pad: (ptr >> 32) as u32,
                 cookie: ptr + 1,
             };
-            assert!(translate_object(from, &self.thread, &mut obj, to));
+            assert!(translate_object(from, &self.thread, &mut obj, to, 0));
             obj.handle
         }
 
@@ -8191,7 +8413,7 @@ pub(crate) mod test_support {
                 _handle_pad: 0,
                 cookie: 0,
             };
-            assert!(translate_object(from, &self.thread, &mut obj, to));
+            assert!(translate_object(from, &self.thread, &mut obj, to, 0));
             obj.handle
         }
 
@@ -8266,13 +8488,6 @@ pub(crate) mod test_support {
         let w = world_lock();
         let world = w.as_ref().unwrap();
         snapshot(&pm(world, p).im(world).todo)
-    }
-
-    /// Empty a process's list, as its read does.
-    pub(crate) fn drain_proc_todo(p: &Arc<BinderProc>) {
-        let mut w = world_lock();
-        let world = w.as_mut().unwrap();
-        pm(world, p).im(world).todo.clear();
     }
 
     /// (strong, weak) counts of `p`'s reference to the sender's node at

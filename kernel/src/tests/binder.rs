@@ -261,41 +261,38 @@ fn test_node_work_reported_once() {
     crate::test_assert_eq!(test_support::ref_counts(fix.other(0), PTR2), (2, 1), "binder_strong_to_strong_counts");
 }
 
-/// A handle passed on to another process: the sender is not the owner,
-/// so its own list cannot carry the owner's node work. The node work goes
-/// on the owner's process list, for a kind not reported yet; a later pass
-/// of a reported kind queues nothing.
+/// A handle passed on to another process takes the reference in the new
+/// holder and reports nothing (binder_translate_handle passes no target
+/// list): the report of the reference the passer holds was read by the
+/// owner or still waits for it, so the new one changes nothing the owner
+/// is told. The counts move as for any reference.
 fn test_node_work_for_passed_handle() {
     let fix = test_support::fixture();
     const PTR: u64 = 0x3333_0000;
     let (target, second, third) = (fix.other(0), fix.other(1), fix.other(2));
 
     // target holds a strong reference to the node; the owner's report of
-    // it was read (the list is empty), the kind is not marked yet.
+    // it was read.
     let desc = fix.translate(fix.sender(), PTR, target, true);
     fix.complete();
     crate::test_assert_eq!(fix.thread_todo(), vec![Queued::Node(PTR), Queued::Complete], "binder_passed_handle_owner_report");
     fix.drain_thread();
+    fix.mark_reported(PTR, true, true);
 
-    // target passes the handle on.
+    // target passes the handle on: the reference is taken, no list grows.
     let second_desc = fix.pass_handle(target, desc, second, true);
     crate::test_assert!(second_desc != 0, "binder_passed_handle_desc");
-    crate::test_assert_eq!(
-        test_support::proc_todo(fix.sender()),
-        vec![Queued::Node(PTR)],
-        "binder_passed_handle_on_owner_list"
-    );
+    crate::test_assert_eq!(test_support::proc_todo(fix.sender()), vec![], "binder_passed_handle_owner_list_empty");
     crate::test_assert_eq!(fix.thread_todo(), vec![], "binder_passed_handle_not_on_sender_list");
     crate::test_assert_eq!(test_support::ref_counts(second, PTR), (1, 0), "binder_passed_handle_ref");
+    crate::test_assert_eq!(fix.node_state(PTR), (true, true, 2), "binder_passed_handle_pins_node");
 
-    // The owner read the report: another pass of the same kind to a
-    // fourth process queues nothing.
-    fix.mark_reported(PTR, true, true);
-    test_support::drain_proc_todo(fix.sender());
+    // Passed on again.
     fix.pass_handle(second, second_desc, third, true);
-    crate::test_assert_eq!(test_support::proc_todo(fix.sender()), vec![], "binder_reported_pass_not_requeued");
-    crate::test_assert_eq!(fix.thread_todo(), vec![], "binder_reported_pass_not_on_sender_list");
-    crate::test_assert_eq!(test_support::ref_counts(third, PTR), (1, 0), "binder_reported_pass_ref");
+    crate::test_assert_eq!(test_support::proc_todo(fix.sender()), vec![], "binder_passed_on_owner_list_empty");
+    crate::test_assert_eq!(fix.thread_todo(), vec![], "binder_passed_on_not_on_sender_list");
+    crate::test_assert_eq!(test_support::ref_counts(third, PTR), (1, 0), "binder_passed_on_ref");
+    crate::test_assert_eq!(fix.node_state(PTR), (true, true, 3), "binder_passed_on_pins_node");
 }
 
 pub fn test_binder() {
