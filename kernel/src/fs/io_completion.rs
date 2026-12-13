@@ -204,7 +204,11 @@ impl IoCompletion {
             let mut i = 0u32;
             while i < POLL_BUDGET {
                 if self.done.load(Ordering::Acquire) {
-                    return self.status.load(Ordering::Acquire);
+                    // Fall through to the wait loop below: its first
+                    // check sees `done` and leaves through the common
+                    // tail, which drains the deliveries. Returning here
+                    // used to skip that drain (see the tail).
+                    break;
                 }
                 core::hint::spin_loop();
                 i += 1;
@@ -400,10 +404,22 @@ impl IoCompletion {
         if deadline_armed && deadline_timer != 0 {
             crate::timer::del_timer(deadline_timer);
         }
-        // Frame-safety handshake on EVERY return path: a walker may be
-        // between complete() and end_delivery() right now — it still owns
-        // a reference to `self`, which usually lives on THIS stack frame.
-        // Drain before the frame dies (see `delivering`).
+        // Frame-safety handshake on EVERY return path (the poll window
+        // above falls through to the loop and so through here): a walker
+        // may still be inside complete() or between complete() and
+        // end_delivery(), and it owns a reference to `self`, which lives
+        // on THIS stack frame or in a block the caller frees at return.
+        // The poll window used to return here without this drain. The
+        // direct-read path then freed its heap array of completions and
+        // handed the block to its next request (or to any other
+        // allocation) while the walker was still about to wake the queue
+        // and decrement `delivering`: the decrement landed on the new
+        // owner's count (0 - 1, and that owner's own wait spun out the
+        // whole budget), and the wake took the list lock of memory that
+        // was no longer a completion: a hard-interrupt spin on a garbage
+        // lock word, with the completion CPU no longer servicing the
+        // device and every other I/O waiter running into its 10 s
+        // deadline.
         if !self.wait_deliveries() {
             crate::pr_err!("io_completion: delivery handoff overran spin budget");
         }
