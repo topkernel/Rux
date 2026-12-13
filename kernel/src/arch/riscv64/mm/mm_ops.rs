@@ -1335,8 +1335,13 @@ pub(crate) fn release_cache_mapping_pin(ppn: usize) {
 ///
 /// Collected into `arch::arch_floor` (INV-ARCH-MM-OPS-10): the unsafe floor moved there
 /// verbatim; this safe wrapper keeps the original call path.
-pub fn copy_page_table_cow( parent: &crate::mm::mm_struct::MmStruct, cow_exempt: &[(u64, u64)], ) -> Option<u64> {
-    crate::arch::arch_floor::riscv64::mm::mm_ops::copy_page_table_cow(parent, cow_exempt)
+///
+/// A failure after the child's root was allocated leaves part of a child
+/// tree behind; the walk hands the root back through `partial`, and the
+/// caller releases it once the walk's PTE section is gone (the teardown
+/// takes PTE sections and may schedule).
+pub fn copy_page_table_cow( parent: &crate::mm::mm_struct::MmStruct, cow_exempt: &[(u64, u64)], partial: &mut Option<u64>, ) -> Option<u64> {
+    crate::arch::arch_floor::riscv64::mm::mm_ops::copy_page_table_cow(parent, cow_exempt, partial)
 }
 
 /// Outcome of a COW fault resolution attempt.
@@ -1530,10 +1535,29 @@ impl MmStruct {
                     // tables and the child's not-yet-published ones; concurrent COW
                     // faults of this mm take the same per-mm lock. Other mms' writers
                     // are no longer excluded (they never needed to be).
-                    let _pte_guard = pte_lock_for(self).lock_irqsave();
-                    let new_root_ppn =
-                        copy_page_table_cow(self, &cow_exempt).ok_or(MapError::OutOfMemory)?;
-                    drop(_pte_guard);
+                    let mut partial = None;
+                    let new_root_ppn = {
+                        let _pte_guard = pte_lock_for(self).lock_irqsave();
+                        copy_page_table_cow(self, &cow_exempt, &mut partial)
+                    };
+                    let new_root_ppn = match new_root_ppn {
+                        Some(root) => root,
+                        None => {
+                            // The copy stopped part-way: release the part of
+                            // the child's tree it had built. The walk's PTE
+                            // section is gone and the VMA read guard goes
+                            // first: the teardown takes PTE sections of its
+                            // own and may schedule. The parent keeps the pages
+                            // it had downgraded to read-only + COW: they are its
+                            // own again, and the next write takes the COW fault
+                            // that reuses them.
+                            drop(parent_vma_guard);
+                            if let Some(root) = partial {
+                                crate::mm::mm_struct::release_partial_fork_tree(root);
+                            }
+                            return Err(MapError::OutOfMemory);
+                        }
+                    };
 
                     // new_root_ppn was just returned from copy_page_table_cow, so it
                     // points to a valid, freshly allocated root page table; space_type

@@ -2289,11 +2289,20 @@ pub(crate) fn release_cache_mapping_pin(ppn: usize) {
 /// exemption keys on the invariant device-shared frame range, not the
 /// (derived, fragile) VMA flags, so no fork can ever COW the scanout away
 /// (see the twin's comment for the fb0 read-regression history).
+///
+/// A failure after the child's root was allocated leaves part of a child
+/// tree behind (the references, page-cache pins and swap slot references
+/// the copy had taken, and the page-table pages). The walk does not
+/// release it: it hands the root back through `partial`, and the caller
+/// releases it (`mm_struct::release_partial_fork_tree`), with the walk a
+/// child's exit runs.
 pub fn copy_page_table_cow(
     parent: &crate::mm::mm_struct::MmStruct,
     cow_exempt: &[(u64, u64)],
     vma_ranges: &[(u64, u64)],
+    partial: &mut Option<u64>,
 ) -> Option<u64> {
+    *partial = None;
     let parent_root_ppn = parent.root_ppn();
     // NOTE (launcher wall fix, session-3, updated for per-mm sections):
     // the walk runs CHUNKED — one PTE section per leaf table (vpn2
@@ -2324,6 +2333,8 @@ pub fn copy_page_table_cow(
 
     let child_root_phys = alloc_page_table()?;
     let child_root_ppn = child_root_phys >> PAGE_SHIFT;
+    // From here to the end a failure leaves a built part of the tree.
+    *partial = Some(child_root_ppn);
 
     let parent_root_phys = parent_root_ppn << PAGE_SHIFT;
     // Structural liveness (the Arc-pinned parent + per-chunk PTE locks);
@@ -2680,6 +2691,8 @@ pub fn copy_page_table_cow(
     crate::arch::ipi::flush_tlb_others_mm(parent.tlb_cpu_mask(), 0, 0);
     crate::arch::mm::asid::flush_tlb_all();
 
+    // The tree is complete: nothing is left behind for the caller to release.
+    *partial = None;
     Some(child_root_ppn)
 }
 
@@ -3608,8 +3621,23 @@ impl MmStruct {
                     // table and may cond_resched between chunks (launcher wall fix — see
                     // the function's own comment for the exclusion argument).
                     let fp_t_cow = if fp { crate::debug::forkprof::now() } else { 0 };
-                    let new_root_ppn =
-                        copy_page_table_cow(self, &cow_exempt, &vma_ranges).ok_or(MapError::OutOfMemory)?;
+                    let mut partial = None;
+                    let new_root_ppn = match copy_page_table_cow(self, &cow_exempt, &vma_ranges, &mut partial) {
+                        Some(root) => root,
+                        None => {
+                            // The copy stopped part-way: release the part of
+                            // the child's tree it had built. No lock is held
+                            // here (the walk takes its per-leaf sections
+                            // internally), and the parent keeps the pages it
+                            // had downgraded to read-only + COW: they are its
+                            // own again, and the next write takes the COW
+                            // fault that reuses them.
+                            if let Some(root) = partial {
+                                crate::mm::mm_struct::release_partial_fork_tree(root);
+                            }
+                            return Err(MapError::OutOfMemory);
+                        }
+                    };
                     if fp {
                         crate::debug::forkprof::add(crate::debug::forkprof::P_MM_COW, fp_t_cow);
                     }

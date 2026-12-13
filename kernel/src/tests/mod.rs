@@ -284,6 +284,8 @@ pub mod mm_pcp;
 #[cfg(feature = "unit-test")]
 pub mod swap_refs;
 #[cfg(feature = "unit-test")]
+pub mod fork_release;
+#[cfg(feature = "unit-test")]
 pub mod gfp_zero;
 #[cfg(feature = "unit-test")]
 pub mod buffer_state;
@@ -737,6 +739,7 @@ pub fn run_all_tests() {
     test_group_start("mm_pcp");
     mm_pcp::test_pcp_pagesets();
     swap_refs::test_swap_slot_refs();
+    fork_release::test_fork_copy_release();
     gfp_zero::test_gfp_zero();
 
     test_group_start("buffer_state");

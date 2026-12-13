@@ -152,11 +152,24 @@ pub struct PteIrqGuard<'a> {
 }
 
 /// PTE-section handle for page-table trees that have NO owning MmStruct:
-/// exec's not-yet-published error-path guard tree and the synthetic test
-/// trees. Those trees have no concurrent mm-side writers by construction;
-/// the handle still gives the teardown chunks a real section (and on
-/// non-x86_64, the full global exclusion).
+/// exec's not-yet-published error-path guard tree, the part of a child's
+/// tree a fork copy left behind, and the synthetic test trees. Those trees
+/// have no concurrent mm-side writers by construction; the handle still
+/// gives the teardown chunks a real section (and on non-x86_64, the full
+/// global exclusion).
 pub static FRESH_TREE_PTE_LOCK: PteLock = PteLock::new();
+
+/// Release the part of a child's tree a fork copy left behind when it
+/// stopped (`copy_page_table_cow` hands the root back through its
+/// `partial` argument). The walk is the one a child's exit runs: it
+/// drops the references, the page-cache pins and the swap slot
+/// references the copy had taken, and returns the page-table pages.
+/// Nothing owns the tree yet. The teardown takes PTE sections and may
+/// schedule, so the caller holds none: on riscv64 and aarch64 the fork
+/// walk runs under the parent's PTE section, and this runs after it.
+pub fn release_partial_fork_tree(root_ppn: u64) {
+    crate::arch::mm::free_user_page_tables(&FRESH_TREE_PTE_LOCK, root_ppn, &[]);
+}
 
 /// Memory Descriptor
 ///

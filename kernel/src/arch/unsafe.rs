@@ -5696,11 +5696,19 @@ pub mod riscv64 {
             ///
             /// `parent` supplies the walk's root (and, on split-mode arches, the
             /// per-mm PTE section; riscv64 is GLOBAL mode — INV-LOCK-7).
+            ///
+            /// A failure after the child's root was allocated leaves part of a
+            /// child tree behind. The walk runs under the caller's PTE section,
+            /// which the teardown takes as well, so it does not release it: it
+            /// hands the root back through `partial` and the caller releases it
+            /// (`mm_struct::release_partial_fork_tree`) once that section is gone.
             pub fn copy_page_table_cow(
                 parent: &crate::mm::mm_struct::MmStruct,
                 cow_exempt: &[(u64, u64)],
+                partial: &mut Option<u64>,
             ) -> Option<u64>  {
 
+                *partial = None;
                 let parent_root_ppn = parent.root_ppn();
                 // NOTE: the whole walk runs under the caller's (AddressSpace::fork)
                 // PTE section, serializing it against demand faults, COW faults,
@@ -5730,6 +5738,8 @@ pub mod riscv64 {
 
                 let child_root_phys = alloc_page_table()?;
                 let child_root_ppn = child_root_phys >> PAGE_SHIFT;
+                // From here to the end a failure leaves a built part of the tree.
+                *partial = Some(child_root_ppn);
 
                 let parent_root_phys = parent_root_ppn << PAGE_SHIFT;
                 // Structural liveness: the caller holds this mm's PTE section for the
@@ -5960,6 +5970,8 @@ pub mod riscv64 {
                 // SAFETY: TLB fence (memory-safe in any context).
                 { unsafe { asm!("sfence.vma zero, zero", options(nostack, preserves_flags)) } };
 
+                // The tree is complete: nothing is left behind for the caller to release.
+                *partial = None;
                 Some(child_root_ppn)
             }
 
