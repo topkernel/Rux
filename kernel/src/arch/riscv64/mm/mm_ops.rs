@@ -551,6 +551,61 @@ impl MmStruct {
     /// range before it returns (the x86_64 twin defers it to its caller).
     pub(crate) fn flush_unmapped_ranges(&self, _ranges: &[(usize, usize)]) {}
 
+    /// mremap with MREMAP_FIXED and the size unchanged: the mapping at
+    /// [old_addr, old_addr + size) reappears at new_addr with its file
+    /// identity, the whole move under the writer lock (the reference's
+    /// mremap_to and move_vma): the destination range is unmapped, the
+    /// VMA is installed there, `prepare` takes the frames of the moved
+    /// pages before that teardown, `map` installs them, and the old
+    /// range is unmapped before the lock drops. A thread of the process
+    /// reading either range sees the old state or the new one (the
+    /// x86_64 twin carries the history).
+    pub fn mremap_move<P>(
+        &self,
+        old_addr: usize,
+        new_addr: usize,
+        size: usize,
+        flags: VmaFlags,
+        vma_type: VmaType,
+        offset: usize,
+        file_fd: i32,
+        file_size: u64,
+        pinned: Option<&alloc::sync::Arc<crate::fs::file::File>>,
+        prepare: impl FnOnce(&Self) -> Result<P, MapError>,
+        map: impl FnOnce(&Self, P),
+    ) -> Result<(), MapError> {
+        let old_end = old_addr + size;
+        let new_end = new_addr + size;
+        let moved = {
+            let mut vma_mgr = self.vma_write();
+            // Before the destination's old frames are released: a frame
+            // released under a stale translation elsewhere must not be
+            // handed out again before the flush.
+            let prepared = prepare(self)?;
+            self.unmap_pieces_locked(&mut vma_mgr, new_addr, new_end)?;
+            let mut vma = Vma::new(
+                PageVirtAddr::new(new_addr),
+                PageVirtAddr::new(new_end),
+                flags,
+            );
+            vma.set_type(vma_type);
+            vma.set_origin(VmaOrigin::from_bits(VmaOrigin::MMAP));
+            // The file identity follows the mapping (the reference's
+            // vm_file and vm_pgoff); the fd number stays as recorded.
+            vma.set_file_fd(file_fd);
+            vma.set_file_size(file_size);
+            vma.set_offset(offset);
+            vma_mgr.add(vma).map_err(|_| MapError::Invalid)?;
+            if let Some(f) = pinned {
+                self.pin_vma_file(new_addr, f.clone());
+            }
+            self.add_total_vm((size / PAGE_SIZE_USIZE) as u64);
+            map(self, prepared);
+            self.unmap_pieces_locked(&mut vma_mgr, old_addr, old_end)
+        };
+        self.update_highest_vm_end(new_end);
+        moved
+    }
     /// Zap the mapped pages in [start, start+size) WITHOUT touching the
     /// VMAs — madvise(MADV_DONTNEED) semantics. The next fault on the range
     /// re-materializes a zero page (anonymous VMAs) or re-reads the file

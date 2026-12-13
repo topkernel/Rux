@@ -2365,120 +2365,209 @@ fn vma_file_by_range(
     }
     crate::fs::get_file_fd(fd as usize)
 }
-/// Copy page contents from old virtual address range to new virtual address range.
-///
-/// Used by mremap MOVE operations to preserve data.
-///
-/// The destination mapping created by `AddressSpace::mmap` is lazy (VMA
-/// registered, no PTEs — pages normally appear via faults), so a plain walk
-/// of the destination finds nothing. Instead, this eagerly allocates a
-/// destination page per source page, maps it with the source's R/W/X
-/// permissions, and copies — mirroring the anonymous fault path's mapping
-/// and rmap bookkeeping.
-///
-/// # Safety
-/// Caller must ensure both old and new ranges are valid, page-aligned, and
-/// the old range is mapped.
-fn copy_old_to_new_pages(
+/// The pages of a move taken in advance (mremap with MREMAP_FIXED): for
+/// every page mapped at the source, a frame holding a copy of its
+/// content. The frames are taken before the destination is torn down.
+/// The destination's old frames are released by that teardown, and a
+/// frame released while another CPU still holds a translation to it
+/// (the flush comes when the move ends) must not be handed out again
+/// in the same move: through the stale translation a reader of the old
+/// page then watched the new page being written into that frame.
+/// `InPlace` is the order without the reserve, for a move too large to
+/// hold the frames aside (the frames are taken after the teardown, one
+/// page at a time).
+enum MovedPages {
+    Prepared(alloc::vec::Vec<PreparedPage>),
+    InPlace,
+}
+
+/// One page prepared for the move: the frame, the address it goes to
+/// and the permissions of the source leaf.
+struct PreparedPage {
+    new_virt: usize,
+    phys: usize,
+    perms: u64,
+}
+
+/// The most pages a move takes in advance (4 MiB of data, 24 KiB of
+/// records).
+const MOVE_PREPARE_MAX_PAGES: usize = 1024;
+
+/// Prepare the pages of the move of [old_addr, old_addr + size) to
+/// new_addr: a frame with a copy for every page mapped at the source.
+/// Nothing is mapped yet; map_moved_pages installs them once the
+/// destination is in place. Out of memory leaves nothing behind.
+fn prepare_moved_pages(
     mm: &crate::mm::AddressSpace,
     old_addr: usize,
     new_addr: usize,
     size: usize,
+) -> Result<MovedPages, crate::mm::pagemap::MapError> {
+    use crate::arch::mm::{PAGE_SIZE, PAGE_SHIFT};
+    use crate::mm::page_alloc::alloc_page;
+    use crate::mm::zone::GfpFlags;
+
+    if size / (PAGE_SIZE as usize) > MOVE_PREPARE_MAX_PAGES {
+        return Ok(MovedPages::InPlace);
+    }
+    let mut pages: alloc::vec::Vec<PreparedPage> = alloc::vec::Vec::new();
+    pages
+        .try_reserve_exact(size / (PAGE_SIZE as usize))
+        .map_err(|_| crate::mm::pagemap::MapError::OutOfMemory)?;
+    let root_ppn = mm.root_ppn();
+    let step = PAGE_SIZE as usize;
+    for offset in (0..size).step_by(step) {
+        let source = (old_addr + offset) as u64;
+        {
+            let _pte_guard = crate::arch::mm::mm_ops::pte_lock_for(mm).lock_irqsave();
+            if crate::sync::edges::pt_walk(root_ppn, source).is_none() {
+                continue;
+            }
+        }
+        // The frame is taken with interrupts on (the allocation may
+        // sleep); the walk and the copy run under the page-table lock,
+        // so the source leaf cannot be reclaimed in between.
+        let new_phys = alloc_page(GfpFlags::GFP_KERNEL);
+        if new_phys == 0 {
+            for p in &pages {
+                crate::mm::page_alloc::free_page(p.phys);
+            }
+            return Err(crate::mm::pagemap::MapError::OutOfMemory);
+        }
+        let _pte_guard = crate::arch::mm::mm_ops::pte_lock_for(mm).lock_irqsave();
+        let Some((old_ppn, old_bits)) = crate::sync::edges::pt_walk(root_ppn, source) else {
+            crate::mm::page_alloc::free_page(new_phys);
+            continue;
+        };
+        // The old frame is pinned by the walk's refcount, the new one is
+        // exclusively owned here.
+        super::edges::copy_page_linear(old_ppn << PAGE_SHIFT, new_phys as u64);
+        pages.push(PreparedPage {
+            new_virt: new_addr + offset,
+            phys: new_phys,
+            perms: old_bits & (crate::arch::mm::PageTableEntry::R
+                | crate::arch::mm::PageTableEntry::W
+                | crate::arch::mm::PageTableEntry::X),
+        });
+    }
+    Ok(MovedPages::Prepared(pages))
+}
+
+/// Frames taken for a move that never happened are released: a move
+/// that stops between `prepare_moved_pages` and `map_moved_pages` drops
+/// its records here.
+impl Drop for MovedPages {
+    fn drop(&mut self) {
+        if let MovedPages::Prepared(pages) = self {
+            for p in pages.iter() {
+                crate::mm::page_alloc::free_page(p.phys);
+            }
+        }
+    }
+}
+
+/// Install the prepared pages at their new addresses, or (InPlace) take
+/// a frame per source page and copy, the order without the reserve.
+/// Each destination page is mapped with the source's R/W/X permissions.
+/// The caller holds the address space's writer lock.
+fn map_moved_pages(
+    mm: &crate::mm::AddressSpace,
+    old_addr: usize,
+    new_addr: usize,
+    size: usize,
+    mut moved: MovedPages,
 ) {
     use crate::arch::mm::{PAGE_SIZE, PAGE_SHIFT, PhysAddr, VirtAddr, PageTableEntry};
     use crate::mm::page_alloc::alloc_page;
-    use crate::mm::page_desc::PageFlag;
     use crate::mm::zone::GfpFlags;
 
     let root_ppn = mm.root_ppn();
     crate::arch::mm::mm_ops::MM_CTX.store(4, core::sync::atomic::Ordering::Relaxed);
+    // A frame leaves the list as it is mapped; what is left of the
+    // list is released when the list is dropped.
+    let in_place = match &mut moved {
+        MovedPages::Prepared(pages) => {
+            let _pte_guard = crate::arch::mm::mm_ops::pte_lock_for(mm).lock_irqsave();
+            while let Some(p) = pages.pop() {
+                // The destination was torn down under this lock, so a
+                // present leaf cannot be here; if one is, it is torn
+                // down with its accounting rather than aliased.
+                if crate::sync::edges::pt_walk(root_ppn, p.new_virt as u64).is_some() {
+                    super::edges::unmap_user_leaf_locked(mm, p.new_virt);
+                }
+                super::edges::arch_map_page(
+                    root_ppn,
+                    VirtAddr::new(p.new_virt as u64),
+                    PhysAddr::new(p.phys as u64),
+                    PageTableEntry::V | PageTableEntry::U | PageTableEntry::A
+                        | PageTableEntry::D | p.perms,
+                );
+                moved_page_bookkeeping(mm, p.phys, p.new_virt as u64);
+            }
+            false
+        }
+        MovedPages::InPlace => true,
+    };
+    if !in_place {
+        return;
+    }
+
+    // The destination's old frames were just released with their flush
+    // deferred to the end of the move. Flush now: a translation to one
+    // of them may still be cached on another CPU, and the loop below
+    // hands frames out again.
+    mm.flush_unmapped_ranges(&[(new_addr, new_addr + size)]);
 
     // R7-A5: serialize leaf-PTE mutations against fork's table walk and COW
-    // faults — the same discipline as the demand-fault paths.
+    // faults, the same discipline as the demand-fault paths.
     let _pte_guard = crate::arch::mm::mm_ops::pte_lock_for(mm).lock_irqsave();
-    let mut offset = 0usize;
-    while offset < size {
+    let step = PAGE_SIZE as usize;
+    for offset in (0..size).step_by(step) {
         let old_virt = (old_addr + offset) as u64;
         let new_virt = (new_addr + offset) as u64;
 
-        // Walk old page table to get the source physical page
         if let Some((old_ppn, old_bits)) = crate::sync::edges::pt_walk(root_ppn, old_virt) {
-            let old_phys = old_ppn << PAGE_SHIFT;
-
-            // DESTINATION-PRESENT: the destination range was created by
-            // mmap in this same syscall, so a present leaf can only be a
-            // racing same-mm demand fault's zero page (CLONE_VM threads
-            // touching the range between the MAP_FIXED install and this
-            // copy). Linux's mremap moves PTEs under mmap_lock and the
-            // move REPLACES the destination; skipping the page (the old
-            // b93 MREMAP-DST-LIVE guard) permanently lost the moved
-            // data. Tear the racing leaf down with full accounting and
-            // copy ours over it — never alias two frames at one VA.
-            // (b93 heap-corruption note: the hazard there was mapping a
-            // fresh frame OVER a live leaf without dropping its
-            // refcount/rmap; the teardown below is the fix for exactly
-            // that.)
             if crate::sync::edges::pt_walk(root_ppn, new_virt).is_some() {
-                static DST_HIT_N: core::sync::atomic::AtomicUsize =
-                    core::sync::atomic::AtomicUsize::new(0);
-                if DST_HIT_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 24 {
-                    // HOTPATH-PRINT: mremap dst-replace forensics; budget DST_HIT_N<24, racing-leaf path only
-                    crate::pr_info!(
-                        "MREMAP-DST-REPLACE pid={} va={:#x} src={:#x} — replacing racing leaf",
-                        crate::process::current_pid(),
-                        new_virt,
-                        old_virt
-                    );
-                }
-                // PTE lock is held (see above) and `mm` is the current
-                // task's address space (INV-SYSC-8 unmap arm).
                 super::edges::unmap_user_leaf_locked(mm, new_virt as usize);
             }
-
-            // Eagerly allocate + map the destination page (see comment above)
             let new_phys = alloc_page(GfpFlags::GFP_KERNEL);
             if new_phys == 0 {
-                // Out of memory: leave the remainder lazy — the destination
-                // VMA exists, so untouched pages fault in as zero pages.
+                // Out of memory: the remainder stays lazy. The destination
+                // VMA exists, so its untouched pages fault in as zero pages.
                 return;
             }
             let perms = old_bits & (PageTableEntry::R | PageTableEntry::W | PageTableEntry::X);
-            let pte_flags = PageTableEntry::V | PageTableEntry::U
-                | PageTableEntry::A | PageTableEntry::D | perms;
             super::edges::arch_map_page(
                 root_ppn,
                 VirtAddr::new(new_virt),
                 PhysAddr::new(new_phys as u64),
-                pte_flags,
+                PageTableEntry::V | PageTableEntry::U | PageTableEntry::A | PageTableEntry::D
+                    | perms,
             );
-
-            // Copy the page contents through the linear map (INV-SYSC-8
-            // copy arm: old frame pinned by the walk's refcount, new
-            // frame exclusively owned).
-            super::edges::copy_page_linear(old_phys, new_phys as u64);
-
-            // rmap/mapcount bookkeeping, same as the anonymous fault path
-            // (INV-SYSC-8 desc arm: the frame is exclusively owned here).
-            if let Some(page) = super::edges::page_desc_of(new_phys >> PAGE_SHIFT) {
-                page.set_flag(PageFlag::Anonymous);
-                // SwapBacked + LRU membership: keep the moved page
-                // reclaimable via swap-out (vmscan).
-                page.set_flag(PageFlag::SwapBacked);
-                page.set_index(new_virt as usize / (PAGE_SIZE as usize));
-                page.inc_mapcount();
-                if crate::sched::current().and_then(|t| t.address_space()).is_some() {
-                    crate::mm::rmap::page_record_mapping(
-                        page,
-                        mm as *const _ as usize,
-                        new_virt as usize,
-                    );
-                }
-                crate::mm::lru::page_add_anon_lru(page);
-            }
+            super::edges::copy_page_linear(old_ppn << PAGE_SHIFT, new_phys as u64);
+            moved_page_bookkeeping(mm, new_phys, new_virt);
         }
-        offset += PAGE_SIZE as usize;
     }
-    drop(_pte_guard);
+}
+
+/// The accounting of a freshly mapped page of a move, as the anonymous
+/// fault path does it: the frame is exclusively owned here.
+fn moved_page_bookkeeping(mm: &crate::mm::AddressSpace, new_phys: usize, new_virt: u64) {
+    use crate::arch::mm::{PAGE_SIZE, PAGE_SHIFT};
+    use crate::mm::page_desc::PageFlag;
+
+    if let Some(page) = super::edges::page_desc_of(new_phys >> PAGE_SHIFT) {
+        page.set_flag(PageFlag::Anonymous);
+        // SwapBacked + LRU membership: keep the moved page reclaimable
+        // via swap-out (vmscan).
+        page.set_flag(PageFlag::SwapBacked);
+        page.set_index(new_virt as usize / (PAGE_SIZE as usize));
+        page.inc_mapcount();
+        if crate::sched::current().and_then(|t| t.address_space()).is_some() {
+            crate::mm::rmap::page_record_mapping(page, mm as *const _ as usize, new_virt as usize);
+        }
+        crate::mm::lru::page_add_anon_lru(page);
+    }
 }
 
 /// Re-apply a remapped mapping's original file identity onto the VMA at
@@ -2728,46 +2817,32 @@ fn sys_mremap_inner(args: [u64; 6]) -> i64 {
         // NO_RESIZE: size unchanged
         // If MREMAP_FIXED is specified, need to move
         if (flags & MREMAP_FIXED) != 0 {
-            // Move to new address — save old data, create new mapping, copy, unmap old
-            let root_ppn = address_space.root_ppn();
-            // Create mapping at new address first
-            let perm = vma_flags.to_page_perm();
-            let mmap_result = address_space.mmap(
-                VirtAddr::new(new_addr_arg),
-                new_size_aligned,
+            // The whole move under the writer lock: the destination
+            // range is replaced, the mapping reappears there, its pages
+            // are copied and the old range is unmapped before the lock
+            // drops (MmStruct::mremap_move). A thread of the process
+            // reading either range sees the old state or the new one.
+            let moved = address_space.mremap_move(
+                old_addr,
+                new_addr_arg,
+                old_size_aligned,
                 vma_flags,
                 vma_type,
-                perm,
-                map::MAP_FIXED,
+                vma_off + (old_addr - vma_start.as_usize()),
+                vma_fd,
+                vma_fsz,
+                vma_pin.as_ref(),
+                |mm| prepare_moved_pages(mm, old_addr, new_addr_arg, old_size_aligned),
+                |mm, moved| map_moved_pages(mm, old_addr, new_addr_arg, old_size_aligned, moved),
             );
-            match mmap_result {
-                Ok(new_addr) => {
-                    // Carry the original mapping's file identity onto the
-                    // moved VMA (Linux move_vma: vm_file/vm_pgoff follow).
-                    mremap_carry_file_attrs(
-                        address_space,
-                        new_addr_arg,
-                        vma_off + (old_addr - vma_start.as_usize()),
-                        vma_fd,
-                        vma_fsz,
-                        vma_pin.as_ref(),
-                    );
-                    // Copy pages from old to new
-                    let copy_size = old_size_aligned.min(new_size_aligned);
-                    copy_old_to_new_pages(address_space, old_addr, new_addr_arg, copy_size);
-                    // Unmap old mapping
-                    let _ = address_space.munmap(VirtAddr::new(old_addr), old_size_aligned);
-                    new_addr.as_usize() as i64
-                }
-                Err(e) => {
-                    let err = match e {
-                        crate::mm::pagemap::MapError::OutOfMemory => mmap_error::ENOMEM,
-                        crate::mm::pagemap::MapError::Invalid => mmap_error::EINVAL,
-                        crate::mm::pagemap::MapError::AlreadyMapped => mmap_error::ENOMEM,
-                        crate::mm::pagemap::MapError::NotMapped => mmap_error::EINVAL,
-                    };
-                    err
-                }
+            match moved {
+                Ok(()) => new_addr_arg as i64,
+                Err(e) => match e {
+                    crate::mm::pagemap::MapError::OutOfMemory => mmap_error::ENOMEM,
+                    crate::mm::pagemap::MapError::Invalid => mmap_error::EINVAL,
+                    crate::mm::pagemap::MapError::AlreadyMapped => mmap_error::ENOMEM,
+                    crate::mm::pagemap::MapError::NotMapped => mmap_error::EINVAL,
+                },
             }
         } else {
             // No operation needed
@@ -2865,13 +2940,15 @@ fn sys_mremap_inner(args: [u64; 6]) -> i64 {
                     );
                     // Copy pages from old mapping to new mapping before unmapping
                     let copy_size = old_size_aligned.min(new_size_aligned);
-                    // SAFETY: both old_addr and new_addr_val are page-aligned user addresses.
-                    // copy_old_to_new_pages copies PTE contents (physical page data).
-                    copy_old_to_new_pages(
+                    // The pages of the old range reappear at the new one.
+                    // SAFETY: both old_addr and new_addr_val are page-aligned
+                    // user addresses.
+                    map_moved_pages(
                         address_space,
                         old_addr,
                         new_addr_val,
                         copy_size,
+                        MovedPages::InPlace,
                     );
                     // Unmap old mapping
                     let _ = address_space.munmap(VirtAddr::new(old_addr), old_size_aligned);
