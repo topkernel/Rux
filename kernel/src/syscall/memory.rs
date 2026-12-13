@@ -3462,7 +3462,7 @@ fn mlock_impl(raw_addr: usize, length: usize, onfault: bool) -> i64 {
     // pieces carry DIFFERENT flags, so the manager's insert-merge cannot
     // glue them back (a split-then-flag sequence was merged back to one
     // whole-VMA lock — mlock201's VmLck deltas read the full mapping).
-    let mut prefault_spans: alloc::vec::Vec<(usize, usize, bool)> = alloc::vec::Vec::new();
+    let mut prefault_spans: alloc::vec::Vec<(usize, usize, u32)> = alloc::vec::Vec::new();
     {
         let mut mgr = address_space.vma_write();
         let mut cursor = addr;
@@ -3480,6 +3480,9 @@ fn mlock_impl(raw_addr: usize, length: usize, onfault: bool) -> i64 {
             let mut flags = mid.flags();
             flags.insert(VmaFlags::LOCKED);
             mid.set_flags(flags);
+            let anon_or_shm = vma_type == crate::mm::vma::VmaType::Anonymous
+                || vma_type == crate::mm::vma::VmaType::SharedMemory;
+            let fault_flags = populate_fault_flags(&flags, anon_or_shm);
 
             // The original makes room for its (up to three) pieces, as
             // ONE step for the vm_ops hooks (the pieces open before the
@@ -3498,12 +3501,7 @@ fn mlock_impl(raw_addr: usize, length: usize, onfault: bool) -> i64 {
             }
             let _ = mgr.replace(VirtAddr::new(vs), &pieces[..n]);
 
-            prefault_spans.push((
-                seg_start,
-                seg_end,
-                vma_type == crate::mm::vma::VmaType::Anonymous
-                    || vma_type == crate::mm::vma::VmaType::SharedMemory,
-            ));
+            prefault_spans.push((seg_start, seg_end, fault_flags));
             if ve >= end {
                 break;
             }
@@ -3525,49 +3523,133 @@ fn mlock_impl(raw_addr: usize, length: usize, onfault: bool) -> i64 {
     // PTE bits, which do not spell present|rw|user on x86-64).
     // Syscall context, no VMA-manager guard held — sleeping in file I/O
     // is legal here (same discipline as the futex page-in).
+    // The fault results are not optional: the populate used to drop them,
+    // so a range longer than available memory kept re-faulting the same
+    // failing page inside the syscall — each attempt through the reclaim
+    // slow path, no OOM kill (the trap layer's arm was bypassed), no
+    // exit on the pending SIGKILL — and the system stayed at zero free
+    // memory for as long as the caller cared to wait (LTP oom01, mlock
+    // stage: 240 s wedge).
     if !onfault {
         let root_ppn = address_space.root_ppn();
-        for (seg_start, seg_end, anon_or_shm) in prefault_spans {
-            let mut p = seg_start & !(crate::mm::page::PAGE_SIZE - 1);
-            while p < seg_end {
-                // Read-only inspection of the task's own page tables
-                // (INV-SY-1 walk edge).
-                let present =
-                    crate::sync::edges::pt_walk(root_ppn, p as u64).is_some();
-                if !present {
-                    // Populate fault type per mapping kind (the reference
-                    // prefaults with FOLL_WRITE semantics on writable
-                    // mappings): anonymous/shm pages take a WRITE fault —
-                    // a real zeroed page is allocated (Rss accounting; a
-                    // READ fault on a PROT_WRITE-only mapping is a
-                    // permission violation and prefaulted nothing —
-                    // LTP mlock05). File-backed spans take a READ fault:
-                    // the fault-around arm maps the PAGE-CACHE frame
-                    // (cross-mapper mincore residency, LTP mincore04)
-                    // without dirtying writable mappings.
-                    // handle_mm_fault operates on the current task's
-                    // address space, same as the trap path (safe fn;
-                    // current_task is a reference — the old wrapper was
-                    // vestigial).
-                    if let Some(mm) = current_task.address_space() {
-                        let flags = if anon_or_shm {
-                            crate::arch::mm::FaultFlags::WRITE
-                        } else {
-                            crate::arch::mm::FaultFlags::READ
-                        };
-                        let _ = crate::arch::mm::handle_mm_fault(
-                            &mm,
-                            crate::arch::mm::VirtAddr::new(p as u64),
-                            flags,
-                        );
-                    }
-                }
-                p += crate::mm::page::PAGE_SIZE;
+        for (seg_start, seg_end, fault_flags) in prefault_spans {
+            if let Err(e) = populate_span(root_ppn, seg_start, seg_end, fault_flags) {
+                return mlock_posix_error_return(e);
             }
         }
     }
 
     0
+}
+
+/// The fault type populate_vma_page_range() prefaults one VMA with
+/// (mm/gup.c):
+/// - FOLL_WRITE when the mapping is writable but not shared — "touch
+///   writable mappings with a write fault in order to break COW, except
+///   for shared mappings because these don't COW and we would not want
+///   to dirty them for nothing". Anonymous and SysV shm spans take the
+///   WRITE fault as well: a real zeroed page is allocated (Rss
+///   accounting, Locked == Rss — LTP mlock05; cross-mapper residency —
+///   LTP mincore04), where the reference's read fault would map the
+///   shared zero page.
+/// - otherwise a READ fault backed by FOLL_FORCE — "mlock to succeed for
+///   regions that have any permissions other than PROT_NONE" (LTP
+///   mlock04: a PROT_WRITE-only shared file mapping). The fault path
+///   has no FOLL_FORCE form, so a write-only VMA takes the one access it
+///   does admit, a WRITE fault.
+///
+/// A VMA that is neither readable nor writable keeps the READ fault,
+/// which fails it: the reference's check_vma_flags() refuses the VMA
+/// and mlock returns ENOMEM.
+pub(crate) fn populate_fault_flags(vma_flags: &crate::mm::vma::VmaFlags, anon_or_shm: bool) -> u32 {
+    use crate::arch::mm::FaultFlags;
+
+    let readable = vma_flags.is_readable();
+    let writable = vma_flags.is_writable();
+    if writable && (anon_or_shm || !readable) {
+        FaultFlags::WRITE
+    } else {
+        FaultFlags::READ
+    }
+}
+
+/// __mlock_posix_error_return(): convert a get_user_pages() return value
+/// to the POSIX mlock() error — a GUP -EFAULT is ENOMEM, a GUP -ENOMEM
+/// (the populate hit OOM) is EAGAIN. Anything else (-EINTR) is returned
+/// unchanged.
+pub(crate) fn mlock_posix_error_return(retval: i64) -> i64 {
+    match retval {
+        -14 => -12_i64, // -EFAULT -> -ENOMEM
+        -12 => -11_i64, // -ENOMEM -> -EAGAIN
+        v => v,
+    }
+}
+
+/// One prefault span of mlock/mlock2(MLOCK_ONFAULT cleared): the
+/// populate loop of the reference's __get_user_pages() as
+/// populate_vma_page_range() calls it (mm/gup.c), one page per
+/// iteration:
+/// - a pending fatal signal stops it (-EINTR: "If we have a pending
+///   SIGKILL, don't keep faulting pages and potentially allocating
+///   memory");
+/// - a fault that cannot be resolved ends it with faultin_page()'s
+///   errno (vm_fault_to_errno(): OOM is -ENOMEM, SIGSEGV/SIGBUS
+///   -EFAULT). The retry arms (-EBUSY/-EAGAIN) cannot occur: the loop
+///   holds no lock the fault could release.
+///
+/// `root_ppn` is the current task's page-table root. Err is the first
+/// page that stayed unmapped.
+pub(crate) fn populate_span(
+    root_ppn: u64,
+    seg_start: usize,
+    seg_end: usize,
+    flags: u32,
+) -> Result<(), i64> {
+    use crate::arch::mm::MmFaultResult;
+
+    for p in (seg_start..seg_end).step_by(crate::mm::page::PAGE_SIZE) {
+        if crate::signal::fatal_signal_pending() {
+            return Err(-4_i64); // EINTR
+        }
+        crate::sched::cond_resched();
+
+        // Read-only inspection of the task's own page tables
+        // (INV-SY-1 walk edge): a present entry needs no fault.
+        if crate::sync::edges::pt_walk(root_ppn, p as u64).is_some() {
+            continue;
+        }
+
+        // handle_mm_fault operates on the current task's address space,
+        // same as the trap path.
+        let Some(mm) = crate::sched::current().and_then(|t| t.address_space()) else {
+            return Err(-14_i64); // EFAULT
+        };
+        let result = crate::arch::mm::handle_mm_fault(
+            mm,
+            crate::arch::mm::VirtAddr::new(p as u64),
+            flags,
+        );
+        match result {
+            MmFaultResult::Handled | MmFaultResult::Fixed => {}
+            MmFaultResult::OutOfMemory => {
+                // The fault returns OOM without having consulted the OOM
+                // killer — that decision lives in the trap layer's arm
+                // (pagefault_out_of_memory()), which this syscall path
+                // does not pass through. Make the same decision here:
+                // the global killer gets its chance to free the real
+                // hog; a task that struck out, or that has nothing to
+                // wait for, dies.
+                if !crate::mm::oom_kill::fault_oom_kill_or_retry(crate::process::current_pid()) {
+                    crate::process::exit::do_exit(-(crate::signal::Signal::SIGKILL as i32));
+                }
+                return Err(-12_i64); // ENOMEM
+            }
+            // Segfault / PermissionDenied / AlreadyMapped (SEGV_ACCERR) /
+            // BusError: the page cannot be populated.
+            _ => return Err(-14_i64), // EFAULT
+        }
+    }
+    Ok(())
 }
 
 

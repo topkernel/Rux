@@ -316,6 +316,91 @@ fn test_sys_mlock() {
 
     // mlock usually requires privilege, may not be available in test environment
     test_pass("sys_mlock privilege check");
+
+    // Test 7: the prefault pass of mlock/mlock2
+    test_sys_mlock_populate();
+}
+
+/// mlock's prefault pass: the fault type populate_vma_page_range() picks
+/// per VMA, the fatal-signal stop, and the GUP-to-POSIX error return.
+///
+/// Regression for the populate that dropped every fault result: a range
+/// longer than available memory kept re-faulting inside the syscall —
+/// no OOM kill, no exit on the pending SIGKILL — and left the system at
+/// zero free memory (LTP oom01, mlock stage).
+fn test_sys_mlock_populate() {
+    use crate::arch::mm::FaultFlags;
+    use crate::mm::page::PAGE_SIZE;
+    use crate::mm::vma::VmaFlags;
+    use crate::syscall::memory::{mlock_posix_error_return, populate_fault_flags, populate_span};
+
+    test_group_start("sys_mlock populate");
+
+    // 1. Fault type per VMA: a writable anonymous/shm span takes a WRITE
+    //    fault, a read-only one a READ fault; a readable file span a
+    //    READ fault (no dirtying), a write-only one a WRITE fault (the
+    //    FOLL_FORCE outcome, LTP mlock04); PROT_NONE keeps the READ
+    //    fault, which fails it.
+    let vma = |bits: u32| VmaFlags::from_bits(bits);
+    let table = [
+        (vma(VmaFlags::READ | VmaFlags::WRITE | VmaFlags::PRIVATE), true, FaultFlags::WRITE),
+        (vma(VmaFlags::WRITE | VmaFlags::PRIVATE), true, FaultFlags::WRITE),
+        (vma(VmaFlags::READ | VmaFlags::PRIVATE), true, FaultFlags::READ),
+        (vma(VmaFlags::READ | VmaFlags::WRITE | VmaFlags::PRIVATE), false, FaultFlags::READ),
+        (vma(VmaFlags::READ | VmaFlags::WRITE | VmaFlags::SHARED), false, FaultFlags::READ),
+        (vma(VmaFlags::WRITE | VmaFlags::SHARED), false, FaultFlags::WRITE),
+        (vma(VmaFlags::WRITE | VmaFlags::PRIVATE), false, FaultFlags::WRITE),
+        (vma(VmaFlags::READ | VmaFlags::SHARED), false, FaultFlags::READ),
+        (vma(0), false, FaultFlags::READ),
+    ];
+    if table.iter().all(|(f, anon, want)| populate_fault_flags(f, *anon) == *want) {
+        test_pass("the populate fault type follows the VMA's protections");
+    } else {
+        test_fail("populate fault type", "a VMA protection case picked the wrong fault");
+    }
+
+    // 2. A pending SIGKILL stops the populate before the first fault
+    //    (__get_user_pages: -EINTR). No address space is needed — the
+    //    check runs ahead of the page walk.
+    let sigkill = crate::signal::Signal::SIGKILL as i32;
+    let stopped = match crate::sched::current() {
+        Some(task) => {
+            task.pending.add(sigkill);
+            // A context that blocks SIGKILL cannot run this case.
+            let armed = crate::signal::fatal_signal_pending();
+            let r = if armed {
+                populate_span(0, PAGE_SIZE, 3 * PAGE_SIZE, FaultFlags::READ)
+            } else {
+                Err(0)
+            };
+            task.pending.remove(sigkill);
+            if armed {
+                Some(r)
+            } else {
+                None
+            }
+        }
+        None => Some(Err(0)),
+    };
+    match stopped {
+        Some(Err(e)) if e == -4 => {
+            test_pass("a pending SIGKILL stops the populate with EINTR");
+        }
+        Some(_) => test_fail("populate fatal signal", "a pending SIGKILL did not stop the populate"),
+        None => test_skip("populate fatal signal", "SIGKILL blocked in the test context"),
+    }
+
+    // 3. __mlock_posix_error_return(): -EFAULT is ENOMEM, -ENOMEM (the
+    //    populate hit OOM) is EAGAIN, -EINTR is returned unchanged.
+    let eintr = -4_i64;
+    if mlock_posix_error_return(-14) == -12
+        && mlock_posix_error_return(-12) == -11
+        && mlock_posix_error_return(eintr) == eintr
+    {
+        test_pass("mlock returns the POSIX error for a failed populate");
+    } else {
+        test_fail("mlock populate error return", "GUP-to-POSIX errno mapping failed");
+    }
 }
 
 fn test_syscall_numbers() {
