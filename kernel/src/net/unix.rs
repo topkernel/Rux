@@ -1790,6 +1790,23 @@ pub fn unix_connect(
     }
 }
 
+/// The named peer of an unconnected or name-connected datagram socket,
+/// resolved again by name (a restarted daemon's replacement socket
+/// receives) and cached in place of the entry that was read before.
+fn dgram_peer_by_name(sock: &Arc<UnixSocket>) -> Result<Arc<UnixSocket>, i32> {
+    let key = sock.dgram_peer.lock().clone();
+    match key {
+        Some(key) => match lookup(&key) {
+            Some(t) => {
+                *sock.dgram_peer_sock.lock() = Some(t.clone());
+                Ok(t)
+            }
+            None => Err(-111), // ECONNREFUSED
+        },
+        None => Err(-89), // EDESTADDRREQ
+    }
+}
+
 /// Autobind an abstract address (Linux format: "\0" + 5 hex digits).
 fn autobind(sock: &Arc<UnixSocket>) {
     static ABSTRACT_COUNTER: core::sync::atomic::AtomicU32 =
@@ -2199,7 +2216,7 @@ pub fn unix_send(
                         // address answers ENOTCONN.
                         _ => return Err(-107), // ENOTCONN
                     }
-                } else if let Some(cached) = sock.dgram_peer_sock.lock().clone() {
+                } else {
                     // 110th fast path: the connect()-resolved Arc, validated
                     // against the close markers. A dead cached peer falls
                     // through to the name re-resolution — the name-follow
@@ -2209,31 +2226,24 @@ pub fn unix_send(
                     // 111st: closed_m replaces the dead+state lock pair in
                     // the validation (stored BEFORE both writes at
                     // unix_close — false proves both are unset).
-                    if cached.closed_m.load(Ordering::Acquire) {
-                        if let Some(key) = sock.dgram_peer.lock().clone() {
-                            match lookup(&key) {
-                                Some(t) => {
-                                    *sock.dgram_peer_sock.lock() = Some(t.clone());
-                                    t
-                                }
-                                None => return Err(-111), // ECONNREFUSED
-                            }
-                        } else {
-                            return Err(-89); // EDESTADDRREQ
-                        }
-                    } else {
-                        cached
+                    //
+                    // The cache is read in a plain `let`. The condition of
+                    // an `if let` kept its guard until the end of the
+                    // block, and the dead-peer branch below replaced the
+                    // cache under that same lock: a sender whose peer had
+                    // closed and whose name had a new listener took the
+                    // lock it was holding and spun on it for good, with
+                    // every later user of the socket behind it (hilogd on
+                    // the stock OH image: 1 boot of 100 stayed black, its
+                    // send thread in that spin from 0.9 s and its connect
+                    // thread waiting behind it).
+                    let cached = sock.dgram_peer_sock.lock().clone();
+                    match cached {
+                        // A live cached peer: no name lookup.
+                        Some(c) if !c.closed_m.load(Ordering::Acquire) => c,
+                        // No cache, or a dead one: the name decides.
+                        _ => dgram_peer_by_name(sock)?,
                     }
-                } else if let Some(key) = sock.dgram_peer.lock().clone() {
-                    match lookup(&key) {
-                        Some(t) => {
-                            *sock.dgram_peer_sock.lock() = Some(t.clone());
-                            t
-                        }
-                        None => return Err(-111), // ECONNREFUSED
-                    }
-                } else {
-                    return Err(-89); // EDESTADDRREQ
                 }
             }
         };
@@ -3283,7 +3293,11 @@ pub fn unix_close(sock: &Arc<UnixSocket>) {
     *sock.dead.lock() = true;
     // Remove our name-table entry (the registration key — the inode
     // identity for filesystem sockets, the abstract name otherwise).
-    if let Some(name) = sock.reg_name.lock().take() {
+    // The name is taken in a plain `let`: bind and autobind write the
+    // name under the table lock (table, then name), so close must not
+    // reach for the table with the name's lock held.
+    let reg_name = sock.reg_name.lock().take();
+    if let Some(name) = reg_name {
         let mut table = UNIX_TABLE.lock();
         // Only remove if the entry still points at US (a replaced entry
         // after a re-bind must survive).
