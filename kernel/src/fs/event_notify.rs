@@ -258,22 +258,43 @@ pub(crate) static EPOLL_WAKE_SHARDED: [Spinlock<EpollWakeShard>; EPOLL_WAKE_SHAR
 // Live bindings per shard (leg-36 notify fast path), index-matched to
 // EPOLL_WAKE_SHARDED. Moved ONLY inside the shard lock's critical
 // sections (register increments, unregister_* decrement), exactly like
-// WaitQueueHead::waiters: a 0 read with Acquire proves the shard has
-// no bindings, so epoll_notify_file — which runs on EVERY unix-socket
-// enqueue and EOF in the system — returns after one load instead of
-// taking the shard's irqsave lock and scanning it. Lost-notification
-// safety mirrors the waitqueue argument: a notify that reads 0 runs
-// before a concurrent epoll_ctl ADD's in-lock increment publishes, and
-// whether an entry being added right now catches an arrival happening
-// right now is already racy in the reference kernel (the watch begins
-// at ctl return). False positives (count > 0 while the shard is empty
-// between an unregister and the load) just take the lock and find
-// nothing, as before.
+// WaitQueueHead::waiters, and with the same rule for reading it
+// (epoll_shard_empty): a 0 read confirms that the shard has no
+// bindings only after a full fence. epoll_notify_file, which runs on
+// EVERY unix-socket enqueue and EOF in the system, then returns after
+// one load when the first one says 0 and no binding is being added,
+// instead of taking the shard's irqsave lock and scanning it. False
+// positives (count > 0 while the shard is empty between an unregister
+// and the load) just take the lock and find nothing, as before.
 static EPOLL_SHARD_N: [core::sync::atomic::AtomicUsize; EPOLL_WAKE_SHARDS] =
     [const { core::sync::atomic::AtomicUsize::new(0) }; EPOLL_WAKE_SHARDS];
 
 static EPOLL_WAKE_TOTAL: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(0);
+
+/// Whether no epoll is bound in `file_id`'s shard: the check
+/// epoll_notify_file makes before the scan. A 0 reading is confirmed
+/// by a second load after a full fence.
+///
+/// The event that leads to the notification (data queued, a hangup) is
+/// stored before the call. Without the fence that store can still be
+/// in this CPU's store buffer when the count is read: an epoll_ctl ADD
+/// whose increment lands after the read then returns, and the
+/// epoll_wait that follows can scan the file before the store is
+/// visible and sleep, with no later notification to wake it. The
+/// reference orders its store ahead of its lock-free sleeper check
+/// with smp_mb() (skwq_has_sleeper); WaitQueueHead::empty is the same
+/// rule for the wait queues. A non-zero reading goes on to the shard
+/// lock, which orders by itself.
+#[inline]
+fn epoll_shard_empty(file_id: u64) -> bool {
+    let n = &EPOLL_SHARD_N[epoll_shard_index(file_id)];
+    if n.load(core::sync::atomic::Ordering::Acquire) != 0 {
+        return false;
+    }
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    n.load(core::sync::atomic::Ordering::Acquire) == 0
+}
 
 #[inline]
 fn epoll_shard_index(file_id: u64) -> usize {
@@ -307,12 +328,10 @@ pub(crate) fn epoll_wake_shard(file_id: u64) -> &'static crate::sync::spinlock::
 pub fn epoll_notify_file(file_id: u64) {
     // leg-36 lock-free empty-shard fast path: with no epoll bound in
     // this file's shard (pbench pairs, pipe-only processes, most
-    // one-shot tools — and every producer before the first epoll_ctl
-    // on the box), one Acquire load replaces the shard irqsave
-    // lock/unlock pair and the scan below.
-    if EPOLL_SHARD_N[epoll_shard_index(file_id)]
-        .load(core::sync::atomic::Ordering::Acquire) == 0
-    {
+    // one-shot tools, and every producer before the first epoll_ctl
+    // on the box), one load replaces the shard irqsave lock/unlock
+    // pair and the scan below (epoll_shard_empty).
+    if epoll_shard_empty(file_id) {
         // 120th input hunt: an empty shard for this file means NO epoll
         // ever bound this file id — the exact datum for the opened-but-
         // never-read face.
