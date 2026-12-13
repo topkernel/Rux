@@ -620,20 +620,45 @@ pub fn cgroup_on_fork(parent: *mut Task, child: *mut Task) -> Result<(), i32> {
     Ok(())
 }
 
-/// Move a task (by pid) into `node` — the `echo <pid> > cgroup.procs`
-/// operation.
+/// The task a cgroup.procs write names — cgroup_procs_write_start().
+///
+/// "0" is the calling task. It has to be resolved here, before the pid
+/// hash lookup: the hash carries the per-CPU idle tasks under pid 0, so a
+/// literal 0 matched an idle task and attached it to the destination
+/// cgroup — a member that never leaves, which made rmdir(2) answer EBUSY
+/// for good (LTP cgroup_core01/02/03: the test library's cleanup recursed
+/// on that EBUSY until its stack overflowed). Every cgroup.procs write
+/// migrates by process, so the caller is named by its thread-group
+/// leader. Any other pid is looked up (ESRCH when there is no such task).
+pub fn cgroup_migrate_target(pid: u32) -> Result<&'static mut Task, i32> {
+    let pid = match pid {
+        0 => crate::sched::current()
+            .map(|t| t.tgid())
+            .filter(|&tgid| tgid != 0),
+        pid => Some(pid),
+    }
+    .ok_or(crate::errno::Errno::NoSuchProcess.as_neg_i32())?;
+    crate::process::find_task_by_pid(pid)
+        .ok_or(crate::errno::Errno::NoSuchProcess.as_neg_i32())
+}
+
+/// Move a task into `node` — cgroup_attach_task(), the migration half of
+/// `echo <pid> > cgroup.procs`. `task` is the result of
+/// [`cgroup_migrate_target`].
 ///
 /// Memory accounting follows the task: its mm's charged footprint is
 /// subtracted from the old chain and added to the new chain so
 /// memory.current stays consistent across migration.
-pub fn cgroup_attach_pid(node: &Arc<CgroupNode>, pid: u32) -> Result<(), i32> {
-    let task = crate::process::find_task_by_pid(pid)
-        .ok_or(crate::errno::Errno::NoSuchProcess.as_neg_i32())? as *mut Task;
+pub fn cgroup_attach_task(node: &Arc<CgroupNode>, task: *mut Task) {
+    // SAFETY (one adopt edge): live task handle for this context — the
+    // pinned hash lookup behind cgroup_migrate_target.
+    let pid = crate::sched::edges::task_borrow(task)
+        .map(|t| t.pid())
+        .unwrap_or(0);
 
     // Ledger BEFORE moving (migration transfers the task's charge; the
     // new chain is charged without a limit check — Linux memcg migration
     // moves charges and cannot fail the cgroup.procs write here).
-    // SAFETY (one adopt edge): live task handle for this context.
     let charged = crate::sched::edges::task_borrow(task)
         .map(|t| t.cgroup_mem_charged())
         .unwrap_or(0);
@@ -651,7 +676,6 @@ pub fn cgroup_attach_pid(node: &Arc<CgroupNode>, pid: u32) -> Result<(), i32> {
         // SAFETY: see above.
         charge_bytes(node, charged);
     }
-    Ok(())
 }
 
 /// exit hook: drop membership and settle memory accounting.

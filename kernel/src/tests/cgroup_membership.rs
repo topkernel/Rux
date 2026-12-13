@@ -33,6 +33,12 @@ fn member(node: &alloc::sync::Arc<cgroup::CgroupNode>, pid: u32, task: *mut Task
     listed && resolves
 }
 
+/// `echo <pid> > cgroup.procs`: the pid is resolved exactly as the write
+/// path resolves it.
+fn attach_by_pid(node: &alloc::sync::Arc<cgroup::CgroupNode>, pid: u32) -> Result<(), i32> {
+    cgroup::cgroup_migrate_target(pid).map(|task| cgroup::cgroup_attach_task(node, task))
+}
+
 pub fn test_cgroup_membership() {
     test_group_start("cgroup membership");
 
@@ -65,13 +71,13 @@ pub fn test_cgroup_membership() {
 
     // 1. echo <pid> > cgroup.procs: the pid is listed and the task
     //    resolves to that node.
-    match cgroup::cgroup_attach_pid(&a, T_PID) {
+    match attach_by_pid(&a, T_PID) {
         Ok(()) => {}
         Err(e) => {
             pid_hash_remove(T_PID);
             let _ = cgroup::cgroup_rmdir(&root, "ktest-a");
             let _ = cgroup::cgroup_rmdir(&root, "ktest-b");
-            test_fail("cgroup attach", &alloc::format!("cgroup_attach_pid failed: {}", e));
+            test_fail("cgroup attach", &alloc::format!("cgroup_attach_task failed: {}", e));
             return;
         }
     }
@@ -82,7 +88,7 @@ pub fn test_cgroup_membership() {
     }
 
     // 2. A second write moves the task: it leaves the previous cgroup.
-    let moved = cgroup::cgroup_attach_pid(&b, T_PID).is_ok();
+    let moved = attach_by_pid(&b, T_PID).is_ok();
     let left_a = !a.tasks.lock_irqsave().contains(&T_PID);
     if moved && left_a && member(&b, T_PID, task) {
         test_pass("cgroup migration removes the pid from the previous cgroup");
@@ -110,12 +116,36 @@ pub fn test_cgroup_membership() {
         test_fail("exit leaves the cgroup", "exited pid still listed or the parent gone");
     }
 
+    // 5. The pid a cgroup.procs write names (cgroup_procs_write_start):
+    //    "0" is the calling task. The pid hash holds the per-CPU idle
+    //    tasks under pid 0, so a literal 0 that reaches the lookup returns
+    //    an idle task, whose membership made the destination cgroup
+    //    permanent EBUSY for rmdir. An unknown pid is ESRCH.
+    let caller = crate::sched::current().map(|c| c as *const Task);
+    let zero_is_caller = match cgroup::cgroup_migrate_target(0) {
+        Ok(t) => caller == Some(t as *const Task) && t.pid() != 0,
+        Err(_) => false,
+    };
+    let unknown_is_esrch =
+        cgroup::cgroup_migrate_target(T_PID + 5).err() == Some(-crate::errno::constants::ESRCH);
+    if zero_is_caller && unknown_is_esrch {
+        test_pass("a cgroup.procs write of 0 names the calling task, an unknown pid is ESRCH");
+    } else {
+        test_fail("cgroup.procs pid resolution", "0 did not name the calling task or an unknown pid was not ESRCH");
+    }
+
     // Cleanup: detach the synthetic task, take it out of the pid hash,
-    // drop the two cgroups.
+    // drop the two cgroups. Both held members during the test; once the
+    // last one has left each must be removable.
     cgroup::cgroup_exit(task);
     pid_hash_remove(T_PID);
     drop(child_box);
     drop(task_box);
-    let _ = cgroup::cgroup_rmdir(&root, "ktest-a");
-    let _ = cgroup::cgroup_rmdir(&root, "ktest-b");
+    let removable =
+        cgroup::cgroup_rmdir(&root, "ktest-a").is_ok() && cgroup::cgroup_rmdir(&root, "ktest-b").is_ok();
+    if removable {
+        test_pass("a cgroup whose members have left is removable");
+    } else {
+        test_fail("cgroup rmdir", "a cgroup without members or children refused rmdir");
+    }
 }

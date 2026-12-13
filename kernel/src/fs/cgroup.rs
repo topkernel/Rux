@@ -324,7 +324,9 @@ fn trim(input: &[u8]) -> &str {
 
 fn apply_procs(node: &Arc<CgroupNode>, input: &str) -> i32 {
     match input.parse::<u32>() {
-        Ok(pid) => match cgroup::cgroup_attach_pid(node, pid) {
+        Ok(pid) => match cgroup::cgroup_migrate_target(pid)
+            .map(|task| cgroup::cgroup_attach_task(node, task))
+        {
             Ok(()) => 0,
             Err(e) => e,
         },
