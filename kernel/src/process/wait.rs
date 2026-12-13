@@ -137,13 +137,19 @@ pub struct WaitQueueHead {
     /// sleeping (hilogd's drain loops, pbench socket pairs), that
     /// empty-wake lock was paid on every single event.
     ///
-    /// Lost-wake safety (same argument as Linux's): a waker that
-    /// reads 0 runs strictly before the sleeper's in-lock increment
-    /// becomes visible; the sleeper's condition re-check AFTER
-    /// prepare_to_wait (every wait site in this kernel re-checks —
-    /// see wait_event and unix_wait_round) then observes the waker's
-    /// condition mutation, which precedes its wake call. Either the
-    /// waker sees the waiter, or the waiter sees the event.
+    /// Lost-wake safety: a waker that believes "nobody waits" must have
+    /// its own condition store (the one made before the wake call)
+    /// already visible to every CPU. Program order alone does not give
+    /// that: the emptiness load can be satisfied while the store is
+    /// still in this CPU's store buffer, and a sleeper whose in-lock
+    /// increment lands after that load can then re-check the condition
+    /// and still miss the store (it sleeps on a completed event). The
+    /// reference states the rule for `waitqueue_active()` in
+    /// Documentation/memory-barriers.txt: the waker's `smp_mb()` between
+    /// the condition store and the emptiness read. Every emptiness check
+    /// here goes through [`Self::empty`], which confirms a zero reading
+    /// after a full fence; a non-zero reading takes the list lock, whose
+    /// acquire orders the same way.
     waiters: AtomicUsize,
 }
 
@@ -297,6 +303,21 @@ impl WaitQueueHead {
         let _ = self.remove_count(task);
     }
 
+    /// Whether no entry is queued: the lock-free emptiness check every
+    /// wake path takes before the list lock. A zero reading is confirmed
+    /// after a full fence (see `waiters`); the fence sits after the
+    /// caller's condition store and before the confirming load, so a
+    /// sleeper that publishes itself after that load re-checks the
+    /// condition after the store is visible.
+    #[inline]
+    fn empty(&self) -> bool {
+        if self.waiters.load(Ordering::Acquire) != 0 {
+            return false;
+        }
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        self.waiters.load(Ordering::Acquire) == 0
+    }
+
     /// Wake up processes in wait queue
     ///
     /// # Arguments
@@ -315,14 +336,11 @@ impl WaitQueueHead {
     /// froze GNOME final6 with timer IRQs stopped. Drivers collect completed
     /// work under their locks and wake OUTSIDE them (timer.rs R12-3 pattern).
     pub fn wake_up(&self, mode: WakeUpHint, nr: usize) -> usize {
-        // Lock-free empty fast path (leg-36): one Acquire load instead
-        // of an irqsave lock/unlock pair for every wake of a queue
-        // nobody sleeps on — the common case for polling consumers.
-        // `waiters` is only moved inside the list lock's critical
-        // sections, so 0 means the list is (or was, microseconds of
-        // coherence ago, in which case the sleeper's condition
-        // re-check owns the event) empty. See the field's doc block.
-        if self.waiters.load(Ordering::Acquire) == 0 {
+        // Lock-free empty fast path (leg-36): one load instead of an
+        // irqsave lock/unlock pair for every wake of a queue nobody
+        // sleeps on, the common case for polling consumers. A zero
+        // reading is confirmed after a full fence (`empty`).
+        if self.empty() {
             return 0;
         }
         // Use lock_irqsave: this is called from interrupt handlers.
@@ -559,7 +577,7 @@ impl WaitQueueHead {
     /// entry cannot pass finish_wait while we hold the list lock, so
     /// its task pointer is live. Same R127 staleness screen.
     pub fn wake_up_one_hiprio(&self) -> Option<*mut Task> {
-        if self.waiters.load(Ordering::Acquire) == 0 {
+        if self.empty() {
             return None;
         }
         let mut list = self.list.lock_irqsave();
@@ -638,13 +656,16 @@ impl WaitQueueHead {
         (self.waiters.load(Ordering::Acquire), out)
     }
 
-    /// Lock-free proof of waiters (the `waiters` fast-path counter):
-    /// true when at least one entry is queued. Callers that only need
-    /// "is anyone parked here?" (e.g. the idle loop's UART drain gate,
-    /// which skips a port-read VM exit when no reader sleeps) use this
-    /// instead of taking the irqsave list lock.
+    /// Whether at least one entry is queued (the `waiters` fast-path
+    /// counter). Callers that only need "is anyone parked here?" (e.g.
+    /// the idle loop's UART drain gate, which skips a port-read VM exit
+    /// when no reader sleeps) use this instead of taking the irqsave
+    /// list lock. A caller that stores a condition and then skips its
+    /// wake on a false answer is safe: a zero reading is confirmed after
+    /// a full fence (`empty`), as the reference requires before
+    /// `waitqueue_active()`.
     pub fn has_sleepers(&self) -> bool {
-        self.waiters.load(Ordering::Acquire) != 0
+        !self.empty()
     }
 
     /// Diagnostic: entries currently queued, and how many carry the
