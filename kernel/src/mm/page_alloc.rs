@@ -265,6 +265,10 @@ fn gfp_migratetype(g: GfpFlags) -> i32 {
 /// DFX memwatch wrapper: captures the caller chain (frame-pointer walk,
 /// valid at -O0) and feeds the page-level site table in debug::memwatch —
 /// net growth per call-site is the physical-page leak signature.
+///
+/// `__GFP_ZERO` hands the block back zeroed (the reference's prep_new_page
+/// does it for the caller); without it the block holds what its previous
+/// owner left.
 pub fn alloc_pages(gfp_flags: GfpFlags, order: usize) -> usize {
     let phys = if !crate::debug::memwatch::armed() {
         alloc_pages_inner(gfp_flags, order)
@@ -279,6 +283,17 @@ pub fn alloc_pages(gfp_flags: GfpFlags, order: usize) -> usize {
         }
         phys
     };
+    if phys != 0 && gfp_flags.0 & GfpFlags::__GFP_ZERO.0 != 0 {
+        // The block is the caller's alone: the allocation is its only
+        // reference (INV-MM-7 page-slice arm).
+        let pages = 1usize << order;
+        for i in 0..pages {
+            let virt = crate::arch::mm::phys_to_virt(crate::arch::mm::PhysAddr::new(
+                (phys + i * PAGE_SIZE) as u64,
+            ));
+            super::edges::page_slice_mut(virt.0 as usize).fill(0);
+        }
+    }
     // Perf ring premature-free detector (hp88a hunt, TASK 87.11): one
     // relaxed load while no perf ring exists; while one does, verify
     // handed-out frames against the live ring set — a hit means a ring
