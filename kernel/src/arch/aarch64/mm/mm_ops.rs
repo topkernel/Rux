@@ -302,42 +302,31 @@ impl MmStruct {
         if is_fixed {
             // Reference-kernel semantics: MAP_FIXED replaces only the
             // covered range; overlapping VMAs are SPLIT with
-            // type/flags/fd/offset preserved. Whole-range teardown via
-            // the CHUNKED munmap loop (the same bounded-hold discipline
-            // as sys_munmap — see munmap; the old shape held vma_write
-            // across the ENTIRE fixed range's surgery AND PTE-zap walk,
-            // the whole-range VMA-lock convoy shape). The install
-            // re-checks under its own guard; a same-mm racer landing in
-            // the cleared gap is cleared by one bounded retry (a legal
-            // linearization for concurrent mmap/MAP_FIXED on the same
-            // range). Split head/tail preservation and pin (vm_file)
-            // discipline are munmap's own.
-            let mut attempts = 0;
-            loop {
-                self.munmap(start, aligned_size)?;
-                let end = PageVirtAddr::new(start.as_usize() + aligned_size);
+            // type/flags/fd/offset preserved. Split head/tail
+            // preservation and pin (vm_file) discipline are munmap's own.
+            //
+            // ONE GUARD from the teardown to the install, as the
+            // reference's mmap_region holds the writer lock across
+            // do_munmap and the link. A page fault of another thread of
+            // this process then finds the old mapping or the new one.
+            // Tearing the range down under its own guards (the chunked
+            // munmap) and installing after them left a hole in between,
+            // and a fault there found no VMA and died with SIGSEGV (the
+            // x86_64 twin: test/movefix.c lost its reader in the first
+            // round; the C library overlays a slice of its CFI shadow
+            // this way on every DSO load).
+            let end = PageVirtAddr::new(start.as_usize() + aligned_size);
+            {
                 let mut vma_mgr = self.vma_write();
-                let test_vma = Vma::new(start, end, flags);
-                if vma_mgr.iter().any(|v| v.overlaps(&test_vma)) {
-                    // a same-mm racer mapped into the gap after the last
-                    // teardown pass; drop the guard and clear it too
-                    drop(vma_mgr);
-                    attempts += 1;
-                    if attempts >= 8 {
-                        return Err(MapError::OutOfMemory);
-                    }
-                    continue;
-                }
+                self.unmap_pieces_locked(&mut vma_mgr, start.as_usize(), end.as_usize())?;
                 let mut vma = Vma::new(start, end, flags);
                 vma.set_type(vma_type);
                 vma.set_origin(VmaOrigin::from_bits(VmaOrigin::MMAP));
                 vma_mgr.add(vma).map_err(|_| MapError::Invalid)?;
-                drop(vma_mgr);
-                self.add_total_vm((aligned_size / PAGE_SIZE_USIZE) as u64);
-                self.update_highest_vm_end(end.as_usize());
-                vma_installed = true;
-                break;
             }
+            self.add_total_vm((aligned_size / PAGE_SIZE_USIZE) as u64);
+            self.update_highest_vm_end(end.as_usize());
+            vma_installed = true;
         }
 
         if !vma_installed {
@@ -456,7 +445,6 @@ impl MmStruct {
         //
         // Pin-table discipline (vm_file semantics): a split FILE VMA's
         // tail re-pins at its own start (vm_file follows the VMA).
-        const MUNMAP_CHUNK_BYTES: usize = 256 * PAGE_SIZE_USIZE;
 
         let mut cur = addr_us;
         loop {
@@ -464,72 +452,118 @@ impl MmStruct {
                 break;
             }
             let mut vma_mgr = self.vma_write();
-
-            // First VMA overlapping [cur, end_addr): the one CONTAINING
-            // cur, else the first starting inside the remaining range.
-            // Re-derived every iteration — but always FORWARD from the
-            // cursor, never from addr_us (Face A).
-            let hit = vma_mgr
-                .last_at_or_before(PageVirtAddr::new(cur))
-                .filter(|v| v.end().as_usize() > cur)
-                .or_else(|| vma_mgr.find_vma_after(PageVirtAddr::new(cur)))
-                .filter(|v| v.start().as_usize() < end_addr);
-            let Some(vma) = hit else {
-                break;
-            };
-            // Owned copy: the record leaves the tree below, and the
-            // surviving pieces are derived from it (Vma::slice).
-            let vrec = *vma;
-
-            let vkey = vma.start();
-            let vs = vma.start().as_usize();
-            let ve = vma.end().as_usize();
-
-            let seg_start = vs.max(cur);
-            let seg_end = ve.min(end_addr);
-            let chunk_end = seg_start + MUNMAP_CHUNK_BYTES.min(seg_end - seg_start);
-
-            self.release_unmapped_pages(vs, ve, seg_start, chunk_end);
-
-            let pinned = self.get_vma_file(vs);
-            // Derived records keep every attribute of the mapping,
-            // `vm_ops` and its private word included (Vma::slice) — the
-            // surviving pieces still map what the whole record mapped.
-            // One step for the vm_ops hooks: the pieces open before the
-            // whole record closes (VmaManager::replace), so the mapped
-            // object's reference count never dips to zero here.
-            let mut pieces = [vrec, vrec];
-            let mut n = 0;
-            if vs < seg_start {
-                pieces[n] = vrec.slice(PageVirtAddr::new(vs), PageVirtAddr::new(seg_start));
-                n += 1;
-            }
-            if chunk_end < ve {
-                pieces[n] = vrec.slice(PageVirtAddr::new(chunk_end), PageVirtAddr::new(ve));
-                n += 1;
-            }
-            let _ = vma_mgr.replace(vkey, &pieces[..n]);
-            self.unpin_vma_file(vs);
-            for p in &pieces[..n] {
-                if let Some(f) = pinned.clone() {
-                    self.pin_vma_file(p.start().as_usize(), f);
-                }
-            }
-
-            self.unmap_pages(PageVirtAddr::new(seg_start), chunk_end - seg_start)?;
-
+            let next = self.unmap_one_piece(&mut vma_mgr, cur, end_addr)?;
             // Drop the guard BEFORE yielding: the write lock must never
             // be held across schedule().
             drop(vma_mgr);
+            let Some(next) = next else {
+                break;
+            };
             crate::sched::cond_resched();
             // Face-A cursor: advance past the piece just processed so a
             // fresh mmap landing in its (now fully consistent) hole is
             // never revisited by this munmap.
-            cur = chunk_end;
+            cur = next;
         }
 
         Ok(())
     }
+
+
+    /// The first piece of [cur, end): at most 256 KiB of the mapping
+    /// that covers `cur` leave, the surgery and the zap of the piece's
+    /// pages under the writer lock the CALLER holds. Returns the cursor
+    /// after the piece, None when no mapping covers the rest. munmap's
+    /// loop calls it once per guard; unmap_pieces_locked repeats it.
+    fn unmap_one_piece(
+        &self,
+        vma_mgr: &mut crate::mm::vma::VmaManager,
+        cur: usize,
+        end_addr: usize,
+    ) -> Result<Option<usize>, MapError> {
+        const MUNMAP_CHUNK_BYTES: usize = 256 * PAGE_SIZE_USIZE;
+
+        // First VMA overlapping [cur, end_addr): the one CONTAINING
+        // cur, else the first one starting inside the remaining range.
+        // Re-derived every call, always FORWARD from the cursor, never
+        // from the start of the range (Face A).
+        let hit = vma_mgr
+            .last_at_or_before(PageVirtAddr::new(cur))
+            .filter(|v| v.end().as_usize() > cur)
+            .or_else(|| vma_mgr.find_vma_after(PageVirtAddr::new(cur)))
+            .filter(|v| v.start().as_usize() < end_addr);
+        let Some(vma) = hit else {
+            return Ok(None);
+        };
+        // Owned copy: the record leaves the tree below, and the
+        // surviving pieces are derived from it (Vma::slice).
+        let vrec = *vma;
+
+        let vkey = vma.start();
+        let vs = vma.start().as_usize();
+        let ve = vma.end().as_usize();
+
+        let seg_start = vs.max(cur);
+        let seg_end = ve.min(end_addr);
+        let chunk_end = seg_start + MUNMAP_CHUNK_BYTES.min(seg_end - seg_start);
+
+        // The pages of this piece leave the mapping: release their
+        // virtual-size charge. Preserved pieces stay charged.
+        self.release_unmapped_pages(vs, ve, seg_start, chunk_end);
+
+        let pinned = self.get_vma_file(vs);
+        // Derived records keep every attribute of the mapping,
+        // `vm_ops` and its private word included (Vma::slice): the
+        // surviving pieces still map what the whole record mapped.
+        // One step for the vm_ops hooks: the pieces open before the
+        // whole record closes (VmaManager::replace), so the mapped
+        // object's reference count never dips to zero here.
+        let mut pieces = [vrec, vrec];
+        let mut n = 0;
+        if vs < seg_start {
+            pieces[n] = vrec.slice(PageVirtAddr::new(vs), PageVirtAddr::new(seg_start));
+            n += 1;
+        }
+        if chunk_end < ve {
+            pieces[n] = vrec.slice(PageVirtAddr::new(chunk_end), PageVirtAddr::new(ve));
+            n += 1;
+        }
+        let _ = vma_mgr.replace(vkey, &pieces[..n]);
+        self.unpin_vma_file(vs);
+        for p in &pieces[..n] {
+            if let Some(f) = pinned.clone() {
+                self.pin_vma_file(p.start().as_usize(), f);
+            }
+        }
+
+        self.unmap_pages(PageVirtAddr::new(seg_start), chunk_end - seg_start)?;
+        Ok(Some(chunk_end))
+    }
+
+    /// Remove every mapping that covers [start, end) with the writer
+    /// lock the CALLER holds kept to the end (no guard drop and no
+    /// reschedule between the pieces). A thread of this process
+    /// faulting in the range waits on that lock and then sees what the
+    /// caller installs next. With the pieces torn down under separate
+    /// guards a fault in between found no VMA. The hold is the
+    /// reference's too: its writer lock spans the zap of the whole
+    /// range.
+    pub(crate) fn unmap_pieces_locked(
+        &self,
+        vma_mgr: &mut crate::mm::vma::VmaManager,
+        start: usize,
+        end: usize,
+    ) -> Result<(), MapError> {
+        let mut cur = start;
+        while let Some(next) = self.unmap_one_piece(vma_mgr, cur, end)? {
+            cur = next;
+        }
+        Ok(())
+    }
+
+    /// Nothing left to flush: this architecture's unmap_pages flushes a
+    /// range before it returns (the x86_64 twin defers it to its caller).
+    pub(crate) fn flush_unmapped_ranges(&self, _ranges: &[(usize, usize)]) {}
 
     /// Zap the mapped pages in [start, start+size) WITHOUT touching the
     /// VMAs — madvise(MADV_DONTNEED) semantics (twin contract).

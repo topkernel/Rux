@@ -521,59 +521,39 @@ impl MmStruct {
             // segment lost its VMA and faulted with SIGSEGV (Ubuntu
             // dash/libc load).
             //
-            // Whole-range teardown via the CHUNKED munmap loop (the same
-            // bounded-hold discipline as sys_munmap — see munmap): the
-            // old shape held vma_write across the ENTIRE fixed range's
-            // surgery AND PTE-zap walk, the same whole-range VMA-lock
-            // convoy shape munmap had. A PROT_NONE reserve carve over
-            // empty space walked every page of the range under the write
-            // lock even with zero overlapping VMAs; the chunked loop
-            // exits immediately when nothing overlaps. Split head/tail
-            // preservation and pin (vm_file) discipline are munmap's own.
+            // Split head/tail preservation and pin (vm_file) discipline
+            // are munmap's own.
             //
-            // ATOMICITY (mm-audit, OH stack-VMA-vanishing): the old
-            // single guard made surgery+zap+install one unit; the chunked
-            // shape keeps every intermediate state CONSISTENT instead of
-            // atomic: at every guard drop the range is either untouched
-            // (VMA + PTEs live) or fully cleared (no VMA, no PTEs). The
-            // install re-checks under its own guard; a same-mm racer that
-            // lands in the cleared gap between teardown and install is
-            // cleared by one bounded retry (a legal linearization for
-            // concurrent mmap/MAP_FIXED on the same range — the reference
-            // kernel permits any interleaving there too). The b89
-            // piece-drop hole cannot recur: pieces are never held across
-            // a guard drop by the chunked loop.
+            // ONE GUARD from the teardown to the install, as the
+            // reference's mmap_region holds the writer lock across
+            // do_munmap and the link. A page fault of another thread of
+            // this process then finds the old mapping or the new one.
+            // Tearing the range down under its own guards (the chunked
+            // munmap) and installing after them left a hole in between,
+            // and a fault there (the teardown's TLB flush is what sends
+            // the thread into the fault handler) found no VMA and died
+            // with SIGSEGV. The C library overlays a slice of its CFI
+            // shadow this way on every DSO load while every other thread
+            // of the process reads the shadow: test/movefix.c lost its
+            // reader in the first round.
             let mp = crate::debug::mmprof::on();
             let mp_tf = if mp { crate::debug::mmprof::now() } else { 0 };
-            let mut attempts = 0;
-            loop {
-                self.munmap(start, aligned_size)?;
-                let end = PageVirtAddr::new(start.as_usize() + aligned_size);
+            let end = PageVirtAddr::new(start.as_usize() + aligned_size);
+            {
                 let mut vma_mgr = self.vma_write();
-                let test_vma = Vma::new(start, end, flags);
-                if vma_mgr.iter().any(|v| v.overlaps(&test_vma)) {
-                    // a same-mm racer mapped into the gap after the last
-                    // teardown pass; drop the guard and clear it too
-                    drop(vma_mgr);
-                    attempts += 1;
-                    if attempts >= 8 {
-                        return Err(MapError::OutOfMemory);
-                    }
-                    continue;
-                }
+                self.unmap_pieces_locked(&mut vma_mgr, start.as_usize(), end.as_usize())?;
                 let mut vma = Vma::new(start, end, flags);
                 vma.set_type(vma_type);
                 vma.set_origin(VmaOrigin::from_bits(VmaOrigin::MMAP));
                 vma_mgr.add(vma).map_err(|_| MapError::Invalid)?;
-                drop(vma_mgr);
-                self.add_total_vm((aligned_size / PAGE_SIZE_USIZE) as u64);
-                self.update_highest_vm_end(end.as_usize());
-                if mp {
-                    crate::debug::mmprof::add(crate::debug::mmprof::M_FIXEDMUN, mp_tf);
-                }
-                vma_installed = true;
-                break;
             }
+            self.flush_unmapped_ranges(&[(start.as_usize(), end.as_usize())]);
+            self.add_total_vm((aligned_size / PAGE_SIZE_USIZE) as u64);
+            self.update_highest_vm_end(end.as_usize());
+            if mp {
+                crate::debug::mmprof::add(crate::debug::mmprof::M_FIXEDMUN, mp_tf);
+            }
+            vma_installed = true;
         }
 
         if !vma_installed {
@@ -952,6 +932,68 @@ impl MmStruct {
             crate::debug::mmprof::add(crate::debug::mmprof::MU_BODY, mp_t0);
         }
         Ok(())
+    }
+
+    /// Remove every mapping that covers [start, end): munmap's piece
+    /// loop with the writer lock the CALLER holds kept to the end (no
+    /// guard drop and no reschedule between the pieces). A thread of
+    /// this process faulting in the range waits on that lock and then
+    /// sees what the caller installs next. With the pieces torn down
+    /// under separate guards a fault in between found no VMA.
+    ///
+    /// The hold is the reference's too: its writer lock spans the zap of
+    /// the whole range. A range no VMA covers returns at once; the
+    /// pieces keep the page-table lock sections short.
+    pub(crate) fn unmap_pieces_locked(
+        &self,
+        vma_mgr: &mut crate::mm::vma::VmaManager,
+        start: usize,
+        end: usize,
+    ) -> Result<(), MapError> {
+        const MUNMAP_CHUNK_BYTES: usize = 256 * PAGE_SIZE_USIZE;
+        let mut cur = start;
+        while cur < end {
+            let hit = vma_mgr
+                .last_at_or_before(PageVirtAddr::new(cur))
+                .filter(|v| v.end().as_usize() > cur)
+                .or_else(|| vma_mgr.find_vma_after(PageVirtAddr::new(cur)))
+                .filter(|v| v.start().as_usize() < end);
+            let vma = match hit {
+                Some(v) => v,
+                None => break,
+            };
+            let vs = vma.start().as_usize();
+            let ve = vma.end().as_usize();
+            let seg_start = vs.max(cur);
+            let seg_end = ve.min(end);
+            let chunk_end = seg_start + MUNMAP_CHUNK_BYTES.min(seg_end - seg_start);
+            let v_snapshot = *vma;
+            self.remove_vma_piece(&mut *vma_mgr, &v_snapshot, seg_start, chunk_end);
+            self.unmap_pages(
+                PageVirtAddr::new(seg_start),
+                chunk_end - seg_start,
+                true,
+                true,
+            )?;
+            cur = chunk_end;
+        }
+        Ok(())
+    }
+
+    /// The flush munmap ends with, for ranges whose pages left under a
+    /// guard the caller held: their zaps deferred the flush to here.
+    pub(crate) fn flush_unmapped_ranges(&self, ranges: &[(usize, usize)]) {
+        for (start, end) in ranges {
+            crate::arch::ipi::flush_tlb_others_mm(
+                self.tlb_cpu_mask(),
+                *start as u64,
+                *end as u64,
+            );
+        }
+        crate::arch::mm::asid::flush_tlb_all();
+        // (fork-frag) post-flush drain: single-CPU mms' pending entries
+        // (targets empty) free right here.
+        super::mmu_init::pt_pending_drain();
     }
 
     /// Zap the mapped pages in [start, start+size) WITHOUT touching the
