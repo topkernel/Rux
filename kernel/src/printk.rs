@@ -1882,9 +1882,10 @@ fn proc_kmsg_close(_file: &crate::fs::file::File) -> i32 {
 /// /proc/kmsg read: one record per call, the syslog format
 /// `<level>[SSSSS.UUUUUU] text\n`, destructive via the
 /// SHARED `read_seq` cursor (the same cursor syslog(2) READ uses —
-/// Linux shares the syslog buffer consumption between klogctl(2) and
-/// /proc/kmsg). Blocks while caught up (no O_NONBLOCK mode exists for
-/// /proc/kmsg on Linux); a too-small buffer truncates but still
+/// the reference shares the syslog buffer consumption between klogctl(2)
+/// and /proc/kmsg). A reader that waits blocks while caught up; one that
+/// must not (O_NONBLOCK) gets EAGAIN, as the reference's kmsg_read does
+/// when nothing is unread. A too-small buffer truncates but still
 /// consumes the record.
 ///
 /// The "block" is a ~10 ms timed poll (kmsg_poll_sleep), NOT a
@@ -1899,7 +1900,10 @@ fn proc_kmsg_close(_file: &crate::fs::file::File) -> i32 {
 /// the printk-side wake_up_all never holds the WQ lock against a
 /// waiter. Cost: up to ~1 jiffy of record-delivery latency, vs the
 /// 60-92K EOF reads/s the snapshot produced.
-fn proc_kmsg_read(_file: &crate::fs::file::File, buf: &mut [u8]) -> isize {
+fn proc_kmsg_read(file: &crate::fs::file::File, buf: &mut [u8]) -> isize {
+    // The reference's kmsg_read(): a reader that must not wait gets EAGAIN
+    // once nothing is unread. The records that are unread it still gets.
+    let nonblock = (file.flags().bits() & crate::fs::file::FileFlags::O_NONBLOCK) != 0;
     loop {
         // Produce one record if the cursor has not caught up.
         let produced = {
@@ -1930,6 +1934,10 @@ fn proc_kmsg_read(_file: &crate::fs::file::File, buf: &mut [u8]) -> isize {
         };
         if produced >= 0 {
             return produced;
+        }
+
+        if nonblock {
+            return -(crate::errno::constants::EAGAIN as isize);
         }
 
         if !kmsg_poll_sleep(10) {

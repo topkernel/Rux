@@ -288,6 +288,8 @@ pub mod fork_release;
 #[cfg(feature = "unit-test")]
 pub mod gfp_zero;
 #[cfg(feature = "unit-test")]
+pub mod kmsg_read;
+#[cfg(feature = "unit-test")]
 pub mod buffer_state;
 #[cfg(feature = "unit-test")]
 pub mod file_buffer;
@@ -743,6 +745,9 @@ pub fn run_all_tests() {
     swap_refs::test_swap_slot_refs();
     fork_release::test_fork_copy_release();
     gfp_zero::test_gfp_zero();
+
+    test_group_start("kmsg read");
+    kmsg_read::test_kmsg_read();
 
     test_group_start("buffer_state");
     buffer_state::test_buffer_state();
