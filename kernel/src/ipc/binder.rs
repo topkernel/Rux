@@ -2935,6 +2935,15 @@ pub fn binder_close(file: &crate::fs::File) -> i32 {
                 }
                 finish_work(world, &proc, wk);
             }
+            // The references this process holds on other processes' nodes
+            // are given back (binder_deferred_release: binder_cleanup_ref_
+            // olocked on every outgoing reference). An owner whose last
+            // handle dies with this process reads BR_RELEASE / BR_DECREFS
+            // instead of keeping its service object for good.
+            for ridx in (0..proc.im(world).refs.len()).rev() {
+                ref_cleanup(world, &proc, ridx);
+            }
+
             // Parked oneway transactions on our nodes: their buffers live
             // in our region — free them before the alloc goes away.
             for node in proc.im(world).nodes.clone() {
