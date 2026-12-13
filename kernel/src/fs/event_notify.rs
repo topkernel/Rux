@@ -260,7 +260,8 @@ pub(crate) static EPOLL_WAKE_SHARDED: [Spinlock<EpollWakeShard>; EPOLL_WAKE_SHAR
 // sections (register increments, unregister_* decrement), exactly like
 // WaitQueueHead::waiters, and with the same rule for reading it
 // (epoll_shard_empty): a 0 read confirms that the shard has no
-// bindings only after a full fence. epoll_notify_file, which runs on
+// bindings only after a full fence, unless the caller has already run
+// one (epoll_notify_file_after_wake). epoll_notify_file, which runs on
 // EVERY unix-socket enqueue and EOF in the system, then returns after
 // one load when the first one says 0 and no binding is being added,
 // instead of taking the shard's irqsave lock and scanning it. False
@@ -296,6 +297,14 @@ fn epoll_shard_empty(file_id: u64) -> bool {
     n.load(core::sync::atomic::Ordering::Acquire) == 0
 }
 
+/// The same check by one plain load, for a caller that has run a full
+/// barrier since it stored the event (epoll_notify_file_after_wake):
+/// the store is visible by then and there is nothing left to order.
+#[inline]
+fn epoll_shard_empty_ordered(file_id: u64) -> bool {
+    EPOLL_SHARD_N[epoll_shard_index(file_id)].load(core::sync::atomic::Ordering::Acquire) == 0
+}
+
 #[inline]
 fn epoll_shard_index(file_id: u64) -> usize {
     // file_id starts at 1 and increments; mask is even because
@@ -326,12 +335,38 @@ pub(crate) fn epoll_wake_shard(file_id: u64) -> &'static crate::sync::spinlock::
 /// collected here stays alive through the entries pass and the wake even
 /// if the owning epoll's last fd closes concurrently.
 pub fn epoll_notify_file(file_id: u64) {
+    epoll_notify_file_impl(file_id, true)
+}
+
+/// epoll_notify_file for a caller that has run a full barrier since it
+/// stored the event this notification reports.
+///
+/// The fence inside epoll_notify_file orders that store before the
+/// count read. A `WaitQueueHead::wake_up*` called after the store
+/// already provides one: an empty queue is confirmed after a full
+/// fence and a non-empty queue takes the list lock, so when the wake
+/// returns the store is visible to every CPU and the count is read
+/// plainly here. Call this directly after such a wake on the file's
+/// own wait queue (the pipe wakes its readers or writers first);
+/// every other caller uses epoll_notify_file.
+pub fn epoll_notify_file_after_wake(file_id: u64) {
+    epoll_notify_file_impl(file_id, false)
+}
+
+/// `fenced` selects how the empty-shard reading is confirmed; see the
+/// two entry points above.
+fn epoll_notify_file_impl(file_id: u64, fenced: bool) {
     // leg-36 lock-free empty-shard fast path: with no epoll bound in
     // this file's shard (pbench pairs, pipe-only processes, most
     // one-shot tools, and every producer before the first epoll_ctl
     // on the box), one load replaces the shard irqsave lock/unlock
     // pair and the scan below (epoll_shard_empty).
-    if epoll_shard_empty(file_id) {
+    let empty = if fenced {
+        epoll_shard_empty(file_id)
+    } else {
+        epoll_shard_empty_ordered(file_id)
+    };
+    if empty {
         // 120th input hunt: an empty shard for this file means NO epoll
         // ever bound this file id — the exact datum for the opened-but-
         // never-read face.

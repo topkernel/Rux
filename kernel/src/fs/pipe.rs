@@ -388,19 +388,24 @@ impl Pipe {
     /// writer): re-arm its ET interests and wake epoll sleepers. The
     /// reference rides ep_poll_callback off the pipe's wait queue for
     /// every wake_up; this is the registry equivalent.
+    ///
+    /// Every caller wakes the read end's own wait queue first, and the
+    /// data was stored before that wake: the wake's barrier then also
+    /// orders the registry count read (epoll_notify_file_after_wake).
     pub fn epoll_notify_read_end(&self) {
         let fid = self.epoll_read_fid.load(Ordering::Acquire);
         if fid != 0 {
-            crate::fs::event_notify::epoll_notify_file(fid);
+            crate::fs::event_notify::epoll_notify_file_after_wake(fid);
         }
     }
 
     /// Readiness rose on the write end (space freed / read end closed):
-    /// see epoll_notify_read_end.
+    /// see epoll_notify_read_end (callers wake the write end's wait
+    /// queue first, as there).
     pub fn epoll_notify_write_end(&self) {
         let fid = self.epoll_write_fid.load(Ordering::Acquire);
         if fid != 0 {
-            crate::fs::event_notify::epoll_notify_file(fid);
+            crate::fs::event_notify::epoll_notify_file_after_wake(fid);
         }
     }
 
