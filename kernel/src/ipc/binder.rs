@@ -7343,7 +7343,10 @@ fn release_block_objects(world: &World, proc: &Arc<BinderProc>, off: usize) {
 /// binder_inc_ref_for_node: take or create `proc`'s reference on `node`
 /// and raise it by one. Returns the reference's index in `proc`'s list,
 /// or None where the increment fails (see node_inc); a reference created
-/// for a failed increment is removed again.
+/// for a failed increment is removed again. The context manager's
+/// reference is handle 0 in every process (binder_get_ref_for_node_
+/// olocked), so the handle-0 commands of binder_thread_write address it;
+/// no other reference gets that number.
 /// INV-BINDER-HELD (unsafe-slim r3): WORLD held; token-checked accessors.
 fn get_or_create_ref(
     world: &World,
@@ -7364,8 +7367,21 @@ fn get_or_create_ref(
             None
         };
     }
-    let desc = proc.im(world).next_desc;
-    proc.im(world).next_desc += 1;
+    let is_mgr = world
+        .mgr_node
+        .iter()
+        .any(|m| matches!(m, Some(m) if Arc::ptr_eq(m, node)));
+    let taken_zero = proc.im(world).refs.iter().any(|r| r.desc == 0);
+    let mut desc = proc.im(world).next_desc;
+    // The numbers count up and never hand out 0.
+    let mut next = desc.wrapping_add(1);
+    if next == 0 {
+        next = 1;
+    }
+    proc.im(world).next_desc = next;
+    if is_mgr && !taken_zero {
+        desc = 0;
+    }
     proc.im(world).refs.push(BinderRef {
         desc,
         node: node.clone(),

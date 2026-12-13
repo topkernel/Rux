@@ -3,9 +3,12 @@
 buffer-reference probe (test/binderrefs.c) as init and report the
 verdict. The probe hands objects to another process in transactions and
 checks that the owner reads BR_RELEASE / BR_DECREFS once the receiver
-has dropped its own reference and freed the buffer.
+has dropped its own reference and freed the buffer, that the references
+a process keeps are given back when it closes the device, and that the
+four handle commands address the context manager's handle 0 (the kernel
+log must not show a refused one).
 
-  B6 PROBE RESULT: PASS strong=20/20 weak=20/20 -> rc 0
+  B6 PROBE RESULT: PASS strong=20/20 weak=20/20 kept=16/16 -> rc 0
   B6 PROBE RESULT: FAIL ... -> rc 1
   kernel panic             -> rc 2
   timeout                  -> rc 3
@@ -95,12 +98,21 @@ def boot_once(kernel, img, smp, mem, timeout, log):
                     break
                 # Only a complete line is a verdict: the case processes
                 # print other lines under the same marker on timeout.
+                refused = b"ref command on invalid handle 0" in buf
                 for line in text.split(b"\n"):
                     if b"PROBE RESULT: PASS strong=" in line or \
                             b"PROBE RESULT: FAIL" in line:
                         verdict = line.decode(errors="replace").strip()
                         print("[boot] %s" % verdict)
                         rc = 0 if "RESULT: PASS" in verdict else 1
+                        # The probe also runs the four handle commands on
+                        # the context manager's handle 0: one of them
+                        # refused is the kernel's log line above.
+                        if refused:
+                            print("[boot] B6 PROBE RESULT: FAIL (a handle-0 "
+                                  "reference command was refused)")
+                            verdict += " + handle 0 refused"
+                            rc = 1
                 if verdict:
                     break
             if proc.poll() is not None:
