@@ -1940,19 +1940,43 @@ fn proc_kmsg_read(file: &crate::fs::file::File, buf: &mut [u8]) -> isize {
             return -(crate::errno::constants::EAGAIN as isize);
         }
 
-        if !kmsg_poll_sleep(10) {
+        match kmsg_poll_sleep(10) {
+            KmsgSleep::Elapsed => {}
+            // The reference's syslog_print waits interruptibly, so a pending
+            // signal ends the read: with the restart sentinel, which the
+            // signal path restarts (no handler, or a handler with SA_RESTART)
+            // or reports as EINTR. The loop went on past a pending signal
+            // and the sleep returned at once: a reader that was sent a
+            // signal stayed in the kernel, spinning, and no signal could
+            // reach it.
+            KmsgSleep::Signaled => return ERESTARTSYS,
             // No timer available (pool exhausted): fail soft rather
             // than hot-spin — the caller retries like EAGAIN.
-            return -(crate::errno::constants::EAGAIN as isize);
+            KmsgSleep::NoTimer => return -(crate::errno::constants::EAGAIN as isize),
         }
     }
 }
 
+/// What one poll sleep of the /proc/kmsg reader ended on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KmsgSleep {
+    /// The interval is over.
+    Elapsed,
+    /// A signal is pending for the reader.
+    Signaled,
+    /// No task or timer was available.
+    NoTimer,
+}
+
+/// The restart sentinel an interruptible wait ends with.
+const ERESTARTSYS: isize = -512;
+
 /// Interruptible ~ms timed sleep for the /proc/kmsg poll loop (the
 /// evdev sleep_ms_interruptible discipline: one-shot jiffy timer as
 /// the only waker, state-first re-check, NEW-C2 self-dequeue on a
-/// racing wake). Returns false when no task/timer was available.
-fn kmsg_poll_sleep(ms: u64) -> bool {
+/// racing wake). Ends with [`KmsgSleep::Signaled`] when a signal is
+/// pending for the reader.
+fn kmsg_poll_sleep(ms: u64) -> KmsgSleep {
     use crate::process::task::{Task, TaskState};
 
     let target =
@@ -1964,37 +1988,49 @@ fn kmsg_poll_sleep(ms: u64) -> bool {
     // the unsound shape this used to paper over).
     let pid = match crate::sched::current() {
         Some(c) => c.pid(),
-        None => return false,
+        None => return KmsgSleep::NoTimer,
     };
 
     let timer_id = crate::timer::add_timer_wakeup(target, pid);
     if timer_id == 0 {
-        return false;
+        return KmsgSleep::NoTimer;
     }
 
     loop {
-        if crate::drivers::timer::get_jiffies() >= target || crate::signal::signal_pending() {
+        if crate::drivers::timer::get_jiffies() >= target {
             crate::timer::del_timer(timer_id);
-            return true;
+            return KmsgSleep::Elapsed;
+        }
+        if crate::signal::signal_pending() {
+            crate::timer::del_timer(timer_id);
+            return KmsgSleep::Signaled;
         }
         // Mark INTERRUPTIBLE BEFORE the final re-check (state-first
         // lost-wakeup discipline, same as sys_nanosleep).
         crate::sched::current().map(|c| c.set_state(TaskState::new(TaskState::INTERRUPTIBLE)));
-        if crate::drivers::timer::get_jiffies() >= target || crate::signal::signal_pending() {
-            if let Some(c) = crate::sched::current() {
-                c.set_state(TaskState::new(TaskState::RUNNING));
-                // A racing wake may have enqueued us while still executing —
-                // take ourselves back off (NEW-C2 discipline).
-                crate::sched::dequeue_task(c);
-            }
-            crate::timer::del_timer(timer_id);
-            return true;
+        // The interval over comes first: a record that arrived in it is
+        // the caller's to find.
+        let over = crate::drivers::timer::get_jiffies() >= target;
+        let ended = if over {
+            KmsgSleep::Elapsed
+        } else if crate::signal::signal_pending() {
+            KmsgSleep::Signaled
+        } else {
+            // Syscall context runs with SIE=0 — re-arm so the timer tick can
+            // reach this CPU and wake us.
+            crate::arch::cpu::restore_irq(true);
+            crate::sched::schedule();
+            // Woke up (timer expiry or signal): loop tail re-checks exits.
+            continue;
+        };
+        if let Some(c) = crate::sched::current() {
+            c.set_state(TaskState::new(TaskState::RUNNING));
+            // A racing wake may have enqueued us while still executing —
+            // take ourselves back off (NEW-C2 discipline).
+            crate::sched::dequeue_task(c);
         }
-        // Syscall context runs with SIE=0 — re-arm so the timer tick can
-        // reach this CPU and wake us.
-        crate::arch::cpu::restore_irq(true);
-        crate::sched::schedule();
-        // Woke up (timer expiry or signal): loop tail re-checks and exits.
+        crate::timer::del_timer(timer_id);
+        return ended;
     }
 }
 
