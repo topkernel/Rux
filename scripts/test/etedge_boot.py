@@ -19,25 +19,30 @@ parked in the event-driven epoll wait at 5.3 s, the boot never leaving
 that state.
 
 The probe (test/etedge.c) is the init program of a private ext4
-filesystem (work/etedge/etedge.img). One row per file type, each 200
-rounds of: make an event, epoll_wait (it must report), consume it.
+filesystem (work/etedge/etedge.img). One epoll instance per row, each
+200 rounds of: make an event, epoll_wait (it must report), consume it.
 
-  pipe     a byte written to the other end (the control: its producer
-           notifies the registry)
-  inotify  a file created in a watched directory
-  uevent   an "add" written to /sys/block/vda/uevent, read from a
-           socket of the kobject event group
-  sigfd    a blocked signal raised by the probe, read from a signalfd
+  EPOLLIN | EPOLLET (EPOLLOUT | EPOLLET for the writable rows):
+    pipe, inotify, uevent (a kobject event socket), sigfd, unix_r,
+    unix_w, unix_l (a listening socket), timerfd, eventfd, pipe_w
+  level-triggered, another thread changing the interest set while this
+  one sleeps (the reference polls the descriptor at ADD and MOD and
+  wakes a sleeper when it is ready for the new events):
+    ctl_add, ctl_mod
 
-On the reference kernel's descendants (the host) the pipe, the inotify
-and the sigfd rows report 200 of 200; the uevent row is skipped there
-(no uevent file for the host's disks).
+On the reference kernel's descendants (the host) every row that runs
+there reports 200 of 200 (the uevent row is skipped: no uevent file for
+the host's disks).
 
-Measured, 200 rounds per row:
+Measured, 200 rounds per row (the number is the round of the loss):
 
-                    pipe   inotify  uevent  sigfd
-  producers unfixed  200    2        2       2     (the round of the loss)
-  producers fixed    200    200      200     200
+  producers   pipe inotify uevent sigfd unix_r unix_w unix_l timerfd eventfd
+  unfixed     200  2       2      2     200    200    200    200     200
+  fixed       200  200     200    200   200    200    200    200     200
+
+  producers   pipe_w ctl_add ctl_mod
+  unfixed     200    200     200
+  fixed       200    200     200
 
   every row that ran reports every round              -> rc 0
   a row reports a lost edge, or a lockup or panic line -> rc 1
@@ -79,7 +84,7 @@ def build_image():
         return False
     os.makedirs(WORK, exist_ok=True)
     probe = os.path.join(WORK, "etedge")
-    r = subprocess.run(["gcc", "-static", "-O1", "-Wall", "-o", probe, SRC],
+    r = subprocess.run(["gcc", "-static", "-O1", "-pthread", "-Wall", "-o", probe, SRC],
                        capture_output=True, text=True)
     if r.returncode != 0:
         print("[build] compile failed: %s" % r.stderr)
