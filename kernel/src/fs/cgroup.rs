@@ -334,6 +334,20 @@ fn apply_procs(node: &Arc<CgroupNode>, input: &str) -> i32 {
     }
 }
 
+/// cgroup.kill write (cgroup_kill_write): "1" SIGKILLs every task of the
+/// cgroup and of its descendants. A value that is not an integer is
+/// EINVAL; any other integer is ERANGE.
+pub(crate) fn apply_kill(node: &Arc<CgroupNode>, input: &str) -> i32 {
+    match input.parse::<i32>() {
+        Ok(1) => {
+            cgroup::cgroup_kill(node);
+            0
+        }
+        Ok(_) => errno::Errno::ResultTooLarge.as_neg_i32(),
+        Err(_) => errno::Errno::InvalidArgument.as_neg_i32(),
+    }
+}
+
 fn apply_subtree_control(node: &CgroupNode, input: &str) -> i32 {
     match cgroup::parse_subtree_control_tokens(input) {
         Some((set, clear)) => {
@@ -463,6 +477,7 @@ fn apply_content(node: &Arc<CgroupNode>, kind: CgroupFileKind, buf: &[u8]) -> i3
             // SAFETY: see above.
             apply_pids_max(node, input)
         }
+        CgroupFileKind::CgroupKill => apply_kill(node, input),
         // memory.oom_control: "0"/"1" toggles oom_kill_disable (Linux
         // v1 semantics; the flag is stored and reported, the killer
         // policy itself does not consult it yet).

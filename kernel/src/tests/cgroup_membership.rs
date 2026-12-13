@@ -134,6 +134,20 @@ pub fn test_cgroup_membership() {
         test_fail("cgroup.procs pid resolution", "0 did not name the calling task or an unknown pid was not ESRCH");
     }
 
+    // 6. cgroup.kill accepts only "1" (cgroup_kill_write): any other
+    //    integer is ERANGE, a non-integer EINVAL. The members have left
+    //    by now, so the accepted write has nothing to signal.
+    let kill_io = |input: &str| crate::fs::cgroup::apply_kill(&a, input);
+    let kill_mapped = kill_io("abc") == -crate::errno::constants::EINVAL
+        && kill_io("0") == -crate::errno::constants::ERANGE
+        && kill_io("2") == -crate::errno::constants::ERANGE
+        && kill_io("1") == 0;
+    if kill_mapped {
+        test_pass("cgroup.kill takes 1 and refuses other values with ERANGE/EINVAL");
+    } else {
+        test_fail("cgroup.kill", "unexpected errno for a refused value or for 1");
+    }
+
     // Cleanup: detach the synthetic task, take it out of the pid hash,
     // drop the two cgroups. Both held members during the test; once the
     // last one has left each must be removable.

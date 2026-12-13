@@ -678,6 +678,30 @@ pub fn cgroup_attach_task(node: &Arc<CgroupNode>, task: *mut Task) {
     }
 }
 
+/// cgroup.kill — SIGKILL every member task of `node` and of its
+/// descendants (cgroup_kill → __cgroup_kill).
+///
+/// The member lists are snapshotted under their locks and the signals are
+/// sent with none held; a member that exits in between is simply gone.
+pub fn cgroup_kill(node: &Arc<CgroupNode>) {
+    fn collect(node: &CgroupNode, pids: &mut Vec<u32>) {
+        pids.extend(node.tasks.lock_irqsave().iter().copied());
+        let children: Vec<Arc<CgroupNode>> = {
+            let guard = node.children.lock_irqsave();
+            guard.values().cloned().collect()
+        };
+        for child in children {
+            collect(&child, pids);
+        }
+    }
+
+    let mut pids = Vec::new();
+    collect(node, &mut pids);
+    for pid in pids {
+        let _ = crate::signal::send_signal(pid, crate::signal::Signal::SIGKILL as i32);
+    }
+}
+
 /// exit hook: drop membership and settle memory accounting.
 ///
 /// Called from do_exit while the task still lives; the uncharge is the
