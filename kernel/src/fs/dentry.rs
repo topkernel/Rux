@@ -92,6 +92,13 @@ pub struct VfsMountInternal {
     /// (fs::vfs::collect_subtree_mounts) filters on this instead —
     /// process::ns::mount_in_current_view.
     pub owner_ns: Option<u64>,
+    /// The mountpoint dentry of THIS mount (weak, like the root's
+    /// back-reference). The root's back-reference names the mountpoint of
+    /// the newest mount made of that root: path building needs one
+    /// mountpoint per dentry, and it cannot tell a bind from the mount the
+    /// bind was made from. The registry scans tell them apart with this
+    /// one.
+    pub mountpoint: Spinlock<Option<alloc::sync::Weak<Dentry>>>,
 }
 
 /// sc181: mount attach-sequence allocator (see VfsMountInternal::seq).
@@ -104,7 +111,19 @@ impl VfsMountInternal {
             flags: Spinlock::new(flags),
             seq: MOUNT_SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
             owner_ns: crate::process::ns::current_mnt_ns_inum(),
+            mountpoint: Spinlock::new(None),
         }
+    }
+
+    /// Record the mountpoint this mount is attached at (the attach sites,
+    /// next to the root's back-reference).
+    pub fn set_mountpoint(&self, mountpoint: &Arc<Dentry>) {
+        *self.mountpoint.lock() = Some(Arc::downgrade(mountpoint));
+    }
+
+    /// The mountpoint dentry this mount is attached at, while it lives.
+    pub fn mountpoint(&self) -> Option<Arc<Dentry>> {
+        self.mountpoint.lock().as_ref().and_then(|w| w.upgrade())
     }
 }
 
@@ -1861,9 +1880,27 @@ impl Dentry {
         self.is_mountpoint.store(true, Ordering::Release);
     }
 
-    /// Get the mount descriptor (if this is a mount point).
+    /// The mount a path walk by the CURRENT task crosses here: None when
+    /// this dentry is not a mount point of its view.
+    ///
+    /// The slot holds the NEWEST mount attached at the dentry, of any
+    /// namespace. One attached by a namespace created inside the
+    /// caller's is not taken (process::ns::mount_attached_below): the
+    /// appspawn sandbox binds under /mnt/sandbox stayed visible to init
+    /// after it had returned to its own namespace, and its
+    /// `restorecon /mnt/sandbox` walked /mnt/sandbox/system/mnt/sandbox
+    /// for 3.5 s at every boot. Such a mount replaced the slot of the
+    /// mount the caller's own lineage had there, so that one is looked
+    /// up instead (fs::vfs::ancestor_mount_at); with none the caller
+    /// sees the directory itself, as it does on the reference.
     pub fn get_mount(&self) -> Option<Arc<VfsMountInternal>> {
-        self.vfsmount.lock().clone()
+        let top = self.vfsmount.lock().clone();
+        match top {
+            Some(top) if crate::process::ns::mount_attached_below(top.owner_ns) => {
+                crate::fs::vfs::ancestor_mount_at(self)
+            }
+            other => other,
+        }
     }
 
     /// (perf-path lane) Lock-free mount-point presence test — the

@@ -286,6 +286,32 @@ pub fn mount_in_current_view(owner_ns: Option<u64>, seq: u64) -> bool {
     }
 }
 
+/// Is the mount attached by the namespace `owner` (None = the initial
+/// namespace) hidden from the CURRENT task's view?
+///
+/// The reference keeps one mount list per namespace: a path walk crosses
+/// the mounts of the walker's own namespace and of its ancestors', never
+/// one of a namespace created inside the walker's (OH's appspawn sandbox
+/// binds under /mnt/sandbox; a service's private /tmp). Rux attaches
+/// every namespace's mounts into one dentry tree, so the test is made
+/// where the walk takes a mountpoint's descriptor (Dentry::get_mount).
+/// No lock is taken: a task of the initial namespace carries no
+/// namespace, and the chain of a private one is fixed at its creation.
+///
+/// A mount of an ANCESTOR attached after the walker's namespace was
+/// created stays visible. The reference would show it only when the
+/// mount is propagated; Rux has no propagation and always showed it,
+/// which is kept.
+pub fn mount_attached_below(owner: Option<u64>) -> bool {
+    let Some(owner) = owner else {
+        return false;
+    };
+    match crate::sched::current().and_then(|t| t.ns_mount.as_ref()) {
+        None => true,
+        Some(ns) => ns.inum != owner && !ns.chain.iter().any(|(inum, _)| *inum == owner),
+    }
+}
+
 /// sc98: record a freshly attached mount in the CURRENT namespace so its
 /// Drop can detach it when the namespace dies (see MountNamespace::vfs_mounts).
 pub fn ns_track_vfsmount(mnt: Arc<crate::fs::dentry::VfsMountInternal>) {

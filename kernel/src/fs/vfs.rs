@@ -245,6 +245,51 @@ pub fn follow_mount(dentry: Arc<Dentry>) -> Arc<Dentry> {
     }
 }
 
+/// The newest mount attached at the mountpoint dentry `mp` whose
+/// namespace is not below the CURRENT task's (the caller's own lineage:
+/// see Dentry::get_mount). A newer attach at a mountpoint replaces the
+/// dentry's descriptor and the older mounts keep their registry rows, so
+/// the mounts of a mountpoint are in attach order and the last match is
+/// the newest.
+///
+/// A mount is found through its own mountpoint
+/// (VfsMountInternal::mountpoint), not through the back-reference of its
+/// root: that names the newest bind of the root, so the mount the bind
+/// was made from would be found at the bind's mountpoint.
+///
+/// The candidates come from the chain index bucket of `mp`: every live
+/// mount attached at `mp` or below it, in attach order. This runs on each
+/// crossing of a mountpoint whose newest mount is hidden from the walker,
+/// and the registry scan it replaces grew with the whole mount table.
+pub(crate) fn ancestor_mount_at(mp: &Dentry) -> Option<Arc<VfsMountInternal>> {
+    let state = VFS_STATE.lock();
+    let bucket = state
+        .mount_chain_index
+        .get(&(mp as *const Dentry as usize))?;
+    bucket
+        .mounts
+        .iter()
+        .rev()
+        .find(|m| {
+            m.mountpoint().is_some_and(|at| core::ptr::eq(at.as_ref(), mp))
+                && !crate::process::ns::mount_attached_below(m.owner_ns)
+        })
+        .cloned()
+}
+
+/// The newest mount of `mounts` (the registry, in attach order) attached
+/// at the mountpoint dentry `mp`, if any.
+fn newest_mount_at(
+    mounts: &[Arc<VfsMountInternal>],
+    mp: &Dentry,
+) -> Option<Arc<VfsMountInternal>> {
+    mounts
+        .iter()
+        .rev()
+        .find(|m| m.mountpoint().is_some_and(|at| core::ptr::eq(at.as_ref(), mp)))
+        .cloned()
+}
+
 /// Mount flags governing an ABSOLUTE dentry-tree path: walk the components
 /// crossing mount points (exactly like lookups do) and remember the flags of
 /// the LAST mount crossed. None = never left the root filesystem.
@@ -672,6 +717,7 @@ pub fn vfs_mount(
             // "can't open drm card device", zero displays, and the whole
             // graphics stack ran screen-less (rs-egl r3-r8).
             mounted_root.set_mountpoint_back(child.clone());
+            mnt_desc.set_mountpoint(&child);
             // sc98: remember the mount in the CALLER's namespace so a dying
             // private namespace (killed appspawn children) unmounts it
             // instead of leaking it into the shared tree forever — see
@@ -902,21 +948,35 @@ pub fn vfs_umount(mountpoint: &str, lazy: bool, nofollow: bool) -> Result<(), i3
     // take_mount also clears the lock-free presence mirror (perf-path).
     mnt.root.clear_mountpoint_back();
     child.take_mount();
-    // A mount whose mountpoint DENTRY it created itself (vfs_mount's
-    // bare-dentry arm — boot-time /proc, /sys, ... never went through a
-    // path_lookup first) leaves an INODE-LESS dentry behind after the
-    // unmount: the walk's dcache hit then reads it as a NEGATIVE entry
-    // and every lookup of the mountpoint fails ENOENT. systemd's
-    // mount_private_apivfs (ProtectProc=/PrivateMounts services,
-    // systemd-udevd on noble) umounts /proc and MS_MOVEs a fresh
-    // instance onto it — the failed target lookup aborted the whole
-    // namespace setup (status 226/NAMESPACE, udevd restart loop).
-    // Drop such dentries from the parent: the next walk re-resolves the
-    // name against the underlying filesystem and the covered directory
-    // "re-appears" like Linux's umount. Dentries that DO carry an inode
-    // are kept as-is — removing those broke LTP chdir01's
-    // remount-at-same-target.
-    if child.get_inode().is_none() {
+    // A mount stacked over an older one at the same mountpoint: the
+    // older one is exposed again, as the reference's umount does with
+    // the covered mount (and vfs_umount_object does when a namespace
+    // dies). Without it the older mount stayed in the registry,
+    // unreachable: a service's private tmpfs over a mountpoint of the
+    // system left the system without that mount once the service
+    // unmounted.
+    let mut stacked = false;
+    {
+        let state = VFS_STATE.lock();
+        if let Some(under) = newest_mount_at(&state.mounts, &child) {
+            *child.vfsmount.lock() = Some(under);
+            child.set_mount_flag(true);
+            stacked = true;
+        }
+    }
+    if !stacked && child.get_inode().is_none() {
+        // A mount whose mountpoint DENTRY it created itself (vfs_mount's
+        // bare-dentry arm — boot-time /proc, /sys, ... never went through
+        // a path_lookup first) leaves an INODE-LESS dentry behind after
+        // the unmount: the walk's dcache hit then reads it as a NEGATIVE
+        // entry and every lookup of the mountpoint fails ENOENT
+        // (systemd's mount_private_apivfs umounts /proc and MS_MOVEs a
+        // fresh instance onto it: status 226/NAMESPACE, udevd restart
+        // loop). Drop such dentries from the parent: the next walk
+        // re-resolves the name against the underlying filesystem and the
+        // covered directory "re-appears" like the reference's umount.
+        // Dentries that DO carry an inode are kept as-is — removing
+        // those broke LTP chdir01's remount-at-same-target.
         parent_dentry.remove_child(&name);
     }
     // Write the filesystem out before reporting success — the reference's
@@ -937,7 +997,7 @@ pub fn vfs_umount(mountpoint: &str, lazy: bool, nofollow: bool) -> Result<(), i3
 /// mountpoint — a newer mount stacked on the same dentry replaced it and
 /// owns the slot (the shadowed mount just leaves the registry).
 pub fn vfs_umount_object(mnt: &Arc<VfsMountInternal>) {
-    let Some(mp) = mnt.root.get_mountpoint_back() else {
+    let Some(mp) = mnt.mountpoint() else {
         // Never attached via vfs_mount (mount-at-"/" overlays the root
         // inode instead) or already torn down: just drop the registry row.
         let mut state = VFS_STATE.lock();
@@ -986,14 +1046,8 @@ pub fn vfs_umount_object(mnt: &Arc<VfsMountInternal>) {
     // the mountpoint slot empty — ub2404: every later credentials child
     // found no mount, mounted its own tmpfs, and when IT died the
     // slot stayed None with a bare mountpoint dentry left behind.
-    let restore = state.mounts.iter().rev().find(|m| {
-        m.root
-            .get_mountpoint_back()
-            .map(|under| Arc::ptr_eq(&under, &mp))
-            .unwrap_or(false)
-    });
+    let restore = newest_mount_at(&state.mounts, &mp);
     if let Some(under) = restore {
-        let under = under.clone();
         drop(state);
         *mp.vfsmount.lock() = Some(under);
         mp.set_mount_flag(true);
@@ -1501,6 +1555,7 @@ fn bind_clone_attach(
             let mnt_desc = Arc::new(VfsMountInternal::new(mounted_root.clone(), flags));
             child.set_mount(mnt_desc.clone());
             mounted_root.set_mountpoint_back(child.clone());
+            mnt_desc.set_mountpoint(&child);
             let mut state = VFS_STATE.lock();
             state.mounts.push(mnt_desc.clone());
             // sc181: index the clone under its mountpoint chain too.
@@ -1830,6 +1885,7 @@ pub fn vfs_move_mount(from: &str, to: &str) -> Result<(), i32> {
             // back-reference drives the mountpoint prefix in dentry paths;
             // see vfs_mount).
             mnt.root.set_mountpoint_back(child.clone());
+            mnt.set_mountpoint(&child);
             // sc181: index at the NEW mountpoint's chain.
             let mut state = VFS_STATE.lock();
             mount_index_insert(&mut state, &mnt, &child);
@@ -1904,6 +1960,7 @@ pub fn vfs_attach_mount_at(
         if is_last {
             child.set_mount(mnt.clone());
             mnt.root.set_mountpoint_back(child.clone());
+            mnt.set_mountpoint(&child);
             state.mounts.push(mnt.clone());
             mount_index_insert(&mut state, mnt, &child);
             mountpoint = Some(child);
