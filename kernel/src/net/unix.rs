@@ -620,12 +620,19 @@ fn timeout_to_deadline(us: u64) -> Option<u64> {
 }
 
 /// Snapshot the current task's credentials for SO_PEERCRED/SCM_CREDENTIALS.
+/// The pid is the task's PROCESS id, as in the reference
+/// (`init_peercred` and `unix_maybe_add_creds` store `task_tgid(current)`):
+/// a socket made or used by a worker thread still names its process. The
+/// init of the OH image logs the sender of every parameter change and
+/// looks the sender up by that pid; with the thread id it printed a
+/// number that names no process (the boot animation's parameter messages
+/// came from "pid 1267", the boot animation being pid 701).
 pub(crate) fn current_unix_cred() -> UnixCred {
     match crate::sched::current() {
         Some(task) => {
             let c = task.cred();
             UnixCred {
-                pid: crate::process::current_pid() as i32,
+                pid: task.tgid() as i32,
                 uid: c.uid,
                 gid: c.gid,
             }
