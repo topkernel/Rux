@@ -40,11 +40,26 @@ pub fn test_file_buffer() {
     test_assert!(b3[..16].iter().all(|&b| b == 0xAA), "head survives");
     test_assert!(b3[16..].iter().all(|&b| b == 0), "tail reads zeros");
 
-    // Offset write extending the buffer zero-fills the gap.
-    let mut fb2 = FileBuffer::new();
-    fb2.write(4096, b"xy");
-    let mut b4 = [0u8; 4098];
-    test_assert!(fb2.read(0, &mut b4) == 4098, "gap read");
-    test_assert!(b4[..4096].iter().all(|&b| b == 0), "gap zeros");
-    test_assert!(&b4[4096..] == b"xy", "tail bytes");
+    // Offset write extending the buffer zero-fills the gap. The chunk a
+    // FileBuffer grows into is a page block from the buddy, which hands
+    // the block freed last back first: a buffer that filled its chunk and
+    // went away leaves its bytes in the block the next one is given. A
+    // chunk that was not zeroed on allocation served those bytes through
+    // the gap (three rounds, since a merge with its buddy can hand out
+    // the other half instead).
+    let line = [0x5Au8; 4096];
+    for _ in 0..3 {
+        {
+            let mut filled = FileBuffer::new();
+            for off in (0..crate::fs::buffer::FILE_BUFFER_CHUNK).step_by(4096) {
+                filled.write(off, &line);
+            }
+        }
+        let mut fb2 = FileBuffer::new();
+        fb2.write(4096, b"xy");
+        let mut b4 = [0u8; 4098];
+        test_assert!(fb2.read(0, &mut b4) == 4098, "gap read");
+        test_assert!(b4[..4096].iter().all(|&b| b == 0), "gap zeros");
+        test_assert!(&b4[4096..] == b"xy", "tail bytes");
+    }
 }

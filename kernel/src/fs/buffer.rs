@@ -286,11 +286,17 @@ pub(super) enum FileChunk {
 }
 
 impl FileChunk {
+    /// A chunk starts as the hole it stands for: ftruncate(2) and the
+    /// write(2) past the end promise zeros for the part no one wrote, so
+    /// the block is asked for zeroed (`__GFP_ZERO`, as the reference's
+    /// shmem pages start zeroed). A block with its previous owner's bytes
+    /// handed those bytes out through every hole (the "gap zeros" unit
+    /// test).
     fn new() -> Option<Self> {
-        let phys = crate::mm::page_alloc::alloc_pages(
-            crate::mm::zone::GfpFlags::GFP_KERNEL,
-            CHUNK_ORDER,
+        let gfp = crate::mm::zone::GfpFlags(
+            crate::mm::zone::GfpFlags::GFP_KERNEL.0 | crate::mm::zone::GfpFlags::__GFP_ZERO.0,
         );
+        let phys = crate::mm::page_alloc::alloc_pages(gfp, CHUNK_ORDER);
         if phys != 0 {
             return Some(FileChunk::Page(phys));
         }
