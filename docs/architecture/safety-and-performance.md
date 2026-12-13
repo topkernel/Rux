@@ -6013,3 +6013,80 @@ of the tool, open). The stock OH boot of 1800 s on the release kernel reached th
 
 The two shared memory defects the LTP list showed on the way, both
 older than the dentry reclaim round, are the next round.
+
+## cgroup and mlock round (2026-12-13): the cgroup files did what no
+## one had asked for, and the populate loop of mlock could not end
+## (ltp-fixes lane)
+
+Evidence: three tests of the LTP list ended in a stack overflow in
+every scan (`cgroup_core01` to `cgroup_core03`, rc 139, about 18700
+levels of recursion), and `oom01` hung in its mlock stage until the
+harness killed it at 30 s, with the memory still taken for the tests
+behind it (`oom02` to `oom04` could not fork; in one scan 22 tests
+more). Without the populate fix, two boots of 37 lost pid 1 during
+that test and sat for 240 s; with it, none of 19. Report:
+`docs/test/2026-12-13-cgroup-procs-cgroup-kill-mlock-populate.md`.
+
+What is fixed, the commits from `0ecec029e` to `7ddc68a06`:
+
+1. **The cgroup files follow the reference.** A write of 0 to
+   `cgroup.procs` is the writing task (`cgroup_procs_write_start`),
+   not whatever the pid hash holds under 0: here a per-CPU idle task,
+   which made the cgroup impossible to remove. `cgroup.kill` takes 1
+   and SIGKILLs the members of the cgroup and of its descendants
+   (`cgroup_kill_write`, `__cgroup_kill`). The number is read with
+   `kstrtoint(strstrip(buf), 0)`: base 0, EINVAL, ERANGE. A migration
+   is judged in `cgroup_procs_write_permission` and `cgroup_may_write`
+   with `file->f_cred`: the task that opened the file must be allowed
+   to write the `cgroup.procs` of the common ancestor. Before, any task
+   that could write the file moved any pid into any cgroup.
+2. **A syscall that faults pages in a loop answers with its result.**
+   The populate pass of `mlock()` dropped what `handle_mm_fault`
+   returned and never looked at the pending signals: with the last
+   page gone it faulted the same address down the reclaim slow path
+   for as long as the caller lived (19322 runs of the deep pre-OOM
+   drain in one boot, 0 pages freed), and the OOM killer was never
+   asked. It follows `__get_user_pages` now: the errno of the first
+   failed fault, EINTR on a pending fatal signal, the OOM decision of
+   the trap layer on an OOM fault, `cond_resched()` per page.
+
+Neither is a memory-corruption defect. Both are a path that went on
+where the reference stops, found by tests of the list and fixed at the
+producer. The safety property added is a permission one: a privileged
+task no longer migrates through a file a lesser task opened.
+
+Measured after the round, the kernel before it in brackets; the
+kernel before is main `6c8f49e14`, built in a worktree of its own and
+run in the same hour:
+
+- Unit suites 3215 (3206) on x86_64 and 3330 (3321) on riscv64; nine
+  tests were added.
+- The LTP list of 1795 tests: PASS 1097 (1097), CRASH 26 (33), FAIL
+  186 (182); no kernel panic, no boot lost. Five tests are reported
+  worse, each run alone twice in boots of their own on both kernels:
+  `getrusage04` fails in about half of the runs on either, `select02`
+  is a timing check that fails on either, `kmsg01` fails on both,
+  `renameat01` and `send02` answer as before when run alone.
+- Tier 1 on the release kernel: 25 of 26 rows in band: idle share
+  96.5, tick 100 per second on both CPUs, context switches 2912 per
+  second, reclaim 0, free memory 1592 MB; null 70 ns, clock_gettime
+  88 ns, read 417 ns, write 74 ns, nanosleep of 1 ms p99 1.062 ms. The
+  syscall-rate row reads 3723 against 7067 ± 1413: the tool's ring
+  overruns (35,185 records dropped), the defect recorded on 2026-12-12.
+- pbench, two boards each, interleaved: null 0.050 (0.050), clock_gettime
+  0.070 (0.070), context switch 0.235 (0.235), fork + exec 87.1
+  (86.8), fork + exit 47.5 (48.5), open + close 0.766 (0.807), open +
+  cached read + close 1.187 (1.142), append 0.766 (0.741), mkdir +
+  rmdir 49.9 (44.7), unlink 11.4 (12.4), write + fsync 5912 (6248),
+  sleep of 1 ms 3.600 (3.588). No row outside ± 12 percent; mkdir +
+  rmdir is the row on the slow side, and the same image read 55.5 and
+  50.3 in two boards of one evening.
+- `oom01` alone in a boot: three OOM kills at 5.17, 7.22 and 9.14 s,
+  rc 0.
+
+Open after the round, all on main before it: pid 1 of a guest can die
+in the OOM path (two boots, mechanism not established); on x86_64 a
+power off parks the calling CPU and the guest runs on; with 8 vCPUs
+the NMI watchdog reports its own sender threads as hard-locked after
+the tests of a scan are over; `CLONE_NEWCGROUP` is accepted as a
+no-op.

@@ -1221,6 +1221,53 @@ Rules:
     static /bin/sh of the riscv64 minimal system fault in musl's
     __init_tls. Suite test `the initial stack of an executable`, plus a
     boot of a dynamically linked program and a static one.
+
+29. A number a program writes to a control file is read the way the
+    reference reads it, and what it names is resolved the way the
+    reference resolves it. `cgroup.procs` and `cgroup.kill` are read
+    with `kstrtoint(strstrip(buf), 0)`: base 0 ("0x10" is 16, "010" is
+    8), EINVAL for what is not a number, ERANGE past an int; and a pid
+    of 0 names the task that writes (`cgroup_procs_write_start`).
+    Here the number was parsed as plain decimal and "0" was looked up
+    in the pid hash, where the idle tasks sit: a test's write of 0 to
+    `cgroup.procs` made an idle task a member of the cgroup, `rmdir`
+    answered EBUSY for good, and three tests of the LTP list ended in
+    a stack overflow (2026-12-13, fs/cgroup.rs, sched/cgroup.rs).
+    `cgroup.kill` was a file that answered EINVAL for every write.
+    Before a value is looked up in a table, ask what the reference
+    makes of it. Suite tests, group `cgroup membership`: `a
+    cgroup.procs write of 0 names the calling task, an unknown pid is
+    ESRCH`, `cgroup.kill takes 1 and refuses other values with
+    ERANGE/EINVAL`, `cgroup control-file number parsing matches
+    kstrtoint(text, 0)`.
+
+30. A permission check on a write to an open file runs with the
+    credentials the reference names for it, which are not always the
+    writer's. A migration through `cgroup.procs` is judged in
+    `cgroup_procs_write_permission` with `file->f_cred`: the task that
+    opened the file must be allowed to write the `cgroup.procs` of the
+    common ancestor of the task's cgroup and of the destination. A
+    privileged task must not migrate through a file a lesser task
+    opened. Here the write was not checked at all: any task that could
+    write the file moved any pid into any cgroup (2026-12-13,
+    fs/cgroup.rs). When a check follows the reference, look up whose
+    credentials it uses before taking the current task's. Suite
+    tests, group `cgroup.procs write permission`.
+
+31. A syscall that drives page faults in a loop answers with the
+    result of the first fault that fails and stops on a pending fatal
+    signal, the way `__get_user_pages` does (`fatal_signal_pending` is
+    EINTR, `faultin_page` gives the errno, `cond_resched()` once per
+    page). Here the populate pass of `mlock` called the fault for
+    every page and dropped what came back: with the last page gone it
+    faulted the same address through the reclaim slow path for as long
+    as the caller lived, the OOM killer was never consulted, and LTP
+    `oom01` hung in its mlock stage until the harness killed it
+    (2026-12-13, syscall/memory.rs). The fault type per mapping is the
+    one `populate_vma_page_range` picks: write for a writable private
+    mapping, read for a readable one. Suite tests, group `sys_mlock
+    populate`.
+
 - [ ] Reference implementation consulted (diff cites the function)?
 - [ ] A name of an attribute that the reference acts on (a list of
       POSIX, a security label, a capability of a file): is it acted on
@@ -1333,6 +1380,18 @@ Rules:
       reader that fell behind, and is it the reference's SYN_DROPPED?
       ABI's number rather than with the enum variant's name
       (`Errno::PermissionDenied` is EACCES, 13)?
+- [ ] A control file that takes a number: is it read with the
+      reference's parser (base, trailing newline, the errno for what
+      is not a number and for what is out of range), and does a
+      special value such as 0 mean what the reference makes of it
+      (suite test, group `cgroup membership`)?
+- [ ] A write that acts on a task: whose credentials does the
+      reference's check use, the writer's or the opener's (suite test,
+      group `cgroup.procs write permission`)?
+- [ ] A syscall loop that faults pages in: does it return the first
+      failed fault's errno, stop on a pending fatal signal, and call
+      `cond_resched()` once per page (suite test, group `sys_mlock
+      populate`)?
 
 ## 6. Error handling and panic discipline
 

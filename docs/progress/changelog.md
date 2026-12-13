@@ -4,6 +4,41 @@ This document records important changes and fixes to the Rux kernel.
 
 ## [Unreleased]
 
+### 2026-12-13: cgroup.procs, cgroup.kill and the populate loop of mlock
+
+Five commits, `0ecec029e` to `7ddc68a06`, from the tests of the LTP
+list that crash or hang.
+
+`cgroup_core01`, `cgroup_core02` and `cgroup_core03` ended in a stack
+overflow in every scan (rc 139). Four defects in the cgroup files are
+behind that and one more: a write of 0 to `cgroup.procs` looked the
+pid up in the pid hash and attached an idle task to the cgroup (the
+reference reads it as the writing task), so the directory could never
+be removed; `cgroup.kill` answered EINVAL for every write; the written
+number was parsed as plain decimal where the reference reads base 0
+(`kstrtoint`); and a write to `cgroup.procs` moved any pid into any
+cgroup without the reference's check, which runs with the credentials
+of the task that opened the file (`cgroup_procs_write_permission`).
+All four are ported from the reference. `cgroup_core01` and
+`cgroup_core03` pass; `cgroup_core02` fails one check that needs a
+cgroup namespace.
+
+`oom01` hung in its mlock stage: the populate pass of `mlock()`
+faulted the same page for as long as the caller lived, dropped every
+fault result and ignored the pending SIGKILL, so the OOM killer was
+never consulted; the test was killed at 30 s and the tests behind it
+could not fork. The pass follows `__get_user_pages` now: the errno of
+the first fault that fails, EINTR on a pending fatal signal, the OOM
+killer's decision on an OOM fault. `oom01` passes in 9 s.
+
+Over the full list of 1795 tests: PASS 1097 against 1097 on main,
+CRASH 26 against 33, and the five tests reported worse answer the
+same alone on both kernels. pbench: every row within ± 20 percent of
+main, two boards each. Gate: builds on three architectures, unit
+suites, the boot regression, Tier 1 (25 of 26 rows in band; the
+syscall-rate row is the tool defect recorded on 2026-12-12), Tier 2.
+Report: `docs/test/2026-12-13-cgroup-procs-cgroup-kill-mlock-populate.md`.
+
 ### 2026-12-13: the thirteen commits of the cleanup line are in main's tree again
 
 `7701d9924` (2026-12-11 22:57) reverted a merge of origin/main into
