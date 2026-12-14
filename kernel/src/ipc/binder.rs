@@ -199,6 +199,73 @@ pub const BR_FAILED_REPLY: u32 = io(b'r' as u32, 17);
 /// dropped every SECCTX delivery (b45/b59 wedges).
 pub const BR_TRANSACTION_SECCTX: u32 = ior(b'r' as u32, 2, 72);
 
+/// binder_command_strings of the reference driver: a write command's name
+/// by its ioctl number (the size bits of the command word are not part of
+/// the lookup, as in the reference's trace print).
+pub(crate) fn command_name(cmd: u32) -> &'static str {
+    const NAMES: [&str; 19] = [
+        "BC_TRANSACTION",
+        "BC_REPLY",
+        "BC_ACQUIRE_RESULT",
+        "BC_FREE_BUFFER",
+        "BC_INCREFS",
+        "BC_ACQUIRE",
+        "BC_RELEASE",
+        "BC_DECREFS",
+        "BC_INCREFS_DONE",
+        "BC_ACQUIRE_DONE",
+        "BC_ATTEMPT_ACQUIRE",
+        "BC_REGISTER_LOOPER",
+        "BC_ENTER_LOOPER",
+        "BC_EXIT_LOOPER",
+        "BC_REQUEST_DEATH_NOTIFICATION",
+        "BC_CLEAR_DEATH_NOTIFICATION",
+        "BC_DEAD_BINDER_DONE",
+        "BC_TRANSACTION_SG",
+        "BC_REPLY_SG",
+    ];
+    let nr = (cmd & 0xff) as usize;
+    if nr < NAMES.len() {
+        NAMES[nr]
+    } else {
+        "unknown"
+    }
+}
+
+/// binder_return_strings of the reference driver: a read command's name
+/// by its ioctl number.
+pub(crate) fn return_name(cmd: u32) -> &'static str {
+    const NAMES: [&str; 21] = [
+        "BR_ERROR",
+        "BR_OK",
+        "BR_TRANSACTION",
+        "BR_REPLY",
+        "BR_ACQUIRE_RESULT",
+        "BR_DEAD_REPLY",
+        "BR_TRANSACTION_COMPLETE",
+        "BR_INCREFS",
+        "BR_ACQUIRE",
+        "BR_RELEASE",
+        "BR_DECREFS",
+        "BR_ATTEMPT_ACQUIRE",
+        "BR_NOOP",
+        "BR_SPAWN_LOOPER",
+        "BR_FINISHED",
+        "BR_DEAD_BINDER",
+        "BR_CLEAR_DEATH_NOTIFICATION_DONE",
+        "BR_FAILED_REPLY",
+        "BR_FROZEN_REPLY",
+        "BR_ONEWAY_SPAM_SUSPECT",
+        "BR_TRANSACTION_PENDING_FROZEN",
+    ];
+    let nr = (cmd & 0xff) as usize;
+    if nr < NAMES.len() {
+        NAMES[nr]
+    } else {
+        "unknown"
+    }
+}
+
 /// struct binder_transaction_data (LP64)
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -4583,6 +4650,7 @@ fn binder_thread_write(
             return -(EFAULT as i64);
         };
         ptr += 4;
+        crate::trace::trace_binder_command(cmd);
 
         match cmd {
             BC_TRANSACTION | BC_REPLY | BC_TRANSACTION_SG | BC_REPLY_SG => {
@@ -7810,21 +7878,25 @@ fn binder_thread_read(
                                 stage_cmd!(BR_INCREFS);
                                 stage_u64!(ptr);
                                 stage_u64!(cookie);
+                                crate::trace::trace_binder_return(BR_INCREFS);
                             }
                             if strong && !had_strong {
                                 stage_cmd!(BR_ACQUIRE);
                                 stage_u64!(ptr);
                                 stage_u64!(cookie);
+                                crate::trace::trace_binder_return(BR_ACQUIRE);
                             }
                             if !strong && had_strong {
                                 stage_cmd!(BR_RELEASE);
                                 stage_u64!(ptr);
                                 stage_u64!(cookie);
+                                crate::trace::trace_binder_return(BR_RELEASE);
                             }
                             if !weak && had_weak {
                                 stage_cmd!(BR_DECREFS);
                                 stage_u64!(ptr);
                                 stage_u64!(cookie);
+                                crate::trace::trace_binder_return(BR_DECREFS);
                             }
                         }
                         Work::DeadBinder { desc, cookie } => {

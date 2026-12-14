@@ -799,6 +799,38 @@ tracepoints! {
         )
     };
 
+    /// binder:binder_command — a command was taken from the write buffer
+    /// (binder_thread_write's loop head, before its type and size are
+    /// checked). The reference definition (binder_trace.h) with the
+    /// reference's name table: "cmd=0x%x %s".
+    EVENT_BINDER_COMMAND / binder_command_fmt / trace_binder_command : "binder", "binder_command", 121,
+    print: "\"cmd=0x%x %s\", REC->cmd, _IOC_NR(REC->cmd) < ARRAY_SIZE(binder_command_strings) ? binder_command_strings[_IOC_NR(REC->cmd)] : \"unknown\"",
+    fields: "\tfield:uint32_t cmd;\toffset:8;\tsize:4;\tsigned:0;\n",
+    call (cmd: u32),
+    render |args: &[u64; TRACE_ARGS]| {
+        format!(
+            "cmd={:#x} {}",
+            args[0],
+            crate::ipc::binder::command_name(args[0] as u32)
+        )
+    };
+
+    /// binder:binder_return — one of the node reference commands was
+    /// read out to the owner (BR_INCREFS, BR_ACQUIRE, BR_RELEASE,
+    /// BR_DECREFS; binder_put_node_cmd). The reference definition with
+    /// the reference's name table.
+    EVENT_BINDER_RETURN / binder_return_fmt / trace_binder_return : "binder", "binder_return", 122,
+    print: "\"cmd=0x%x %s\", REC->cmd, _IOC_NR(REC->cmd) < ARRAY_SIZE(binder_return_strings) ? binder_return_strings[_IOC_NR(REC->cmd)] : \"unknown\"",
+    fields: "\tfield:uint32_t cmd;\toffset:8;\tsize:4;\tsigned:0;\n",
+    call (cmd: u32),
+    render |args: &[u64; TRACE_ARGS]| {
+        format!(
+            "cmd={:#x} {}",
+            args[0],
+            crate::ipc::binder::return_name(args[0] as u32)
+        )
+    };
+
     /// signal:signal_generate — a signal was sent to a task, with the
     /// disposition outcome. The reference fires it once per __send_signal
     /// with result: 0 delivered, 1 ignored, 2 already pending (standard
