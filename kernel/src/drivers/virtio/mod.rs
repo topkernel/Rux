@@ -1782,13 +1782,19 @@ pub fn pci_blk_kick_all() {
 /// Chain A occupies [a, a+la) and chain B [b, b+lb), both mod q. The
 /// classic chain is la=lb=3 (header/data/resp); an SG chain with N data
 /// segments holds N+2. Ring wrap-safe: distance is taken mod q in both
-/// directions.
+/// directions. They share a descriptor when A's head lies in B's window
+/// or B's head lies in A's. (The two lengths were swapped before: equal
+/// for classic chains, wrong for a classic chain against an SG chain —
+/// a 3-wide chain whose head fell into a 66-wide live window was let
+/// through and the device later read its own chain with the head
+/// overwritten.)
 fn chain_windows_overlap_len(a: u32, la: u32, b: u32, lb: u32, q: u32) -> bool {
     if q == 0 {
         return false;
     }
+    // Forward distance from B's head to A's head; back the other way.
     let d = (a as i64 - b as i64).rem_euclid(q as i64);
-    d < la as i64 || (q as i64 - d) < lb as i64
+    d < lb as i64 || (q as i64 - d) < la as i64
 }
 
 /// True if the 3-descriptor windows of two chains (heads `a` and `b` on a
