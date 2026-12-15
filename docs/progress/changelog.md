@@ -111,6 +111,121 @@ main, two boards each. Gate: builds on three architectures, unit
 suites, the boot regression, Tier 1 (25 of 26 rows in band; the
 syscall-rate row is the tool defect recorded on 2026-12-12), Tier 2.
 Report: `docs/test/2026-12-13-cgroup-procs-cgroup-kill-mlock-populate.md`.
+### 2026-12-13: the stock OH image's boot stalls had two causes in the kernel, and one in the measurement
+
+The image, booted in series, stopped before the console came up in one
+boot of 52, and some boots took twice the normal time to the lock
+screen. Each stop was followed through the debug stub with every task's
+state and kernel stack.
+
+Two kernel defects produced the stops.
+
+- A wake of an empty wait queue was decided without a fence
+  (`ea33e4dad`). The waker's condition store could still be in its store
+  buffer when the waiter count was read, so a sleeper that registered
+  after that read could re-check the condition, miss the store and sleep
+  on a completed event. On the image one task slept for its 10 s
+  deadline on a completed read while holding the filesystem's big lock,
+  and twenty tasks waited on that lock, init among them.
+- The polling exit of the completion wait returned without draining the
+  deliveries (`6e28897a3`). For a direct read the completion is one of
+  64 in a heap array that the caller frees when the wait returns; the
+  completion walker then decremented the next owner's count (a 14 s
+  spin per overrun) or took the list lock of freed memory in the block
+  device's interrupt (a hard lockup).
+
+With both fixed a stop remained with another shape: every CPU idle and
+init asleep in the event-driven epoll wait, which has no timed
+re-check. Edge-triggered epoll entries had lost the next event of
+inotify, netlink and signalfd descriptors (`506b678f2`, `748d87b92`,
+`43befbf34`): epoll keeps the mask an entry reported last time and
+relies on each producer to clear it, and these three only woke their own
+wait queue, so an arrival between one `epoll_wait`'s report and the
+next call was suppressed for good.
+
+The other stops of the first verification series were the host
+stopping the virtual machine while other machines ran (timers 0.5 to
+7.2 s late). The boot drivers judge by the guest's own clock now.
+
+Reproducers, both in the probe archive: `scripts/test/iowait_boot.py`
+(four tasks looping on direct reads: 8 stalls of 10 s in 180 s before,
+none after) and `scripts/test/etedge_boot.py` (200 rounds of event,
+`epoll_wait`, consume per file type: inotify, uevent and signalfd lost
+at round 2 before, 200 of 200 after; the host's kernel reports 200 of
+200).
+
+With these, from the same investigation:
+
+- the hard-lockup detector no longer reports a sample it took twice
+  (`a1e0a5cd0`; the false report was in 3 of the last 5 ordinary boots);
+- the epoll registry's shard count confirms an empty reading after a
+  fence (`ce451e964`), and a pipe pays no second fence for it
+  (`964f8b5b1`);
+- two attachments of one shared memory segment are two records and a
+  detach removes its own (`49bc9f466`); an attach that names no address
+  places and inserts under one write hold (`6983f56d7`);
+- a directory lookup compares the names where they lie in the block
+  (`73db834cb`): render_service starts at 5.0 to 5.4 s instead of 9.2
+  to 9.7 s;
+- the stack reaper sleeps until its oldest entry is due (`fd9779a5d`):
+  it ran one CPU at 100% for most of the boot;
+- `setns` makes the namespace root the root and the cwd of the caller
+  (`9c4f478bb`), and a path walk does not cross a mount attached by a
+  namespace created inside the walker's (`d3f451f8e`): init's
+  `restorecon /mnt/sandbox` walked a nested path for 3.5 s on every
+  boot;
+- a datagram sender no longer takes its cached peer's lock twice
+  (`368a6c6e8`): the lock taken in the condition of an `if let` was
+  taken again in the block, and hilogd's send thread spun on its own
+  lock in 1 boot of 100, the screen staying black;
+  `scripts/test/dgramre_boot.py` reproduces it before and delivers 200
+  of 200 rounds after;
+- the zone's free lists are doubly linked (`1cbcce5b7`): every buddy
+  merge walked from the head of its free list to the buddy, under the
+  zone lock with interrupts off, and the boots with the lock screen 7
+  to 10 s late carry the scheduler tick's monopolist line inside that
+  walk; `scripts/test/freewalk_boot.py` takes 7351 ms before and 40 ms
+  after.
+- a mapping that replaces another is torn down and installed under
+  one writer lock (`1adddfeee`): `mmap` with `MAP_FIXED` left the
+  covered range without a mapping record between its chunked munmap and
+  the install, and a page fault of another thread of the process there
+  died with SIGSEGV on a mapped address. The C library of the image
+  overlays a slice of its CFI shadow this way on every library load,
+  and the fault line of the shadow read was in 44 of 100 boots;
+- `mremap` with `MREMAP_FIXED` runs under one writer lock and copies
+  its pages before any frame is released (`5879115ab`): the destination
+  was installed before its content was copied, so a reader got a zero
+  page, and the copy reused frames that other CPUs still had
+  translations to. `scripts/test/movefix_boot.py` reproduces both:
+  before, the reader dies in the first round; with the previous bullet
+  alone it reads 160 to 3046 zero words and 848 to 1242 half-copied
+  pages per 20000 rounds; after, nothing in 5 runs of 20000 rounds.
+  `mremap` no longer prints its fixed moves (`86690d3a6`).
+
+The stock image in series, 100 boots each: before the last two, 84
+reach the lock screen and 16 do not (10 with it at 20.7 s, 4 still at
+the logo, the deadlock, one at the home screen); with them 51 of
+54 reach it (39 at 10.1 s, 6 at 11.1 s, 3 at 12.1 s, 2 at 13.1 s and
+one at 20.1 s), 2 stay at the logo and one goes to the home screen
+without a lock screen.
+
+Gate: these commits went through the gate of 2026-12-15 (the entry of
+that date, at the top): builds on the three architectures, the minimal
+system at 2G, 4G and 8G, the unit suites 3244 of 3244 on x86_64 and
+3359 of 3359 on riscv64, Tier 1 in band in all 24 rows, LTP over the
+full list with no kernel panic. The pipe and socket rows of Tier 2
+read higher than on main because main's stack reaper took one CPU; the
+report of 2026-12-15 has the boards. Report:
+`docs/test/2026-12-13-completion-wait-and-epoll-edge.md`.
+
+Open: the boots that are still not normal after the free-list change
+(3 of 54: two at the logo, one at the home screen without a lock
+screen); on 29 of 70 boots a service thread faults in the C library's
+CFI slow path and survives, with no crash log; the console interleaves
+concurrent writers; binder descriptors with EPOLLET; the
+edge-triggered emulation depends on every producer's notification
+(D-39).
 
 ### 2026-12-13: the thirteen commits of the cleanup line are in main's tree again
 

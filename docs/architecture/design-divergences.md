@@ -1853,3 +1853,52 @@ describes a divergence from the reference in shape — only in naming:
 the reference keeps separate per-CPU variables, Rux keeps one slot
 struct — and the "Compatibility" paragraph's extra indirection is gone
 (the read is one load again).
+
+---
+
+## D-39: Edge-triggered epoll by the mask an entry reported last, cleared by the producers' notification (the ready list fed from the file's wait queue is not kept)
+
+**Design.** The reference keeps every epoll entry on its file's wait
+queue through `ep_poll_callback`: a wake of that queue while the entry's
+events match puts the entry on the instance's ready list, where it
+stays until an `epoll_wait` delivers it. Edge-triggered entries are
+delivered once per wake, level-triggered ones are put back while ready.
+Rux keeps no callback on the file's queue and no ready list. An entry
+remembers the mask it reported last time (`last_reported`); a scan that
+finds the descriptor ready with the same mask reports nothing for an
+edge-triggered entry, and a producer clears the mask for the entries of
+its file through `epoll_notify_file` (the registry of bindings per
+file). A level-triggered entry is reported by every scan that finds it
+ready.
+
+**Advantage.** No second registration per entry and no ready list to
+keep consistent with the interest list: an entry is one node of one
+list, and a sleep in `epoll_wait` registers the task on the files' own
+queues for the duration of the wait only. The registry's shard count
+lets a producer skip the registry with one load when no epoll watches
+the file (`epoll_shard_empty`).
+
+**Compatibility evidence.** epoll family of the LTP list;
+`scripts/test/etedge_boot.py`: 200 rounds of event, `epoll_wait`,
+consume on a pipe, an inotify descriptor, a kobject event socket and a
+signalfd, 200 of 200 on each after the round of 2026-12-13.
+
+**Known cost, measured.** The edge is only as good as the producers'
+notifications. Each poll-capable file type must notify at every
+readiness change, and a producer that forgets it loses an event for
+good: the descriptor stays ready, so every later `epoll_wait` finds the
+same mask and the caller never reads. Found this way, one file type at a
+time: timerfd (`d3a94b4d`), eventfd, then inotify, netlink and signalfd
+on 2026-12-13 (`506b678f2`, `748d87b92`, `43befbf34`: 2 of 200 rounds
+reported before, 200 after). On the stock OH image one such event left
+init asleep in the event-driven epoll wait with every CPU idle. A binder
+descriptor is polled per thread and has no notification: open. The
+notification is also on the hot path of every unix-socket and pipe
+event: its fence cost 20 percent on the pipe and the process ping-pong
+rows until the pipe was given the variant that follows its own wake
+(`epoll_notify_file_after_wake`, `964f8b5b1`); the other file types
+still pay it.
+
+**Guard.** `scripts/test/etedge_boot.py` for the file types it covers.
+A file type that is poll-capable and not in its rows is not covered.
+

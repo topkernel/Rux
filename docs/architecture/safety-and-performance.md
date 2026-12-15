@@ -6327,3 +6327,226 @@ of three runs alone on main's kernel; the block driver hands the device
 a malformed chain under `dio_read` and the device completes nothing
 more in that boot (the 21 tests read as EXECFAIL since the first scan).
 
+## Completion wait and epoll edge round (2026-12-13): the stock OH
+## image's boot stalls had two kernel causes, and the measurement a
+## third (irqstack lane)
+
+Evidence: the stock OH image booted in series on the console flow.
+Before this round 7 boots of 364 stopped before the console came up
+(one in 52); each first stop of a series was followed through the debug
+stub with every task's state and kernel stack.
+
+1. **A wake of an empty wait queue was decided without a fence**
+   (`ea33e4dad`). `WaitQueueHead::wake_up` skips the list lock when the
+   waiter count reads 0. The count is only changed under that lock, but
+   the waker's condition store could still be in its store buffer when
+   the load was satisfied, and a sleeper whose increment landed after
+   that load could re-check the condition, miss the store and sleep on a
+   completed event. Captured: `msdp` asleep in `IoCompletion::wait` for
+   its 10 s deadline, holding the filesystem's big lock; twenty tasks
+   UNINTERRUPTIBLE on that lock, among them init; no request in flight
+   at the device and an empty pending table. The reference orders the
+   store ahead of such a read (`smp_mb()` before `waitqueue_active()`).
+   `empty()` now confirms a zero reading with a second load after a
+   full fence. Reproducer `test/iowaitloop.c` (four tasks looping on
+   O_DIRECT 4 KiB reads): 8 stalls of 10 s in 180 s without, none with.
+2. **The polling exit of the completion wait skipped the delivery
+   drain** (`6e28897a3`). `wait` polls `done` for about 14 us before it
+   sleeps and returned at once from there, while every other exit ends
+   in the drain: for a direct read the completion is one of 64 in a heap
+   array that the caller frees when `wait` returns, and the completion
+   walker may still hold a reference. Measured: the walker's decrement
+   landed in the next owner's count (0 minus 1: 20 overruns of 14 to
+   15 s in 180 s), or its wake took the list lock of memory that was no
+   longer a completion (`lock=0xba`) in the block device's interrupt,
+   a hard lockup of that CPU and the 10 s deadline for every other
+   reader. `wait` has one exit now and it drains. Taxonomy: the file
+   forbids `unsafe`; the defect is an ownership decision (which exit
+   owes the drain) that the type system does not check, the same group
+   as the eleven in section 2.
+3. **The hard-lockup detector counted one sample twice**
+   (`a1e0a5cd0`). One NMI can run the handler again with no second one
+   sent; two equal timer counts microseconds apart met the two-sample
+   rule and printed `BUG: hard lockup - CPU#7 stuck for 0s!` in 3 of the
+   last 5 ordinary boots. A frozen count now counts only between samples
+   at least half a period apart. Under the debugger's stop and resume
+   the unfixed kernel showed streaks up to the report, the fixed one
+   keeps every streak at 0.
+4. **Edge-triggered epoll entries lost the next event of inotify,
+   netlink and signalfd descriptors** (`506b678f2`, `748d87b92`,
+   `43befbf34`). epoll emulates edge-triggered reporting with the mask
+   an entry reported last time, and a producer clears it through the
+   epoll notification. These three producers only woke their own wait
+   queue: an arrival between one `epoll_wait`'s report and the next call
+   was suppressed, and every later call suppressed the descriptor again
+   because it stayed ready and nobody read it. The reference keeps no
+   such memory: its callback hangs on the file's wait queue and runs at
+   every wake. Captured on the image (5.3 s into the boot, after the
+   three fixes above): all eight CPUs idle, init parked in the
+   event-driven epoll wait, which has no timed re-check, and every
+   service waiting for init. Reproducer `test/etedge.c`, 200 rounds per
+   row of event, `epoll_wait`, consume:
+
+   | producers          | pipe | inotify | uevent | sigfd |
+   |--------------------|------|---------|--------|-------|
+   | before             | 200  | lost at 2 | lost at 2 | lost at 2 |
+   | after              | 200  | 200     | 200    | 200   |
+   | host kernel        | 200  | 200     | no row | 200   |
+
+5. **The same unfenced read in the epoll registry's shard count**
+   (`ce451e964`), found by an audit for the pattern of 1, not
+   reproduced. **Its cost, and where it went** (`964f8b5b1`): the fence
+   costs about 25 ns and a pipe event paid it twice (the wake of an
+   empty queue and the notification). pbench, release kernels, two to
+   four boots each, medians in µs, against main's kernel of the day in
+   the same window: pipe ping-pong 0.305 against 0.301, process
+   ping-pong 0.152 against 0.158; with the fence on every notification
+   they were 0.361 and 0.188. The real-time reader rows moved by one
+   10 ns tick. The pipe now notifies right after it woke its own queue,
+   and that wake already ran a full barrier (`epoll_notify_file_after_wake`).
+6. **Older defects of this branch, each with its reproducer**: two
+   attachments of one shared memory segment merged into one record and
+   a detach removed the neighbour (`49bc9f466`, LTP `shm_test` SIGSEGV);
+   an attach that names no address chose its gap and inserted under two
+   holds (`6983f56d7`, ENOMEM forty times a second with a 24 KiB
+   segment); the directory lookup built an entry per name it passed
+   (`73db834cb`: render_service starts at 5.0 to 5.4 s instead of 9.2 to
+   9.7 s, a cold fstatat over an 11867-entry directory 25.6 us instead
+   of 337 us); the stack reaper busy-waited on its FIFO lock and ran
+   one CPU at 100% for most of the boot (`fd9779a5d`: 4.85 CPU-seconds
+   in the first 10 s, not sampled after); `setns` left the cwd inside
+   the sandbox it left (`9c4f478bb`); a path walk crossed a mount
+   attached by a namespace created inside the walker's, and init's
+   `restorecon /mnt/sandbox` walked a nested path for 3.5 s on every
+   boot (`d3f451f8e`).
+7. **A datagram sender took its cached peer's lock twice**
+   (`368a6c6e8`). The datagram branch of `unix_send` read the socket's
+   resolved-peer cache in the condition of an `if let`, so the cache's
+   lock stayed held to the end of the block, and the branch for a peer
+   that had closed replaced the cache under that same lock. The sender
+   spun on the lock it was holding, with interrupts off, and every later
+   user of the socket waited behind it. On the image hilogd's send
+   thread took the path at 0.9 s in 1 boot of 100 and the screen stayed
+   black; the watchdog's line names the holder as the waiting CPU itself
+   (`locked=0x02`). The audit of the 37 `if let` sites that take a lock
+   found no other re-entry and one inversion: `unix_close` held the
+   socket's registered name while it took the name table, which `bind`
+   takes first. Reproducer `test/dgramre.c`
+   (`scripts/test/dgramre_boot.py`): before, the first send never
+   returns and the watchdog prints its line; after, 200 of 200 rounds
+   are delivered to the new listener.
+8. **The zone's free lists were singly linked** (`1cbcce5b7`). Every
+   buddy merge takes the buddy off its free list, and with a singly
+   linked list that is a walk from the head to the buddy, under the
+   zone lock with interrupts off and preemption disabled. The cost is
+   the buddy's position: on the image the scheduler tick's monopolist
+   line (one task current for 50 ticks with the preempt count at 5)
+   is in 7 of the 167 captured boots, all of them abnormal, and in 5 of
+   the 7 the interrupted instruction is in that walk; those boots
+   reached the lock screen 7 to 10 s late. The blocks carry a back
+   pointer now, as in the reference's free lists, and the removal is
+   two pointer updates. The field fills the page descriptor's tail
+   padding (the descriptor stays 128 bytes). Reproducer
+   `test/freewalk.c` (`scripts/test/freewalk_boot.py`): 64k frees whose
+   buddies sit deep in the order-0 list took 7351 ms before and 40 ms
+   after; the same number of frees without a merge takes 38 ms.
+9. **A mapping that replaced another left a hole between the teardown
+   and the install** (`1adddfeee`). `mmap` with `MAP_FIXED` ran the
+   chunked `munmap` of the covered range under its own guards and
+   installed the new mapping under another. Between the last guard
+   drop and the install no mapping record covered the range; a page
+   fault of another thread of the process found none and died with
+   SIGSEGV on an address that was mapped before and after. The C
+   library of the image overlays a slice of its CFI shadow this way on
+   every library it loads (4.5 to 8.2 thousand times per boot) while
+   every thread of the process reads the shadow on an indirect call:
+   the image's `segfault at 2aaac10xxxxx ip 3fbf089ac6` is that read,
+   in `__cfi_slowpath`, and it was in 44 of the 100 boots of the
+   series below. The reference holds the writer lock across
+   `do_munmap` and the link (`mmap_region`); the three architectures
+   do the same now (`unmap_pieces_locked`).
+10. **`mremap` with `MREMAP_FIXED` installed the destination before
+    its content existed** (`5879115ab`). The library moves each filled
+    shadow slice onto the shadow with this call. It ran as three
+    steps under no common lock: the destination installed by `mmap`,
+    the pages copied one by one, the source unmapped. Between the
+    install and the copy a reader got a zero page (an "invalid" entry
+    where a valid one stood), and the copy took the frames the
+    install's teardown had just released while other CPUs could still
+    hold translations to them: through such a translation a reader
+    watched another page being written into the frame it was reading
+    (an intermediate build that copied after the teardown let the
+    reproducer's reader read 50 to 62 thousand such pages in 20000
+    rounds). The whole move is under the writer lock now
+    (`mremap_move`), and the pages are copied into frames taken before
+    any teardown, at most 1024 pages; a larger move copies in place
+    after a flush of the destination range. No memory during the copy
+    leaves the process unchanged and returns `ENOMEM`.
+
+Reproducer `test/movefix.c` (`scripts/test/movefix_boot.py`): one
+thread reads every page of the destination (first word, middle word,
+first word again) while another repeats the library's sequence, each
+round with the next generation number. One finding fails the run.
+Each run is 20000 rounds; the last three rows list their runs.
+
+| kernel                        | reader                                     | zero words     | half-copied pages |
+|-------------------------------|--------------------------------------------|----------------|-------------------|
+| host                          | lives                                      | 0 (3 of 3)     | 0 (3 of 3)        |
+| before 9 and 10               | dies in round 1, fault at the destination  |                |                   |
+| with 9 only (`1adddfeee`)     | lives                                      | 3046, 160, 201 | 848, 1242, 1072   |
+| with 9 and 10 (`5879115ab`)   | lives                                      | 0 (5 of 5)     | 0 (5 of 5)        |
+
+**The measurement had a cause of its own.** Four of the boots that the
+first verification series counted as stops (5 of 40 on the kernel with
+the first three fixes) were the host stopping the virtual machine while
+other machines ran: the device queues were still uninitialized 7.5 s
+after the launch in one, and the guest's timers fired 0.5 to 7.2 s late
+in the others. A driver that judges by wall time counts them. The
+drivers now judge by the guest's own clock and mark a boot whose serial
+log has a timer 500 ms or more late as host-stopped. The same day the
+series driver, which still judged by wall time, read 8 boots of 17 as
+guests frozen at 0.42 s until a question was typed: their machine had
+started 12 to 26 s after the launch, in D state on
+`folio_wait_bit_common` while other machines loaded the host's disk (a
+stop of 20 s over the machine protocol moves the guest's clock on by
+20 s, so a guest clock that did not move means the kernel had not
+started). The series driver times a boot from the kernel's first line
+now and sets such boots apart (`slowstart`).
+
+**The stock image in series.** 100 boots of the kernel with items 1 to
+6 (`43befbf34`), each run to 25 s and judged by the screen: 84 reach
+the lock screen (it appears at 10.5 s and the driver confirms it after
+6 s of rest); of the other 16, 10 show the lock screen at 20.7 s, 4
+are still at the logo at 25 s, one is item 7 and one goes to the home
+screen without a lock screen. No panic, lockup or late timer in the
+100. With items 7 and 8 as well (`e20927a00` on the lane's branch),
+54 boots in two series: 51 reach the lock screen (39 at 10.1 s, 6 at
+11.1 s, 3 at 12.1 s, 2 at 13.1 s, one at 20.1 s), 2 stay at the logo
+and one goes to the home screen without a lock screen.
+
+**Open after this round.**
+
+- The kernel console prints nothing between 5.6 s and 13.5 s of a
+  normal boot while the applications start (258 tasks are created
+  between 7.0 s and 9.6 s); that silence is not an idle window. An
+  earlier entry here read it as one.
+- Boots that are not normal after item 8: 3 of 54, two at the logo
+  and one at the home screen without a lock screen.
+- On 29 of 70 boots a thread of a service faults in the C library's
+  CFI slow path (`__cfi_slowpath+0x86`, a read of the shadow at
+  `2aaac1...`), survives because a handler is installed and leaves no
+  crash log. Pre-existing on main (2 of 5 boots); not attributed.
+- The console interleaves characters between concurrent writers and
+  drops bytes of a long output; the emulator's own log file shows the
+  same, so it is produced in the guest.
+- A binder descriptor is polled per thread and its producers do not
+  notify the registry: with EPOLLET the same loss as in 4 is to be
+  expected. No reproducer, not changed.
+- The edge-triggered emulation stands on every producer's own
+  notification. The reference derives the edge from the wake itself
+  (D-39).
+- Stalls of 0.4 to 2 s on the read and the write path under load
+  (pbench `write_fsync` 929 ms, `mkdir + rmdir` 1959 ms, four direct
+  readers stalled together for 0.5 s), no reproducer yet.
+- The gain of the lock-free empty check over taking the lock has not
+  been measured on this rig.

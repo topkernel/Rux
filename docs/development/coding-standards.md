@@ -683,6 +683,39 @@ Review for:
       entry once dentries held every inode (2026-12-12; the cache
       chains its buckets now and putting an inode in is two pointer
       stores).
+- [ ] Any lock guard created in the condition of an `if let` or a
+      `while let` (`grep -rn --include=*.rs -E '(if|while) let .*\.lock\(\)'
+      kernel/src`)? The guard lives to the end of the whole statement,
+      the block included, and nothing warns when the block takes the
+      same lock again or reaches for a lock that another path takes
+      first. Read the value in a plain `let` and branch on the binding.
+      Incidents (2026-12-13, `kernel/src/net/unix.rs`): a datagram
+      sender whose cached peer had closed and whose name had a new
+      listener replaced the cache under the lock the condition still
+      held, and spun on its own lock with interrupts off and every later
+      user of the socket behind it (hilogd on the stock OH image: 1 boot
+      of 100 stayed black); `unix_close` held a socket's registered name
+      while it took the name table, which `bind` takes before it writes
+      the name. `scripts/test/dgramre_boot.py` is the reproducer.
+- [ ] Any operation that replaces, moves or resizes a mapping in more
+      than one hold of the address space's writer lock? Between two
+      holds another thread of the process runs: it faults into a range
+      whose mapping record is gone (SIGSEGV on an address that is
+      mapped before and after), or reads a destination that is
+      installed before its content is copied (a zero page where data
+      stood). The reference holds the writer lock across `do_munmap`
+      and the link (`mmap_region`) and across the whole move
+      (`mremap_to`, `move_vma`). Incidents (2026-12-13,
+      `kernel/src/arch/*/mm/mm_ops.rs`): `mmap` with `MAP_FIXED`, and
+      `mremap` with `MREMAP_FIXED`; the C library of the stock OH image
+      overlays a slice of its CFI shadow on every library load while
+      every thread reads the shadow. `scripts/test/movefix_boot.py` is
+      the reproducer.
+- [ ] Any page frame released under a deferred flush and taken again
+      before that flush? A translation to the frame may still be cached
+      on another CPU, and its next reader sees the new owner's data.
+      Take the frames first (the move of `mremap`), or flush before
+      they can be handed out again.
 
 ## 4. Scheduler and task lifecycle
 
@@ -1618,11 +1651,23 @@ Rules:
    17,000 lookups per second on the OH boot (2026-12-12). The cache
    has 65,536 buckets and chains and no cap now: an entry leaves when
    its last holder lets go, and nothing in the cache searches.
+9. An element that leaves a list from any position is taken out in
+   constant time. A singly linked chain serves its head and its tail
+   only; under a spinlock a walk from the head to the element costs the
+   element's position on every removal, with interrupts off and every
+   other user of the lock behind it. The zone's free lists were singly
+   linked and every buddy merge walked to its buddy: 64k frees whose
+   buddies sat deep in the order-0 list held the zone lock for 7.4 s,
+   and the scheduler tick found threads 0.5 s and more inside that
+   walk on the stock OH image (2026-12-13). With back pointers the same
+   frees take 40 ms. `scripts/test/freewalk_boot.py` is the reproducer.
 
 Review for:
 - [ ] Gate tier satisfied and the domain check reported?
 - [ ] Any at-cap path: bounded work per call, measured with the cache
       full of entries it cannot evict?
+- [ ] Any removal from the middle of a list by walking from the head
+      under a lock?
 - [ ] Any print added on a hot path? Budget + lock context?
 - [ ] Any invariant check expressed as a print instead of an assert?
 - [ ] Cross-accel comparisons in the evidence?
@@ -1699,10 +1744,6 @@ Rules:
    the pass's own reference gives, and the pass takes the object for
    unused: the dentry reclaim test's probe did so and passed only
    while the park buffer happened to be full (2026-12-12).
-
-Review for:
-- [ ] The reproducer of the failure class exists and runs on the
-      kernel after the fix?
 - [ ] A test that drives a pass: does it hold a reference the pass
       does not?
 - [ ] Tests in kernel/src/tests/? Gate green?
@@ -1862,11 +1903,15 @@ Rules:
 11. No heavy host I/O while a boot is taken: building a 1.2 GiB image
    next to an OH boot cost the boot its machine-protocol greeting (the
    driver's QMP read timed out) and the guest a minute of standstill
-   (2026-12-12). Rerun such a boot alone before reading anything into
-   it.
-
-Review for:
-- [ ] Any new waiter/pkill with a self-matching pattern?
+    (2026-12-12). Rerun such a boot alone before reading anything into
+    it.
+12. A boot driver times the guest from the kernel's first line, not
+    from the launch, and sets a boot whose machine started late apart
+    from its statistics. With other machines loading the host's disk, 8
+    boots of 17 started their machine 12 to 26 s after the launch (the
+    process in D state on `folio_wait_bit_common`, reading its own
+    files); judged by wall time they looked like guests frozen at
+    0.42 s until a key was pressed (2026-12-13).
 - [ ] Any host scratch left to accumulate in /tmp?
 - [ ] Background chains with cd-leak forms?
 - [ ] Commit messages with markup written inline instead of -F?
