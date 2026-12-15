@@ -679,7 +679,14 @@ fn ext4_dio_read_batched(
         }
 
         if count == MAX_BATCH || blocks_in_window + n > MAX_BLOCKS_PER_WINDOW {
+            let served_before = total_read;
             drain_mid!();
+            if total_read == served_before {
+                // Nothing of this window was served (every chain failed
+                // and the per-block re-serve failed with it): the read
+                // ends where its data stopped.
+                return Some(total_read);
+            }
         }
 
         let span_bytes = n as usize * block_size;
@@ -698,8 +705,19 @@ fn ext4_dio_read_batched(
         current_offset += span_bytes as u64;
     }
 
-    drain!();
-    if buf_offset >= to_read {
+    // The last window. The drain may leave runs un-served (the GUP arm's
+    // descriptor-budget wave and its chain table stop the packing); the
+    // loop then records them again, from where the data stopped: the
+    // counters restart here for the same reason as in drain_mid (the
+    // file offset is the served position again, not the end of what was
+    // recorded; with the two apart, the next pass read later blocks of
+    // the file into earlier bytes of the buffer: LTP dio_read's bytes
+    // that were not zero, each time after "ext4 dio gup: chain table
+    // full"). A pass that served nothing ends the read where its data
+    // stopped.
+    let served_before = total_read;
+    drain_mid!();
+    if buf_offset >= to_read || total_read == served_before {
         break;
     }
     }
