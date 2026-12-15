@@ -650,19 +650,21 @@ fn ext4_dio_read_batched(
         if blocks_in_window + n > MAX_BLOCKS_PER_WINDOW {
             n = MAX_BLOCKS_PER_WINDOW.saturating_sub(blocks_in_window).max(1);
         }
-        if n > 1 {
-            let mut k: u64 = 1;
-            while k < n {
-                if bio::block_cached(fs.device, run_phys + k) {
-                    break;
-                }
-                k += 1;
+        // The run ends before the first block the cache holds, the first
+        // block included (a cached member may hold dirty bytes the disk
+        // does not have; only a one-block run looked at its first block
+        // before).
+        let mut k: u64 = 0;
+        while k < n {
+            if bio::block_cached(fs.device, run_phys + k) {
+                break;
             }
-            n = k;
+            k += 1;
         }
-        // A single block that the cache holds: per-block serve (bread
+        n = k;
+        // The first block is in the cache (n == 0): per-block serve (bread
         // serves the cached, possibly dirty, truth).
-        if n == 1 && bio::block_cached(fs.device, run_phys) {
+        if n == 0 {
             match serve_one_block(fs, inode, current_offset, buf_offset, dst, remaining, block_size)
             {
                 Some(n2) => {
@@ -1967,22 +1969,23 @@ fn ext4_file_write_src(
                             core::cmp::min(run_avail, remaining_full as u64),
                             DIO_MAX_MERGE,
                         );
-                        if n > 1 {
-                            let mut k: u64 = 1;
-                            while k < n {
-                                if bio::block_cached(fs.device, first_phys + k) {
-                                    break;
-                                }
-                                k += 1;
+                        // The run ends before the first block the cache
+                        // holds, the first block included: a cached buffer
+                        // may carry dirty bytes the disk does not have, and
+                        // a direct span over it is later overwritten by
+                        // that buffer's write-back. (Only a one-block run
+                        // looked at its first block before.)
+                        let mut k: u64 = 0;
+                        while k < n {
+                            if bio::block_cached(fs.device, first_phys + k) {
+                                break;
                             }
-                            n = k;
+                            k += 1;
                         }
-                        // Cached single block: the buffer cache holds the
-                        // truth (possibly dirty) — the per-block body
-                        // below serves it; no direct submission.
-                        if n == 1 && bio::block_cached(fs.device, first_phys) {
-                            n = 0;
-                        }
+                        n = k;
+                        // A cached first block (n == 0): the buffer cache
+                        // holds the truth (possibly dirty) — the per-block
+                        // body below serves it; no direct submission.
                         let span_bytes = n as usize * block_size as usize;
                         match win {
                             DioWin::Batch(batch) => {
