@@ -3121,6 +3121,10 @@ fn unpin_txn_node(world: &World, t: &BinderTxn) {
             if let Some(t) = pick {
                 defer_wake_thread(t);
             }
+        } else if !ns.strong() && !ns.weak(external) && !node_async_held(ns) {
+            // Told of nothing and held by nothing: the node goes here as
+            // it goes in node_dec (see node_unreferenced).
+            remove_node(world, &owner, node);
         }
     }
 }
@@ -4755,6 +4759,16 @@ fn binder_thread_write(
                                             next = ns.async_todo.pop_front();
                                             if next.is_none() {
                                                 ns.has_async_transaction = false;
+                                                // The last oneway transaction
+                                                // to this node is gone: when
+                                                // nothing else holds it and
+                                                // its owner was told of
+                                                // nothing, no later count
+                                                // change will come to take
+                                                // it out of the table.
+                                                if !ns.has_strong_ref && !ns.has_weak_ref {
+                                                    node_unreferenced(world, node);
+                                                }
                                             }
                                         }
                                         if let Some(h) = next {
@@ -7212,12 +7226,10 @@ fn node_inc(
 /// binder_dec_node_nilocked: lower one of a node's reference counts.
 /// Nothing is visible to the owner while a count of that kind remains
 /// (strong: either strong count; weak: a local weak count or any handle).
-/// When the last one goes, the node's work goes on the owner's list if
-/// the owner is alive and was told about that kind: the read side derives
-/// BR_RELEASE / BR_DECREFS from the counts.
+/// What happens to the node once the last one is gone is decided by
+/// node_unreferenced.
 /// INV-BINDER-HELD (unsafe-slim r3): WORLD held; token-checked accessors.
 fn node_dec(world: &World, node: &Arc<BinderNode>, strong: bool, internal: bool) {
-    let owner = world.procs.iter().find(|p| p.id == node.proc_id).cloned();
     let ns = node.st(world);
     if strong {
         if internal {
@@ -7238,25 +7250,128 @@ fn node_dec(world: &World, node: &Arc<BinderNode>, strong: bool, internal: bool)
             return;
         }
     }
-    if let Some(owner) = owner {
-        if ns.has_strong_ref || ns.has_weak_ref {
-            // The pick-one wake of unpin_txn_node: one parked reader is
-            // woken once WORLD is released.
-            owner.im(world).todo.push_back(Work::Node(node.clone()));
-            let pick = owner
-                .im(world)
-                .threads
-                .iter()
-                .filter(|t| {
-                    let x = t.st(world);
-                    x.waiting_for_proc_work && x.todo.is_empty() && x.txn_stack.is_empty()
-                })
-                .max_by_key(|t| t.st(world).park_seq)
-                .cloned();
-            if let Some(t) = pick {
-                defer_wake_thread(t);
-            }
+    node_unreferenced(world, node);
+}
+
+/// True while a oneway transaction to the node is in flight or waits for
+/// the node's oneway slot (the reference's transaction holds a local
+/// strong reference on its target for that time; here only a synchronous
+/// one counts on the node).
+fn node_async_held(ns: &NodeState) -> bool {
+    ns.has_async_transaction || !ns.async_todo.is_empty()
+}
+
+/// The rest of binder_dec_node_nilocked, for a node whose last reference
+/// of a kind has gone. The owner's list gets the node's work when the
+/// owner has been told of a reference: the read side derives BR_RELEASE /
+/// BR_DECREFS from the counts. An owner that was told of nothing has
+/// nothing to hear: unless a handle, a local count or an oneway
+/// transaction holds the node, it leaves the owner's table together with
+/// the work queued for it (the reference's "refless node deleted"). A
+/// node that outlives its object there is found again by the next object
+/// at the same address, and its owner is asked to acquire, and called,
+/// with the cookie of the destroyed object.
+/// INV-BINDER-HELD (unsafe-slim r3): WORLD held; token-checked accessors.
+fn node_unreferenced(world: &World, node: &Arc<BinderNode>) {
+    let Some(owner) = world.procs.iter().find(|p| p.id == node.proc_id) else {
+        return;
+    };
+    let ns = node.st(world);
+    if ns.has_strong_ref || ns.has_weak_ref {
+        // The pick-one wake of unpin_txn_node: one parked reader is
+        // woken once WORLD is released.
+        owner.im(world).todo.push_back(Work::Node(node.clone()));
+        let pick = owner
+            .im(world)
+            .threads
+            .iter()
+            .filter(|t| {
+                let x = t.st(world);
+                x.waiting_for_proc_work && x.todo.is_empty() && x.txn_stack.is_empty()
+            })
+            .max_by_key(|t| t.st(world).park_seq)
+            .cloned();
+        if let Some(t) = pick {
+            defer_wake_thread(t);
         }
+        return;
+    }
+    if node_external_refs(world, node) > 0
+        || ns.strong()
+        || ns.local_weak_refs > 0
+        || node_async_held(ns)
+    {
+        return;
+    }
+    remove_node(world, &owner, node);
+}
+
+/// Take a node out of its owner's table and its work off the owner's
+/// lists (the reference's binder_dequeue_work_ilocked and rb_erase). What
+/// still holds the node (a transaction it is the target of, a work item
+/// being read) keeps it alive through its reference count; nothing finds
+/// it by address any more.
+/// INV-BINDER-HELD (unsafe-slim r3): WORLD held; token-checked accessors.
+fn remove_node(world: &World, owner: &Arc<BinderProc>, node: &Arc<BinderNode>) {
+    let is_it = |wk: &Work| matches!(wk, Work::Node(n) if Arc::ptr_eq(n, node));
+    let oim = owner.im(world);
+    oim.todo.retain(|wk| !is_it(wk));
+    for t in oim.threads.iter() {
+        t.st(world).todo.retain(|wk| !is_it(wk));
+    }
+    pm(world, owner).im(world).nodes.retain(|n| !Arc::ptr_eq(n, node));
+}
+
+/// What the read side tells the owner of a node whose work it takes
+/// (BINDER_WORK_NODE): the commands, each once, in their order.
+struct NodeReport {
+    increfs: bool,
+    acquire: bool,
+    release: bool,
+    decrefs: bool,
+}
+
+/// binder_thread_read's BINDER_WORK_NODE arm up to the staging. A kind of
+/// reference is a command when it is present and was not reported: strong
+/// is a count of either kind, weak a handle, a local weak count or a
+/// strong count. The kinds present are the ones reported from now on, and
+/// each takes the local count the owner gives back with its DONE. A node
+/// left with nothing leaves the owner's table here, the reference's
+/// "refless node deleted" (see node_unreferenced).
+/// INV-BINDER-HELD (unsafe-slim r3): WORLD held; token-checked accessors.
+fn node_report(world: &World, node: &Arc<BinderNode>) -> NodeReport {
+    let external_refs = node_external_refs(world, node);
+    let ns = node.st(world);
+    let strong = ns.strong();
+    let weak = ns.weak(external_refs);
+    let had_weak = ns.has_weak_ref;
+    let had_strong = ns.has_strong_ref;
+    if weak && !had_weak {
+        ns.has_weak_ref = true;
+        ns.pending_weak_ref = true;
+        ns.local_weak_refs += 1;
+    }
+    if strong && !had_strong {
+        ns.has_strong_ref = true;
+        ns.pending_strong_ref = true;
+        ns.local_strong_refs += 1;
+    }
+    if !weak && had_weak {
+        ns.has_weak_ref = false;
+    }
+    if !strong && had_strong {
+        ns.has_strong_ref = false;
+    }
+    if !strong && !weak && !node_async_held(ns) {
+        if let Some(owner) = world.procs.iter().find(|p| p.id == node.proc_id) {
+            remove_node(world, owner, node);
+        }
+    }
+    NodeReport {
+        increfs: weak && !had_weak,
+        acquire: strong && !had_strong,
+        release: !strong && had_strong,
+        decrefs: !weak && had_weak,
     }
 }
 
@@ -7848,51 +7963,29 @@ fn binder_thread_read(
                             }
                         }
                         Work::Node(node) => {
-                            // BINDER_WORK_NODE: derive the BR_*_REFS
-                            // commands from the counters, exactly like the
-                            // Linux read-side handler.
-                            let external_refs = node_external_refs(world, &node);
-                            let ns = node.st(world);
-                            let strong = ns.strong();
-                            let weak = ns.weak(external_refs);
-                            let had_weak = ns.has_weak_ref;
-                            let had_strong = ns.has_strong_ref;
-                            if weak && !had_weak {
-                                ns.has_weak_ref = true;
-                                ns.pending_weak_ref = true;
-                                ns.local_weak_refs += 1;
-                            }
-                            if strong && !had_strong {
-                                ns.has_strong_ref = true;
-                                ns.pending_strong_ref = true;
-                                ns.local_strong_refs += 1;
-                            }
-                            if !weak && had_weak {
-                                ns.has_weak_ref = false;
-                            }
-                            if !strong && had_strong {
-                                ns.has_strong_ref = false;
-                            }
+                            // BINDER_WORK_NODE: the commands come from
+                            // the counts (node_report).
+                            let report = node_report(world, &node);
                             let (ptr, cookie) = (node.ptr, node.cookie);
-                            if weak && !had_weak {
+                            if report.increfs {
                                 stage_cmd!(BR_INCREFS);
                                 stage_u64!(ptr);
                                 stage_u64!(cookie);
                                 crate::trace::trace_binder_return(BR_INCREFS);
                             }
-                            if strong && !had_strong {
+                            if report.acquire {
                                 stage_cmd!(BR_ACQUIRE);
                                 stage_u64!(ptr);
                                 stage_u64!(cookie);
                                 crate::trace::trace_binder_return(BR_ACQUIRE);
                             }
-                            if !strong && had_strong {
+                            if report.release {
                                 stage_cmd!(BR_RELEASE);
                                 stage_u64!(ptr);
                                 stage_u64!(cookie);
                                 crate::trace::trace_binder_return(BR_RELEASE);
                             }
-                            if !weak && had_weak {
+                            if report.decrefs {
                                 stage_cmd!(BR_DECREFS);
                                 stage_u64!(ptr);
                                 stage_u64!(cookie);
@@ -8515,6 +8608,74 @@ pub(crate) mod test_support {
             obj.handle
         }
 
+        /// The object fixup with its cookie named: the binder object at
+        /// `ptr` sent by the fixture's thread on behalf of `from`, to
+        /// `to`. False where the translation is refused.
+        pub(crate) fn translate_cookie(&self, from: &Arc<BinderProc>, ptr: u64, cookie: u64, to: &Arc<BinderProc>, strong: bool) -> bool {
+            let mut obj = FlatBinderObject {
+                hdr_type: if strong { BINDER_TYPE_BINDER } else { BINDER_TYPE_WEAK_BINDER },
+                flags: 0,
+                handle: ptr as u32,
+                _handle_pad: (ptr >> 32) as u32,
+                cookie,
+            };
+            translate_object(from, &self.thread, &mut obj, to, 0)
+        }
+
+        /// The cookie of the sender's node at `ptr`.
+        pub(crate) fn node_cookie(&self, ptr: u64) -> u64 {
+            let w = world_lock();
+            let world = w.as_ref().unwrap();
+            pm(world, &self.sender)
+                .im(world)
+                .nodes
+                .iter()
+                .find(|n| n.ptr == ptr)
+                .map(|n| n.cookie)
+                .unwrap_or(0)
+        }
+
+        /// What the owner's read derives from the work of its node at
+        /// `ptr` (binder_thread_read's BINDER_WORK_NODE arm):
+        /// (increfs, acquire, release, decrefs). No node, no commands.
+        pub(crate) fn report(&self, ptr: u64) -> (bool, bool, bool, bool) {
+            let w = world_lock();
+            let world = w.as_ref().unwrap();
+            let node = pm(world, &self.sender)
+                .im(world)
+                .nodes
+                .iter()
+                .find(|n| n.ptr == ptr)
+                .cloned();
+            let Some(node) = node else {
+                return (false, false, false, false);
+            };
+            let report = node_report(world, &node);
+            (report.increfs, report.acquire, report.release, report.decrefs)
+        }
+
+        /// The owner's answer to a command of `report` (BC_ACQUIRE_DONE,
+        /// BC_INCREFS_DONE): the pending mark goes and the local count the
+        /// report took is given back.
+        pub(crate) fn done(&self, ptr: u64, strong: bool) {
+            let w = world_lock();
+            let world = w.as_ref().unwrap();
+            let node = pm(world, &self.sender)
+                .im(world)
+                .nodes
+                .iter()
+                .find(|n| n.ptr == ptr)
+                .cloned();
+            let Some(node) = node else { return };
+            let ns = node.st(world);
+            if strong {
+                ns.pending_strong_ref = false;
+            } else {
+                ns.pending_weak_ref = false;
+            }
+            node_dec(world, &node, strong, false);
+        }
+
         /// The handle fixup of a transaction: `handle`, which `from`
         /// holds, passed on to `to`.
         pub(crate) fn pass_handle(&self, from: &Arc<BinderProc>, handle: u32, to: &Arc<BinderProc>, strong: bool) -> u32 {
@@ -8614,5 +8775,22 @@ pub(crate) mod test_support {
             .find(|r| r.node.ptr == ptr)
             .map(|r| (r.strong as u32, r.weak as u32))
             .unwrap_or((0, 0))
+    }
+
+    /// Raise (BC_ACQUIRE / BC_INCREFS) or lower (BC_RELEASE /
+    /// BC_DECREFS) by one the strong or the weak count of `p`'s
+    /// reference to the sender's node at `ptr`. False where the
+    /// reference has no count of that kind.
+    pub(crate) fn bump_ref(p: &Arc<BinderProc>, ptr: u64, strong: bool, up: bool) -> bool {
+        let w = world_lock();
+        let world = w.as_ref().unwrap();
+        let Some(ridx) = pm(world, p).im(world).refs.iter().position(|r| r.node.ptr == ptr) else {
+            return false;
+        };
+        if up {
+            ref_inc(world, p, ridx, strong, NodeWorkList::None)
+        } else {
+            ref_dec(world, p, ridx, strong)
+        }
     }
 }

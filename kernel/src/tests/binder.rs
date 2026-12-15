@@ -296,6 +296,79 @@ fn test_node_work_for_passed_handle() {
     crate::test_assert_eq!(fix.node_state(PTR), (true, true, 3), "binder_passed_on_pins_node");
 }
 
+/// A node goes with the last reference on it (binder_dec_node_nilocked
+/// and binder_thread_read's BINDER_WORK_NODE arm). An owner that was told
+/// of its references reads BR_RELEASE and BR_DECREFS, and the node leaves
+/// its table: the next object at the address is a new node with its own
+/// cookie. Kept, the node was found again by that object, and the owner
+/// was asked to acquire, and called, with the cookie of the destroyed one
+/// (on OH: "OnAcquireObject ... is invalid", and the call is lost).
+fn test_node_goes_with_last_reference() {
+    let fix = test_support::fixture();
+    const PTR: u64 = 0x4444_0000;
+    let holder = fix.other(0);
+
+    fix.translate(fix.sender(), PTR, holder, true);
+    fix.drain_thread();
+    crate::test_assert_eq!(fix.report(PTR), (true, true, false, false), "binder_acquire_reported");
+    fix.done(PTR, false);
+    fix.done(PTR, true);
+
+    // The holder takes a weak and a strong reference of its own, the
+    // buffer gives its strong one back, the holder lets its own go: the
+    // owner's list gets the node's work, and the node stays until that
+    // work is read.
+    crate::test_assert!(test_support::bump_ref(holder, PTR, false, true), "binder_holder_increfs");
+    crate::test_assert!(test_support::bump_ref(holder, PTR, true, true), "binder_holder_acquire");
+    crate::test_assert!(test_support::bump_ref(holder, PTR, true, false), "binder_buffer_released");
+    crate::test_assert!(test_support::bump_ref(holder, PTR, true, false), "binder_holder_release");
+    crate::test_assert!(test_support::bump_ref(holder, PTR, false, false), "binder_holder_decrefs");
+    crate::test_assert_eq!(fix.node_state(PTR), (true, true, 0), "binder_node_waits_for_its_release");
+    let todo = test_support::proc_todo(fix.sender());
+    crate::test_assert!(
+        !todo.is_empty() && todo.iter().all(|q| *q == Queued::Node(PTR)),
+        "binder_release_work_on_owner_list"
+    );
+
+    crate::test_assert_eq!(fix.report(PTR), (false, false, true, true), "binder_release_reported");
+    crate::test_assert_eq!(fix.node_state(PTR), (false, false, -1), "binder_node_left_its_table");
+
+    // The next object at the address is a node of its own.
+    crate::test_assert!(
+        fix.translate_cookie(fix.sender(), PTR, PTR + 5, holder, true),
+        "binder_next_object_sent"
+    );
+    crate::test_assert_eq!(fix.node_cookie(PTR), PTR + 5, "binder_next_object_new_node");
+    crate::test_assert_eq!(test_support::ref_counts(holder, PTR), (1, 0), "binder_next_object_ref");
+}
+
+/// An owner that was told of nothing has nothing to read when the only
+/// reference on its node goes (binder_dec_node_nilocked's "refless node
+/// deleted"): the node leaves the table at the decrement, together with
+/// the acquire commands still queued for the owner. Left in place, those
+/// commands would be read later for an object that no longer exists.
+fn test_unreported_node_goes_at_decrement() {
+    let fix = test_support::fixture();
+    const PTR: u64 = 0x5555_0000;
+    let holder = fix.other(0);
+
+    fix.translate(fix.sender(), PTR, holder, true);
+    crate::test_assert_eq!(fix.thread_todo(), vec![Queued::Node(PTR)], "binder_unreported_work_queued");
+
+    // The holder frees the buffer without acquiring: the buffer's
+    // reference is the last one.
+    crate::test_assert!(test_support::bump_ref(holder, PTR, true, false), "binder_unreported_buffer_freed");
+    crate::test_assert_eq!(fix.node_state(PTR), (false, false, -1), "binder_unreported_node_left");
+    crate::test_assert_eq!(fix.thread_todo(), vec![], "binder_unreported_work_gone");
+    crate::test_assert_eq!(test_support::ref_counts(holder, PTR), (0, 0), "binder_unreported_ref_gone");
+
+    crate::test_assert!(
+        fix.translate_cookie(fix.sender(), PTR, PTR + 7, holder, true),
+        "binder_unreported_next_object_sent"
+    );
+    crate::test_assert_eq!(fix.node_cookie(PTR), PTR + 7, "binder_unreported_next_object_new_node");
+}
+
 pub fn test_binder() {
     crate::tests::test_group_start("binder");
     test_alloc_recycle();
@@ -304,4 +377,6 @@ pub fn test_binder() {
     test_node_work_on_sending_thread();
     test_node_work_reported_once();
     test_node_work_for_passed_handle();
+    test_node_goes_with_last_reference();
+    test_unreported_node_goes_at_decrement();
 }
