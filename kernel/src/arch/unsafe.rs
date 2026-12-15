@@ -13443,11 +13443,15 @@ pub mod x86_64 {
             static SEGVD_REPORTS: core::sync::atomic::AtomicUsize =
                 core::sync::atomic::AtomicUsize::new(0);
             if SEGVD_REPORTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
+                // The name up to its NUL: the raw field with its NULs
+                // trimmed at the end printed the bytes after the name too.
                 let comm = crate::sched::current()
-                    .map(|t| (*t).comm())
-                    .map(|c| core::str::from_utf8(c).unwrap_or(""))
-                    .unwrap_or("")
-                    .trim_end_matches('\0');
+                    .map(|t| {
+                        let raw: &[u8] = (*t).comm();
+                        let len = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+                        core::str::from_utf8(&raw[..len]).unwrap_or("")
+                    })
+                    .unwrap_or("");
                 crate::pr_err!(
                     "traps: {}[{}] segfault at {:#x} ip {:#x} sp {:#x}",
                     comm,

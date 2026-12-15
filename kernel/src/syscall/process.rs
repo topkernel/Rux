@@ -2741,10 +2741,13 @@ pub fn sys_prctl(args: SyscallArgs) -> i64 {
             }
             let mut buf = [0u8; 16];
             match strncpy_from_user(ptr, 16, &mut buf) {
-                // current is the running task's reference; buf contains
-                // safely copied user data.
-                Ok(_) => {
-                    current.set_comm(&buf);
+                // current is the running task's reference; the slice is the
+                // name without its NUL. (The whole buffer used to be
+                // copied: it holds whatever the user's memory has after the
+                // name, and a service named for its first argument carried
+                // the start of its environment in its comm.)
+                Ok(name) => {
+                    current.set_comm(name);
                 },
                 Err(_) => return -(errno::EFAULT as i64),
             }

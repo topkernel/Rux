@@ -4767,12 +4767,19 @@ impl Task {
         alloc::string::String::from_utf8_lossy(&raw[..len])
     }
 
-    /// Set process name (comm), max 15 chars + NUL
+    /// Set process name (comm): the name up to its first NUL, at most 15
+    /// bytes, then zeros to the end of the field (the reference's
+    /// `__set_task_comm`: `strscpy_pad`). Nothing stays of an older name or
+    /// of the bytes a caller's buffer holds past the NUL.
     #[inline]
     pub fn set_comm(&mut self, name: &[u8]) {
-        let len = name.len().min(15);
+        let len = name
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(name.len())
+            .min(15);
+        self.comm = [0u8; 16];
         self.comm[..len].copy_from_slice(&name[..len]);
-        self.comm[len] = 0;
     }
 
     /// Get process group ID
