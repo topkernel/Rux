@@ -1224,6 +1224,11 @@ pub fn read_block_using_configured_queue(
     // Add retry mechanism to resolve VirtIO block device random timeout issues
     const MAX_RETRIES: usize = 5;
     let mut retries = 0;
+    // A refusal for capacity ends with the next completion of the disk
+    // (see pci_submit_data_async_sg): a task that may sleep waits for
+    // it after the second refusal instead of spending its retries at
+    // once.
+    let mut wait_deadline = 0u64;
 
     loop {
         match read_block_once(pci_dev, sector, buf) {
@@ -1243,6 +1248,13 @@ pub fn read_block_using_configured_queue(
                 // failure.
                 crate::drivers::virtio::pci_blk_kick(slot);
                 crate::drivers::virtio::pci_process_async_completions();
+                if retries >= 2
+                    && crate::drivers::virtio::pci_blk_may_wait()
+                    && crate::drivers::virtio::pci_blk_wait_progress(slot, &mut wait_deadline)
+                {
+                    retries = 1;
+                    continue;
+                }
                 // Short delay before retry
                 for _ in 0..10000 {
                     core::hint::spin_loop();
@@ -1520,6 +1532,11 @@ pub fn write_block_using_configured_queue(
     // Add retry mechanism to resolve VirtIO block device random timeout issues
     const MAX_RETRIES: usize = 5;
     let mut retries = 0;
+    // A refusal for capacity ends with the next completion of the disk
+    // (see pci_submit_data_async_sg): a task that may sleep waits for
+    // it after the second refusal instead of spending its retries at
+    // once.
+    let mut wait_deadline = 0u64;
 
     loop {
         match write_block_once(pci_dev, sector, buf) {
@@ -1534,6 +1551,13 @@ pub fn write_block_using_configured_queue(
                 // Drain completions before retrying (see the read path).
                 crate::drivers::virtio::pci_blk_kick(slot);
                 crate::drivers::virtio::pci_process_async_completions();
+                if retries >= 2
+                    && crate::drivers::virtio::pci_blk_may_wait()
+                    && crate::drivers::virtio::pci_blk_wait_progress(slot, &mut wait_deadline)
+                {
+                    retries = 1;
+                    continue;
+                }
                 // Short delay before retry
                 for _ in 0..10000 {
                     core::hint::spin_loop();
@@ -1776,6 +1800,11 @@ pub fn flush_block_using_configured_queue(
     let slot = pci_dev.blk_slot;
     const MAX_RETRIES: usize = 5;
     let mut retries = 0;
+    // A refusal for capacity ends with the next completion of the disk
+    // (see pci_submit_data_async_sg): a task that may sleep waits for
+    // it after the second refusal instead of spending its retries at
+    // once.
+    let mut wait_deadline = 0u64;
     loop {
         match flush_block_once(slot) {
             Ok(n) => return Ok(n),
@@ -1787,6 +1816,13 @@ pub fn flush_block_using_configured_queue(
                 // Drain completions before retrying (see the read path).
                 crate::drivers::virtio::pci_blk_kick(slot);
                 crate::drivers::virtio::pci_process_async_completions();
+                if retries >= 2
+                    && crate::drivers::virtio::pci_blk_may_wait()
+                    && crate::drivers::virtio::pci_blk_wait_progress(slot, &mut wait_deadline)
+                {
+                    retries = 1;
+                    continue;
+                }
                 for _ in 0..10000 {
                     core::hint::spin_loop();
                 }

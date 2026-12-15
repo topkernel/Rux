@@ -2241,13 +2241,30 @@ fn pci_submit_data_async_sg(
     // Block-softirq starvation into permanent submission failure, and
     // the sync-read fallback storm that followed piled waiters onto the
     // sync wait queue). The steady state never enters the retry path.
+    //
+    // A condition that is about CAPACITY (the budget, the in-flight
+    // guard, an ordinal slot still taken) ends when a chain in flight
+    // completes, and a large chain takes milliseconds. The ring holds
+    // 256 descriptors for every caller together while one direct read
+    // packs up to 248 per window, so with two or more such readers
+    // most submissions were refused; three tries at once did not
+    // outlast one window, and the caller saw -EIO. A task that may
+    // sleep keeps trying, once per completion of the disk, up to the
+    // completion wait's deadline. The reference never fails a request
+    // for a full queue: `virtqueue_add_split` answers -ENOSPC,
+    // `virtblk_fail_to_queue` makes that BLK_STS_DEV_RESOURCE, and the
+    // block layer queues the request again.
+    let may_wait = pci_blk_may_wait();
+    let mut wait_deadline = 0u64;
     let mut submitted = false;
     // Safety kick deferred OUT of the BLK critical section: notify() is
     // an MMIO write (VM exit under KVM) and must never run under the
     // irqsave lock (the b125 wedge hunt — see PCI_BLK_LOCKS forensics).
     let mut kick_after_release = false;
-    for _attempt in 0..3 {
+    let mut tries = 0usize;
+    loop {
         let mut lagging = false;
+        tries += 1;
         {
             // The BLK lock is held across submit + pending-store so the
             // completion walker (Block softirq, same lock) can never
@@ -2408,6 +2425,12 @@ fn pci_submit_data_async_sg(
         // once so finished entries retire and slots/windows free up.
         pci_blk_kick(slot);
         pci_process_async_completions_slot(slot);
+        // The first three tries follow each other at once. Then a task
+        // that may sleep waits for the next completion before the next
+        // one; the rest fail as before.
+        if tries >= 3 && (!may_wait || !pci_blk_wait_progress(slot, &mut wait_deadline)) {
+            break;
+        }
     }
 
     // Still lagging after the retries — fail; the caller (bread_async)
@@ -2416,6 +2439,47 @@ fn pci_submit_data_async_sg(
     // submit), so it is dead from the device's point of view.
     io_buf_free(io_buf);
     Err(-5)
+}
+
+/// True when the caller is a task that may sleep while it waits for the
+/// disk's queue to make room (not interrupt context, no preemption
+/// disabled, a task with a pid).
+pub(crate) fn pci_blk_may_wait() -> bool {
+    !crate::interrupt::preempt::in_interrupt()
+        && crate::interrupt::preempt::preempt_count() == 0
+        && crate::sched::current().is_some_and(|t| t.pid() != 0)
+}
+
+/// Wait, from a task that may sleep, for one completion of the disk's
+/// queue (the walker wakes the disk's wait queue when it consumed
+/// entries), for at most one jiffy. `deadline` is armed at the first
+/// call, the completion wait's 10 s; false when it has passed.
+pub(crate) fn pci_blk_wait_progress(slot: usize, deadline: &mut u64) -> bool {
+    const WAIT_JIFFIES: u64 = crate::drivers::timer::msecs_to_jiffies(10_000);
+    let now = crate::drivers::timer::get_jiffies();
+    if *deadline == 0 {
+        *deadline = now.saturating_add(WAIT_JIFFIES);
+    }
+    if now >= *deadline {
+        return false;
+    }
+    let Some(cur) = crate::sched::current() else {
+        return false;
+    };
+    let queue = get_pci_blk_wait_queue(slot);
+    // The wake timer first: it ends the wait even when no completion
+    // comes (del_timer below pairs with it when one did).
+    let timer = crate::timer::add_timer_wakeup(
+        now.saturating_add(1),
+        crate::sched::get_current_pid(),
+    );
+    queue.prepare_to_wait(cur, false, false);
+    crate::sched::schedule();
+    if timer != 0 {
+        crate::timer::del_timer(timer);
+    }
+    queue.finish_wait(cur);
+    true
 }
 
 /// Static wrapper matching GenDisk's `async_read_fn` signature for the PCI
