@@ -1516,6 +1516,9 @@ pub fn bread_async(
 
         // Phase 1: Lookup under bucket lock
         let mut skipped_evicting = false;
+        // An in-flight entry of ours: referenced under the lock, waited
+        // for after it (below).
+        let mut in_flight: Option<*mut BufferHead> = None;
         {
             let mut bucket = cache.buckets[index].lock_irqsave();
             let mut prev: Option<*mut CacheEntry> = None;
@@ -1553,17 +1556,16 @@ pub fn bread_async(
                         // has not landed yet. Completing now would hand out
                         // stale buffer contents (review 2R.11) — take a
                         // reference, drop the lock, wait for the owner's
-                        // I/O, then complete.
+                        // I/O, then complete. The wait runs with the bucket
+                        // lock released: the reference's `__wait_on_buffer`
+                        // holds no lock, a sleep under a raw lock is the
+                        // SCHEDULE-BRACKET-LEAK panic, and the completion
+                        // that ends the wait takes this lock.
                         // SAFETY: entry.bh passed the len guard above
                         // (non-null, block-sized); pinned before unlock.
-                        let (bh, status) = {
-                            let bh = entry.bh;
-                            crate::fs::edges::raw_ref(bh).get();
-                            (bh, wait_buffer_io_done(bh))
-                        };
-                        drop(bucket);
-                        completion.complete(status);
-                        return Some(bh);
+                        crate::fs::edges::raw_ref(entry.bh).get();
+                        in_flight = Some(entry.bh);
+                        break;
                     }
                     if !state.test(BufferState::BH_Uptodate) {
                         // Failed-async residue (!Uptodate, !BH_Req): the
@@ -1603,6 +1605,13 @@ pub fn bread_async(
                 prev = Some(entry_ptr);
                 current = entry.hash_next;
             }
+        }
+        if let Some(bh) = in_flight {
+            // SAFETY: INV-BIO-PIN — the reference taken under the bucket
+            // lock above pins the buffer across the wait.
+            let status = wait_buffer_io_done(bh);
+            completion.complete(status);
+            return Some(bh);
         }
 
         // Phase 1.5: Evict if cache is full (soft limit — see the
