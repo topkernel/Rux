@@ -56,6 +56,7 @@ fn test_alloc_recycle() {
         buf_id: 0,
         txn: None,
         reply_done: false,
+        objects: 0,
     });
 
     // Life 1: sync txn buffer, delivered (allow_user_free), replied
