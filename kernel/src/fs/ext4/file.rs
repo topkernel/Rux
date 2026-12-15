@@ -1553,24 +1553,42 @@ const MAX_GUP_WRITE_SPANS: usize = 32;
 /// accounting, exactly like a staging buffer would be released.
 struct GupWriteChains {
     device: &'static crate::drivers::blkdev::GenDisk,
-    completions: [IoCompletion; MAX_GUP_WRITE_SPANS],
-    /// Per span: the chain's first-segment pointer (the completion
-    /// token the virtio walker stamps).
-    token: [usize; MAX_GUP_WRITE_SPANS],
-    /// Per-span outcome of the LAST flush.
-    status: [i32; MAX_GUP_WRITE_SPANS],
+    /// On the heap. Inline, the 32 completions (128 bytes each) were
+    /// 4 KiB of `ext4_write_at_core_src`'s frame on EVERY write, the
+    /// buffered ones included: the window enum below is a local of the
+    /// write body whether or not the direct arm runs (the frame measured
+    /// 5,304 bytes), and on a 16 KiB stack a nested schedule plus the
+    /// exit-notify chain of an interrupt on top of it overflowed 248
+    /// bytes past the guard (OH boot, 2026-12-16: openat -> flush dirty
+    /// inode -> write core). The device holds a span's `&IoCompletion`
+    /// until the drain; the boxed slice keeps every record at one
+    /// address for the window's whole life.
+    spans: alloc::boxed::Box<[GupWriteSpan]>,
     n: usize,
+}
+
+/// One span of the GUP write window: its completion, the chain's
+/// first-segment pointer (the completion token the virtio walker
+/// stamps) and the outcome of the last flush.
+struct GupWriteSpan {
+    completion: IoCompletion,
+    token: usize,
+    status: i32,
 }
 
 impl GupWriteChains {
     fn new(device: &'static crate::drivers::blkdev::GenDisk) -> Self {
-        Self {
-            device,
-            completions: [const { IoCompletion::new() }; MAX_GUP_WRITE_SPANS],
-            token: [0; MAX_GUP_WRITE_SPANS],
-            status: [0; MAX_GUP_WRITE_SPANS],
-            n: 0,
-        }
+        // Built in place in the Vec's buffer: no span ever passes
+        // through a stack temporary.
+        let spans = (0..MAX_GUP_WRITE_SPANS)
+            .map(|_| GupWriteSpan {
+                completion: IoCompletion::new(),
+                token: 0,
+                status: 0,
+            })
+            .collect::<alloc::vec::Vec<_>>()
+            .into_boxed_slice();
+        Self { device, spans, n: 0 }
     }
 
     /// Record + quietly submit one span (one SG chain over
@@ -1593,11 +1611,11 @@ impl GupWriteChains {
             self.device,
             base_sector,
             &segs[..k],
-            &self.completions[i],
+            &self.spans[i].completion,
         )
         .is_ok();
         if ok {
-            self.token[i] = segs[0].ptr as usize;
+            self.spans[i].token = segs[0].ptr as usize;
             self.n += 1;
         }
         ok
@@ -1616,16 +1634,16 @@ impl GupWriteChains {
         crate::drivers::virtio::pci_blk_kick_all();
         let mut first_err = 0i32;
         for i in 0..self.n {
-            let rc = self.completions[i].wait();
+            let rc = self.spans[i].completion.wait();
             let st = if rc == 0 {
                 // Attribution guard: the walker stamps the chain's first
                 // data pointer into the completion.
-                let tok = self.completions[i].delivered_token();
-                if tok != 0 && tok != self.token[i] {
+                let tok = self.spans[i].completion.delivered_token();
+                if tok != 0 && tok != self.spans[i].token {
                     crate::pr_err!(
                         "bio: misattributed gup write completion (token {:x} != {:x}) — refusing to ack",
                         tok,
-                        self.token[i]
+                        self.spans[i].token
                     );
                     -5
                 } else {
@@ -1634,11 +1652,11 @@ impl GupWriteChains {
             } else {
                 rc
             };
-            self.status[i] = st;
+            self.spans[i].status = st;
             if st != 0 && first_err == 0 {
                 first_err = st;
             }
-            self.completions[i].reset();
+            self.spans[i].completion.reset();
         }
         self.n = 0;
         first_err
@@ -1646,7 +1664,7 @@ impl GupWriteChains {
 
     fn status(&self, i: usize) -> i32 {
         if i < MAX_GUP_WRITE_SPANS {
-            self.status[i]
+            self.spans[i].status
         } else {
             -5
         }
