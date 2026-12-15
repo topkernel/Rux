@@ -123,11 +123,19 @@ tier2_check() {
     # within +-1%). Override back to the retired TCG class with
     # PB_ACCEL=tcg,thread=multi — but then the anchor below is the wrong
     # class (see the P2 provenance note in perf-gate-baseline.md).
-    # Anchor-class rule (SP-7 re-bank): the pbench anchor column is the
-    # KVM DEBUG class — booting the release kernel against it is the
-    # cross-class mismatch that read p1 0.050us vs anchor 0.300 (pgwin1's
-    # rc=3). PB_KERNEL overrides; default = the debug image beside $bz.
-    local pbz="${PB_KERNEL:-$(echo "$bz" | sed 's|/release/|/debug/|')}"
+    # PB_KERNEL overrides. The board runs the image the gate was given
+    # (mandate of 2026-12-09: measure on the default RELEASE kernel).
+    # Until 2026-12-15 a path with /release/ in it was swapped for the
+    # debug image beside it, to match the debug-class anchor column
+    # below; the unit suite overwrites that image with the unit-test
+    # kernel, and a gate that ran the suite first measured it (one
+    # table read +50 to +264 percent against a release image). The
+    # anchor column is still the debug-class table: a release board
+    # reads FAIL on the fast side of seven rows, as in the reports
+    # since 2026-12-12, and a release board against a release board,
+    # in one time window with equal null-call and clock rows, is the
+    # comparison the reports make by hand.
+    local pbz="${PB_KERNEL:-$bz}"
     [ -f "$pbz" ] || pbz="$bz"
     python3 "$ROOT/scripts/test/pbench_boot.py" --bzimage "$pbz" --tag "$pbtag" \
         --accel "${PB_ACCEL:-kvm}" \
