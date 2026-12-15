@@ -274,6 +274,24 @@ fn ext4_dio_read_batched(
         }
     }
 
+    // How every exit reports its byte count. Nothing delivered of a
+    // non-empty request is a failed request, not the end of the file: the
+    // batched reader says so (None) and the caller's per-block body
+    // reports the error (EIO) or serves the request. The reference's
+    // direct I/O returns its error before it counts bytes
+    // (`iomap_dio_complete`: `ret = dio->error`). A failed first block
+    // used to come back as a read of 0 bytes, which every reader takes
+    // for the end of the file.
+    macro_rules! finish {
+        ($n:expr) => {{
+            let n = $n;
+            if n == 0 && to_read > 0 {
+                return None;
+            }
+            return Some(n);
+        }};
+    }
+
     // Drain the window (FUSED, the blk-merge front/back-merge shape):
     // runs were only RECORDED until now — the plug list. Phase 1 groups
     // device-adjacent runs (sector-contiguous AND destination-contiguous,
@@ -585,7 +603,7 @@ fn ext4_dio_read_batched(
                 }
                 None => {
                     drain_mid!();
-                    return Some(total_read.min(buf_offset));
+                    finish!(total_read.min(buf_offset));
                 }
             }
         }
@@ -634,7 +652,7 @@ fn ext4_dio_read_batched(
                 }
                 None => {
                     drain_mid!();
-                    return Some(total_read);
+                    finish!(total_read);
                 }
             }
             continue;
@@ -675,7 +693,7 @@ fn ext4_dio_read_batched(
                 }
                 None => {
                     drain_mid!();
-                    return Some(total_read.min(buf_offset));
+                    finish!(total_read.min(buf_offset));
                 }
             }
         }
@@ -687,7 +705,7 @@ fn ext4_dio_read_batched(
                 // Nothing of this window was served (every chain failed
                 // and the per-block re-serve failed with it): the read
                 // ends where its data stopped.
-                return Some(total_read);
+                finish!(total_read);
             }
         }
 
@@ -723,7 +741,7 @@ fn ext4_dio_read_batched(
         break;
     }
     }
-    Some(total_read)
+    finish!(total_read);
 }
 
 /// The pre-batching per-block O_DIRECT read body (2026-11-15 dio-data
