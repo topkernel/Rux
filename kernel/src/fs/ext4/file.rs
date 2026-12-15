@@ -2090,7 +2090,11 @@ fn ext4_file_write_src(
                                     buf_offset += bytes;
                                     current_offset += bytes as u64;
                                 }
-                                if o >= run_end && !dio_dead {
+                                // A run the cache holds entirely (n == 0)
+                                // has nothing to pack: the "served" test
+                                // must not pass for it, or the block loop
+                                // restarts at the same block forever.
+                                if span_bytes > 0 && o >= run_end && !dio_dead {
                                     continue;
                                 }
                                 // Fall through: the per-block body serves
