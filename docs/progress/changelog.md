@@ -4,6 +4,25 @@ This document records important changes and fixes to the Rux kernel.
 
 ## [Unreleased]
 
+### 2026-12-14: a reader of /proc/kmsg that must not wait gets EAGAIN, and a signal ends a read that waits
+
+Two kernel commits, `d21f60164` and `d8c7086c8`, from LTP `proc01`, and
+two that change its suite checks (`c64bfdc2e`, `f929fb29a`).
+
+- The read of `/proc/kmsg` ignored `O_NONBLOCK`: a reader that had
+  taken every record went on waiting for the next one, for ever. The
+  reference's `kmsg_read` returns EAGAIN to it when nothing is unread;
+  so does the read now.
+- No signal could end the read: the sleep it waits in returns at once
+  when a signal is pending, and the loop that calls it went on
+  waiting, so the reader spun in the kernel and could not be killed.
+  A pending signal ends the read with the restart sentinel, as the
+  reference's interruptible wait does.
+- LTP `proc01` reads every file under /proc without blocking and never
+  left that read: the scan parked it as POISON and the boot it ran in
+  was lost, in every scan until r26. It runs in 0.3 s now and reports
+  its own errors (FAIL). The scan r27: PASS 1103 against 1102.
+
 ### 2026-12-14: a failed fork copy releases its tree, a file hole reads zeros, riscv64 inherits the swap entry
 
 Seven commits, `1a0a037da` to `6983f56d7`, from the tests of the LTP

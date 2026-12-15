@@ -6271,3 +6271,59 @@ back every 4 KiB block synchronously (the slow part of every `mke2fs`
 in the list; not measured yet); the `ext4` instance registry has 8
 slots and refuses the ninth; the other entries that are not present
 are still not inherited; there is no swap cache; `VmSwap` reports 0.
+
+## /proc/kmsg round (2026-12-14): a reader that could not be stopped
+## (ltp-fixes lane)
+
+Evidence: LTP `proc01` read the file without blocking, as it reads
+every file under /proc, and the boot it ran in produced no line for
+240 s; the scan parked it as POISON and sent SIGTERM and SIGKILL that
+nothing answered. Two samples with gdb: 2 s after the SIGTERM the
+reader was back at the ring lock, and 20 s before that it slept its
+10 ms interval with the ring lock free. A probe in user space on the
+kernel before, each case alone in a boot: a reader that must not wait
+got no answer in 70 s, and a reader waiting in the read got no answer
+in 70 s after a SIGTERM, the scan's SIGTERM and its SIGKILL. On the
+kernel after: EAGAIN at once, and the reader dead of signal 15. With a
+handler and no SA_RESTART the read returns EINTR; with SA_RESTART it
+starts again and SIGKILL ends it. Report:
+`docs/test/2026-12-14-kmsg-read.md`.
+
+What is fixed, the commits `d21f60164` and `d8c7086c8`:
+
+1. **A reader that must not wait does not wait.** The read answers
+   EAGAIN when nothing is unread, as the reference's `kmsg_read` does.
+2. **A signal ends the read.** The sleep says what it ended on, and a
+   pending signal ends the read with the restart sentinel, as
+   `syslog_print` returns from `wait_event_interruptible`. Before, the
+   property "a process can be ended" did not hold for any reader of the
+   file: the signal was pending and the loop went on. That is a class
+   the taxonomy had no row for, a wait that ignores signals; rule 37
+   of the coding standards names it.
+
+The defect lived in safe code: a loop that did not look at the result
+of the sleep it calls, in a function that took its file and did not
+read the flag on it. Suite checks, group `kmsg read` (x86_64): a
+reader that must not wait gets EAGAIN, a reader that waits is released
+by a record, and one that is sent a signal ends with the restart
+sentinel; with either fix reverted its check fails, and with the
+second one reverted the suite stops there, as the boot did.
+
+Numbers: LTP r27 PASS 1103 against 1102, POISON 0 against 1, no
+kernel panic, 18 boots with one banner each. Tier 1 on the release
+kernel of the OH image, whose log reader waits in this read for the
+whole window: 24 of 26 rows in band (idle share 95.2, tick 99.5 and 100
+per second, context switches 3032 per second, free memory 1592 MB;
+null 70 ns, read 388 ns, write 69 ns); the two rows out of band are the
+syscall-rate row's ring overrun (38,860 records dropped) and the
+clock_gettime row (109 against 85.5 ± 17.1) that moved on main's own
+binary. pbench, two boards each, interleaved: every row within ± 20
+percent, the largest on the slow side + 2.9 percent (sleep of 1 ms).
+
+Open after the round: `proc01` now reports its own errors (two causes:
+`/proc/<pid>/mounts` is missing, and `lstat` of `/proc/self/fd/<n>`
+reports the target's type); `shmat1` loses a thread to SIGSEGV in two
+of three runs alone on main's kernel; the block driver hands the device
+a malformed chain under `dio_read` and the device completes nothing
+more in that boot (the 21 tests read as EXECFAIL since the first scan).
+

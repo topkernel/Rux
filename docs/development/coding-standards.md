@@ -1343,6 +1343,19 @@ Rules:
     and inserted later, two threads got the same gap and the second
     attach failed with ENOMEM. Suite test, group `shm attach pair`.
 
+37. A read that can wait has the two ways out that the reference's
+    `kmsg_read` and `syslog_print` have: a description opened without
+    blocking (`O_NONBLOCK`) gets EAGAIN when there is nothing to read,
+    and a pending signal ends the wait, with the restart sentinel (the
+    signal path restarts the read, or reports EINTR). A loop that sleeps
+    and looks again looks at what the sleep ended on; a sleep that
+    returns because a signal is pending is not an interval that is
+    over. Here the read of /proc/kmsg ignored the flag and went on
+    waiting past a pending signal: the reader spun in the kernel, no
+    signal reached it, and the boot it ran in stopped (LTP `proc01`,
+    every scan until r26; 2026-12-14, kernel/src/printk.rs
+    `proc_kmsg_read`, `kmsg_poll_sleep`). Suite test, group `kmsg read`.
+
 - [ ] Reference implementation consulted (diff cites the function)?
 - [ ] A name of an attribute that the reference acts on (a list of
       POSIX, a security label, a capability of a file): is it acted on
@@ -1486,6 +1499,15 @@ Rules:
       is placed, or to a detach: does a test map one object twice at
       adjacent addresses, detach one, and place mappings from several
       threads at once (suite test, group `shm attach pair`)?
+- [ ] A file whose read can wait: does a reader that must not wait get
+      EAGAIN, does a pending signal end the wait, and does a test send
+      the signal while a reader is in it (suite test, group `kmsg
+      read`; a probe in user space for the way out to user mode)?
+- [ ] A suite test that waits for a kernel thread it started: does the
+      runner wait with a bound and without a scheduler call of its own,
+      and is the test registered only where the wake of such a thread
+      completes before boot does (x86_64; the note at `wake_timer_state`
+      in `run_all_tests`)?
 
 ## 6. Error handling and panic discipline
 
