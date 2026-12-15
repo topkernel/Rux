@@ -408,6 +408,15 @@ fn nanosleep_impl(req: &Timespec, rem_ptr: *mut Timespec) -> i64 {
             if let Some(g) = wake.take() {
                 g.cancel();
             }
+            // The sleep record ends with the timer it names. The copy
+            // below may fault on the caller's page, and a fault that has
+            // to read the page or to reclaim sleeps: the scheduler's
+            // park check (schedule_mode) then finds a sleeper whose wake
+            // timer left the wheel without a fire and panics
+            // (NSLPARK-DEAD-TIMER; an OH boot of 2026-12-16, a fresh
+            // task interrupted in its first nanosleep). A sleep past
+            // this point is an ordinary one: nothing wakes it by timer.
+            drop(shadow);
             // Write remaining time to rem (if rem_ptr is provided).
             // A faulting rem write is EFAULT — Linux reports the copy
             // failure over the EINTR (LTP clock_nanosleep01's
