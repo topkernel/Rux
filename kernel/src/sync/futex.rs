@@ -2866,7 +2866,7 @@ pub(crate) mod test_support {
                         pw.next = next;
                     }
                     if next.is_none() {
-                        head.tail = prev;
+                        head.tail = Some(prev);
                     }
                 }
                 return;
@@ -2907,7 +2907,7 @@ pub(crate) mod test_support {
                         pw.next = next;
                     }
                     if next.is_none() {
-                        src.tail = prev;
+                        src.tail = Some(prev);
                     }
                 }
                 {
