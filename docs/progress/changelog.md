@@ -4,6 +4,64 @@ This document records important changes and fixes to the Rux kernel.
 
 ## [Unreleased]
 
+### 2026-12-15: one binder read handed out two transactions and a released reference stayed taken; the stock OH image reaches its lock screen in 43 boots of 48
+
+Six commits of the binder round, `984462e18` to `2c98f9184`, the
+compile fix of the binder unit test, and the twenty-five commits of
+the irqstack lane's branch that main did not have (`73db834cb` to
+`2c1a4c284`: the completion-wait and epoll edge-trigger round of
+2026-12-13 with its reproducers, the mount namespace fixes, the
+datagram sender, the zone's doubly linked free lists, `mmap` with
+`MAP_FIXED` and `mremap` with `MREMAP_FIXED` under one writer lock).
+
+- The node counts of the binder protocol follow the reference's
+  functions. Every `BC_ACQUIRE` raised the node, a weak reference
+  counted as a strong one, and the two DONE commands lowered the node
+  without reporting it: no node reached zero, a service kept every
+  stub it had handed out, and the data service of the image refused
+  each settings query at its limit (264 lines "resultSetCount is full"
+  in one minute of a normal boot). The references a transaction's
+  object takes in its receiver are given back when the receiver frees
+  the buffer, and a closing process gives back every reference it
+  holds.
+- The context manager's reference is handle 0 in every process.
+- A read of a binder thread ends with the transaction it copied. It
+  went on draining after an oneway transaction, so an oneway call and
+  the synchronous call queued behind it came out of one ioctl; the IPC
+  library of the image ran the second inside the first handler's next
+  synchronous call, on one thread, and the telephony state registry
+  was read-locked twice and write-locked once: three threads waited
+  for good.
+- Two trace events in the reference's shape, `binder_command` and
+  `binder_return`.
+- The acquire-order probe had tested nothing: its client freed the
+  reply's buffer before it held the handle's references, and every
+  one of its calls failed before the service, on the reference kernel
+  too. It takes its references first and its verdict counts the failed
+  calls.
+
+The stock image in series: 3 boots of 40 reach the lock screen on the
+kernel with the two reference-count fixes alone, 37 stay on the logo;
+with the read fixed as well 8 of 8 reach it; with all six 43 of 48 (38
+at 10.1 s), 3 go on to the home screen with no lock screen and 2 stay
+on the logo. No panic in the 48.
+
+Gate: x86_64 debug and release, riscv64 and aarch64 build; the minimal
+system boots at 2G, 4G and 8G; unit suites 3244 of 3244 on x86_64 and
+3359 of 3359 on riscv64; Tier 1 in band in all 24 rows in the third
+run; Tier 2 within ± 20 percent of main on every row but five pipe and
+socket rows, which read 45 to 211 percent higher because main's kernel
+read them with one CPU taken by its looping stack reaper (the same
+kernel of this round reads main's numbers with one busy process beside
+the probe); LTP over the full list PASS 1116 against 1097, no kernel
+panic. Main moved to `8d22142fc` (the `/proc/kmsg` round of another
+lane) while that gate ran; the branch was rebased onto it and the gate
+run again on the tip: unit suites 3247 of 3247 and 3359 of 3359, Tier 1
+in band in all 24 rows, LTP PASS 1119, and no test worse that did not
+fail alone as well. `scripts/perf-gate.sh` boots the image it is given
+for Tier 2 (it took the debug image beside a release kernel). Report:
+`docs/test/2026-12-15-binder-read-and-branch-landing.md`.
+
 ### 2026-12-14: a reader of /proc/kmsg that must not wait gets EAGAIN, and a signal ends a read that waits
 
 Two kernel commits, `d21f60164` and `d8c7086c8`, from LTP `proc01`, and
@@ -22,6 +80,7 @@ two that change its suite checks (`c64bfdc2e`, `f929fb29a`).
   left that read: the scan parked it as POISON and the boot it ran in
   was lost, in every scan until r26. It runs in 0.3 s now and reports
   its own errors (FAIL). The scan r27: PASS 1103 against 1102.
+
 
 ### 2026-12-14: a failed fork copy releases its tree, a file hole reads zeros, riscv64 inherits the swap entry
 

@@ -1375,6 +1375,29 @@ Rules:
     `get_unmapped_area` and `mmap_region`; chosen under a read hold
     and inserted later, two threads got the same gap and the second
     attach failed with ENOMEM. Suite test, group `shm attach pair`.
+37. The node counts of the binder protocol follow the reference's
+    functions and nothing else, and one blocking read of its command
+    stream delivers one transaction. A node's count of a kind moves
+    only when a reference's own count goes 0 to 1
+    (`binder_inc_ref_for_node`); a weak reference never raises the
+    strong count; a reference whose last count goes is removed and
+    lowers the node's weak side (`binder_cleanup_ref_olocked`,
+    `binder_dec_node_nilocked`); whoever gives up a buffer releases the
+    references of the objects it carried (`binder_free_buf`, the
+    refless branch of the read's `BINDER_WORK_NODE`), and a closing
+    process does the same for every reference it holds, one by one
+    (`binder_deferred_release`). And `binder_thread_read` ends with the
+    transaction it copied: the IPC library of the stock OH image runs
+    the commands left in its input buffer before it waits for a reply,
+    so a second transaction out of the same read ran inside the first
+    handler's next synchronous call, on that thread (the telephony
+    state registry read-locked twice and write-locked once: three
+    threads waiting for good, 37 boots of 40 on the logo). Here every
+    acquire raised the node, a weak reference counted as a strong one,
+    the two DONE commands lowered the node without reporting it, no
+    node reached zero, and a read went on draining after an oneway
+    transaction (2026-12-15, ipc/binder.rs). `scripts/test/binderrefs_boot.py`
+    and `scripts/test/binderoneread_boot.py` are the reproducers.
 
 37. A read that can wait has the two ways out that the reference's
     `kmsg_read` and `syslog_print` have: a description opened without
@@ -1744,6 +1767,23 @@ Rules:
    the pass's own reference gives, and the pass takes the object for
    unused: the dentry reclaim test's probe did so and passed only
    while the park buffer happened to be full (2026-12-12).
+13. A probe's verdict counts the operations that reached their target.
+   The acquire-order probe passed on every kernel, the reference's
+   included, while every round of its client failed before the service:
+   the client freed the reply's buffer before it held the handle's
+   references, and the reference logs "got transaction to invalid
+   handle" for each of those rounds (2026-12-15,
+   `scripts/test/binder_acquire_order_boot.py`). The service counts
+   what it receives, the verdict fails on any count but the rounds
+   times the cases, and the client's exit status is part of the
+   verdict.
+
+Review for:
+- [ ] The reproducer of the failure class exists and runs on the
+      kernel after the fix?
+- [ ] A probe that drives a service: does its verdict count the calls
+      the service received, and was the probe run on the reference
+      kernel with its log read?
 - [ ] A test that drives a pass: does it hold a reference the pass
       does not?
 - [ ] Tests in kernel/src/tests/? Gate green?
@@ -1912,6 +1952,23 @@ Rules:
     process in D state on `folio_wait_bit_common`, reading its own
     files); judged by wall time they looked like guests frozen at
     0.42 s until a key was pressed (2026-12-13).
+13. Two pbench boards are compared when their null-call and
+    `clock_gettime` rows are equal, and a board is never its own
+    verdict. With other machines on the host every row of a board
+    moves together, by 20 to 60 percent: two kernels that differ by
+    26 lines in `net/netlink.rs` read 0.090 and 0.150 µs for the
+    pinned process ping-pong, and the null call 0.050 and 0.070 on the
+    same two boards (2026-12-15). The bisect between two kernels whose
+    boards are read one at a time names the board that ran under
+    load. And a row whose two tasks can land on two CPUs depends on
+    where they landed: with one other process busy on a two-CPU guest
+    the pipe ping-pong reads 0.200 µs and with both CPUs free 0.301,
+    on the same kernel.
+
+Review for:
+- [ ] Any new waiter/pkill with a self-matching pattern?
+- [ ] Boards compared: null-call and clock_gettime rows equal on both
+      sides, more than one board each, in one time window?
 - [ ] Any host scratch left to accumulate in /tmp?
 - [ ] Background chains with cd-leak forms?
 - [ ] Commit messages with markup written inline instead of -F?

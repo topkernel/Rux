@@ -6550,3 +6550,115 @@ and one goes to the home screen without a lock screen.
   readers stalled together for 0.5 s), no reproducer yet.
 - The gain of the lock-free empty check over taking the lock has not
   been measured on this rig.
+## Binder read round (2026-12-15): the stock OH image stayed on its logo
+## because one read handed out two transactions, and a released
+## reference stayed taken (irqstack lane)
+
+Evidence: the probes below on the host kernel (7.0.0, `binder_linux`)
+and on the kernels before and after each fix; the stock OH image in
+series on the console flow, judged by the screen; a boot traced from
+its first tick through the two trace events of this round.
+
+1. **A released reference stayed taken** (`984462e18`, `92bd6215e`,
+   `df52d8045`). The node counts did not follow the reference: every
+   `BC_ACQUIRE` raised the node's count, a weak reference counted as a
+   strong one, `BC_RELEASE` and `BC_DECREFS` lowered the node without
+   reporting it, `BC_FREE_BUFFER` freed the block and nothing else, a
+   closing process lowered nothing on the nodes of the references it
+   held, and the context manager's reference did not get handle 0. No
+   node reached zero, so no owner ever read `BR_RELEASE` or
+   `BR_DECREFS`, and a service kept every stub it had handed out for
+   the rest of the boot. On the image the data service allows one
+   result set per `ISharedResultSet` stub (32 in all) and refused each
+   settings query at the limit: 264 lines "resultSetCount is full" in
+   one minute of a normal boot. The three functions of the reference
+   keep the counts now (`binder_inc_ref_for_node`,
+   `binder_cleanup_ref_olocked`, `binder_dec_node_nilocked`), each
+   block counts the objects whose references it holds, and whoever
+   gives a block up releases them. Probe `test/binderrefs.c`
+   (`scripts/test/binderrefs_boot.py`), 20 objects of each kind:
+
+   | kernel | strong released | weak released | spurious `BR_ACQUIRE` | objects kept to a client's exit | the four handle commands on handle 0 |
+   |---|---|---|---|---|---|
+   | host | 20 of 20 | 20 of 20 | 0 | 16 of 16 | pass |
+   | before | 0 of 20 | 0 of 20 | 20 | 0 of 16 | 3 of 3 boots refused |
+   | after | 20 of 20 (8 of 8 runs) | 20 of 20 (8 of 8 runs) | 0 | 16 of 16 (5 of 5 runs) | 3 of 3 boots pass |
+
+2. **One read handed a thread two transactions** (`3003d2f43`). The
+   read went on draining after an oneway transaction, so an oneway call
+   and the synchronous call queued behind it came out of one ioctl.
+   The IPC library of the image runs the commands left in its input
+   buffer before it waits for a reply, so the second transaction ran
+   inside the first handler's next synchronous call, on that thread.
+   The telephony state registry takes its shared mutex read-locked in
+   `UpdateSignalInfo` and publishes from there; the nested
+   `UpdateNetworkState` asks for the write lock, a second IPC thread
+   holds the other read lock, and the three wait for good. The read
+   ends after the copy for every kind of transaction, as
+   `binder_thread_read` does. Probe `test/binderoneread.c`
+   (`scripts/test/binderoneread_boot.py`): host 7 reads with 1
+   transaction each; before 5 reads, one carrying 2; after 7 with 1.
+3. **The acquire-order probe had tested nothing** (`2c98f9184`). Its
+   client freed the buffer of the reply before it took its own
+   references; that buffer holds the handle's first strong reference,
+   so every call of the client failed before the service, on the host
+   kernel as well (its log: "got transaction to invalid handle"), and
+   the verdict did not count them. The client takes its references
+   first now and its exit status is part of the verdict: 3 of 3 cases
+   with acquire before completion, 750 rounds without a failed call.
+
+Taxonomy: both defects are in safe code (`ipc/binder.rs` has six
+`unsafe` uses, none in these functions): a count that was not the
+reference's, and a loop exit that was missing. Nothing was corrupted.
+One service leaked its objects and another deadlocked, and the image
+did not reach its lock screen.
+
+**The stock image in series.** Kernel with fixes 1 alone (`91fbea56e`
+on the lane's branch, 40 boots): 3 reach the lock screen, 37 stay on
+the logo. With fix 2 as well (`af86100dc`, 8 boots): 8 reach it, at
+10.1 s. With all six (`3003d2f43`, 48 boots in five series): 43 reach
+the lock screen (38 at 10.1 s, 2 at 10.0 s, 2 at 12.1 s, one at 8.0 s),
+3 go on to the home screen with no lock screen, 2 stay at the logo. No
+panic, no lockup line and no late timer in the 48.
+
+**Performance.** Tier 1 of the gate, release image, third run: 24 of
+24 rows in band (the first two put one row out each, under other
+machines of the host: census TERM 3 against 7 ± 2, fork 0.10 against
+0.07 ± 0.01 per second, write 99 ns against 68.5 ± 13.7). Tier 2
+against main, release images, two CPUs, three boards each in one
+window: every row within ± 20 percent or better, and five pipe and
+socket rows 45 to 211 percent higher. Those five are not a slower send
+path. A bisect ends at `fd9779a5d` (the stack reaper sleeps), which
+touches no send path; and the same kernel of this round reads main's
+numbers when one process is busy beside the probe (two CPUs, three
+boards each, all six with the null call at 0.050 µs):
+
+| this round's kernel | pipe ping-pong | datagram sendto | stream write | stream sendto |
+|---|---|---|---|---|
+| a busy process | 0.200, 0.190, 0.200 | 0.210, 0.220, 0.220 | 0.220, 0.220, 0.220 | 0.220, 0.220, 0.220 |
+| nothing beside it | 0.301, 0.300, 0.301 | 0.661, 0.661, 0.691 | 0.391, 0.331, 0.350 | 0.351, 0.391, 0.361 |
+
+Main's kernel reads 0.210, 0.220, 0.220 and 0.240 for the four rows:
+its reaper loops while threads exit, which is one CPU taken. On one
+CPU fork + exec takes 10000 µs on main's kernel and 81 on this one.
+
+**The measurement has a cause of its own, again.** A pbench board
+moves as a whole with the host's load: two kernels that differ by 26
+lines in `net/netlink.rs` read 0.090 and 0.150 µs for the pinned
+process ping-pong, with the null call at 0.050 and 0.070 on the same
+boards. A bisect on one-CPU boards named that commit. From here on two
+boards are compared when their null-call and `clock_gettime` rows are
+equal.
+
+**Open after this round.**
+
+- Boots that are not normal: 5 of 48 (3 at the home screen with no
+  lock screen, 2 at the logo). One of the two is followed to a service
+  object sent with the cookie of a destroyed one that had lived at the
+  same address: the binder node outlived its object.
+- The anchors of the gate's five pipe and socket rows were read with
+  one CPU taken; they are to be set again on release boards.
+- The throughput of binder transactions is not measured by any stock
+  tool.
+- A write to `/dev/null` takes 330 to 450 ms once in 20,000 on an idle
+  guest, on every tree measured.
