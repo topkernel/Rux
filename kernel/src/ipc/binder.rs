@@ -7051,15 +7051,35 @@ fn translate_object_locked(
             // registration to sibling A's live node (and route
             // B's incoming transactions into A, the cross-child
             // black hole), or to a dead predecessor's node.
+            // A matching node is taken as it is (the reference's
+            // binder_init_node_ilocked): a node is never taken for an
+            // object it was not created for. A stale node is gone by then
+            // in a well-behaved owner (remove_node); one that is still
+            // here with the owner told of nothing and nothing holding it
+            // goes now, as after the reference's binder_put_node.
             let node = {
                 let sp = pm(world, sender);
-                match sp
+                let existing = sp
                     .im(world)
                     .nodes
                     .iter()
                     .find(|n| n.ptr == ptr && n.reg_tgid == reg_tgid)
-                    .cloned()
-                {
+                    .cloned();
+                if let Some(n) = &existing {
+                    if n.cookie != obj.cookie {
+                        // HOTPATH-PRINT: protocol-error path only (malformed/failing transaction), not the happy path
+                        crate::pr_info!(
+                            "binder: pid {} sending node {:#x} with another cookie: {:#x} != {:#x}",
+                            sender.pid,
+                            ptr,
+                            obj.cookie,
+                            n.cookie
+                        );
+                        node_dec(world, n, false, true);
+                        return false;
+                    }
+                }
+                match existing {
                     Some(n) => n,
                     None => {
                         let n = Arc::new(BinderNode::new(

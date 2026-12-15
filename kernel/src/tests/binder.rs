@@ -369,6 +369,50 @@ fn test_unreported_node_goes_at_decrement() {
     crate::test_assert_eq!(fix.node_cookie(PTR), PTR + 7, "binder_unreported_next_object_new_node");
 }
 
+/// An object whose pointer names an existing node with another cookie is
+/// refused (binder_translate_binder's "cookie mismatch"): a node is never
+/// taken for an object it was not created for. A node whose release the
+/// owner has not read yet is such a node; the object it was made for goes
+/// on being sent through it.
+fn test_object_with_another_cookie_is_refused() {
+    let fix = test_support::fixture();
+    const PTR: u64 = 0x6666_0000;
+    let (holder, later) = (fix.other(0), fix.other(1));
+
+    fix.translate(fix.sender(), PTR, holder, true);
+    fix.drain_thread();
+    crate::test_assert_eq!(fix.report(PTR), (true, true, false, false), "binder_mismatch_acquire_reported");
+    fix.done(PTR, false);
+    fix.done(PTR, true);
+
+    // The holder lets go; the owner has not read the release.
+    crate::test_assert!(test_support::bump_ref(holder, PTR, true, false), "binder_mismatch_release");
+    crate::test_assert_eq!(fix.node_state(PTR), (true, true, 0), "binder_mismatch_node_waits");
+
+    crate::test_assert!(
+        !fix.translate_cookie(fix.sender(), PTR, PTR + 2, later, true),
+        "binder_other_cookie_refused"
+    );
+    crate::test_assert_eq!(test_support::ref_counts(later, PTR), (0, 0), "binder_other_cookie_takes_nothing");
+    crate::test_assert!(
+        fix.translate_cookie(fix.sender(), PTR, PTR + 1, later, true),
+        "binder_same_cookie_sent"
+    );
+    crate::test_assert_eq!(test_support::ref_counts(later, PTR), (1, 0), "binder_same_cookie_ref");
+
+    // The owner reads the release once the last reference is gone; from
+    // then on the object with the other cookie has a node of its own.
+    crate::test_assert_eq!(fix.report(PTR), (false, false, false, false), "binder_mismatch_no_release_yet");
+    crate::test_assert!(test_support::bump_ref(later, PTR, true, false), "binder_mismatch_last_release");
+    crate::test_assert_eq!(fix.report(PTR), (false, false, true, true), "binder_mismatch_release_reported");
+    crate::test_assert_eq!(fix.node_state(PTR), (false, false, -1), "binder_mismatch_node_left");
+    crate::test_assert!(
+        fix.translate_cookie(fix.sender(), PTR, PTR + 2, later, true),
+        "binder_other_cookie_new_node_sent"
+    );
+    crate::test_assert_eq!(fix.node_cookie(PTR), PTR + 2, "binder_other_cookie_new_node");
+}
+
 pub fn test_binder() {
     crate::tests::test_group_start("binder");
     test_alloc_recycle();
@@ -379,4 +423,5 @@ pub fn test_binder() {
     test_node_work_for_passed_handle();
     test_node_goes_with_last_reference();
     test_unreported_node_goes_at_decrement();
+    test_object_with_another_cookie_is_refused();
 }
