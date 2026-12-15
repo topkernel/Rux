@@ -814,6 +814,7 @@ pub fn run_all_tests() {
     test_group_start("futex");
     futex_test::test_futex();
     futex_test::test_futex_wake_op_decode();
+    futex_test::test_futex_unqueue();
 
     // ===== 6. Scheduler =====
     test_group_start("smp");

@@ -189,3 +189,82 @@ pub fn test_futex_wake_op_decode() {
     let enc = (0u32 << 28) | (5u32 << 24);
     test_assert!(futex_wake_op_decode(enc).is_ok(), "cmp GT valid");
 }
+
+/// The waiter's queued-state decision (sync/futex.rs remove_waiter),
+/// reference kernel/futex/core.c futex_unqueue: decided under the bucket
+/// lock. A waiter that a waker took reports Woken, which ends the wait
+/// with success whatever else is pending for the task; a waiter still in
+/// its chain reports Removed; a slot that is not the caller's reports
+/// Gone. The window this closes: the waiter read `woken` without the
+/// bucket lock, a waker took it before the unlink, and the wait was then
+/// classified by a pending signal (EINTR) or by nothing (back to sleep)
+/// although the waker had counted the wake (LTP pidns31: a checkpoint
+/// wait interrupted by SIGUSR1, then a 10 s timeout).
+pub fn test_futex_unqueue() {
+    test_group_start("futex_unqueue");
+    use crate::sync::futex::test_support as ts;
+    use crate::sync::futex::Unqueued;
+
+    let bucket = 509;
+
+    // Test 1: still queued. Its own task takes it out; the slot is freed
+    // and the chain no longer links it.
+    let s = ts::queue_waiter(bucket);
+    test_assert!(ts::chain_has(bucket, s), "queued waiter is in the chain");
+    test_assert_eq!(ts::unqueue(bucket, s), Unqueued::Removed, "a queued waiter is Removed");
+    test_assert!(!ts::slot_live(s), "Removed frees the slot");
+    test_assert!(!ts::chain_has(bucket, s), "Removed unlinks the waiter");
+
+    // Test 2: a waker took it (the window of LTP pidns31). The unlink
+    // reports Woken, not a miss: the wait succeeded. The slot is freed.
+    let s = ts::queue_waiter(bucket);
+    ts::waker_takes(bucket, s);
+    test_assert!(!ts::chain_has(bucket, s), "the waker unlinked the waiter");
+    test_assert!(ts::slot_live(s), "the waker leaves the slot to its owner");
+    test_assert_eq!(ts::unqueue(bucket, s), Unqueued::Woken, "a waiter the waker took is Woken");
+    test_assert!(!ts::slot_live(s), "Woken frees the slot");
+
+    // Test 3: the waker took the head of two; the second is untouched.
+    let a = ts::queue_waiter(bucket);
+    let b = ts::queue_waiter(bucket);
+    ts::waker_takes(bucket, a);
+    test_assert_eq!(ts::chain_head(bucket), (Some(b), None), "the chain is the second waiter alone");
+    test_assert_eq!(ts::unqueue(bucket, a), Unqueued::Woken, "the taken head is Woken");
+    test_assert!(ts::chain_has(bucket, b), "the second waiter stays queued");
+    test_assert_eq!(ts::unqueue(bucket, b), Unqueued::Removed, "the second waiter is Removed");
+    test_assert_eq!(ts::chain_head(bucket), (None, None), "the chain is empty");
+
+    // Test 4: the waker took the middle of three; the links close over it.
+    let a = ts::queue_waiter(bucket);
+    let b = ts::queue_waiter(bucket);
+    let c = ts::queue_waiter(bucket);
+    ts::waker_takes(bucket, b);
+    test_assert_eq!(ts::chain_head(bucket), (Some(a), Some(c)), "the chain closes over the taken waiter");
+    test_assert_eq!(ts::unqueue(bucket, b), Unqueued::Woken, "the taken middle is Woken");
+    test_assert_eq!(ts::chain_head(bucket), (Some(a), Some(c)), "the two others keep their links");
+    test_assert_eq!(ts::unqueue(bucket, a), Unqueued::Removed, "first of the rest is Removed");
+    test_assert_eq!(ts::chain_head(bucket), (Some(c), None), "the last one is the head");
+    test_assert_eq!(ts::unqueue(bucket, c), Unqueued::Removed, "the last one is Removed");
+
+    // Test 5: a slot that was freed reports Gone; nothing is touched.
+    test_assert_eq!(ts::unqueue(bucket, a), Unqueued::Gone, "a freed slot is Gone");
+
+    // Test 6: the bucket the caller names is stale (a requeue moved the
+    // waiter): the decision follows the waiter's own bucket.
+    let from = 509;
+    let to = 111;
+    let s = ts::queue_waiter(from);
+    ts::requeue_moves(from, to, s);
+    test_assert!(!ts::chain_has(from, s), "the requeue unlinked the waiter from its first chain");
+    test_assert!(ts::chain_has(to, s), "the requeue linked the waiter into the second chain");
+    test_assert_eq!(ts::unqueue(from, s), Unqueued::Removed, "a moved waiter is Removed through its stale bucket");
+    test_assert!(!ts::chain_has(to, s), "the moved waiter is out of the second chain");
+    test_assert!(!ts::slot_live(s), "the moved waiter's slot is freed");
+
+    // Test 7: a moved waiter that a waker then took is Woken.
+    let s = ts::queue_waiter(from);
+    ts::requeue_moves(from, to, s);
+    ts::waker_takes(to, s);
+    test_assert_eq!(ts::unqueue(from, s), Unqueued::Woken, "a moved, taken waiter is Woken");
+    test_assert!(!ts::slot_live(s), "its slot is freed");
+}

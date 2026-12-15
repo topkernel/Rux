@@ -1508,7 +1508,12 @@ pub fn futex_wait_timeout(uaddr: usize, flags: u32, val: u32, bitset: u32, deadl
         // FOREVER — nothing else wakes an un-signaled futex, so the timed
         // wait degenerated into an untimed hang. Unlink and fail instead.
         if deadline.is_some() && wake == Some(0) {
-            remove_waiter(bucket_idx, waiter_idx);
+            match remove_waiter(bucket_idx, waiter_idx, current) {
+                // A waker took the waiter before the timer was armed: its
+                // wake counts (we never slept for it).
+                Unqueued::Woken => return 0,
+                _ => {}
+            }
             return -ENOMEM as i64;
         }
         crate::sched::schedule();
@@ -1520,82 +1525,97 @@ pub fn futex_wait_timeout(uaddr: usize, flags: u32, val: u32, bitset: u32, deadl
         #[cfg(feature = "dfx-futex-trace")]
         ftx_trace(b"WAIT-RET", uaddr, val as u64, 0);
 
-        // The waiter's bucket may have changed while we slept (FUTEX_REQUEUE
-        // moved us to uaddr2's bucket). Re-read it from the slot so the
-        // removal below hits the right chain.
-        let live_bucket = {
+        // Ownership guard: only act on the slot if it still belongs to us
+        // (task pointer matches).
+        let (mine, was_woken) = {
             let slot = WAITER_POOL[waiter_idx].lock_irqsave();
-            slot.as_ref().map(|w| w.bucket).unwrap_or(bucket_idx)
+            match *slot {
+                Some(ref w) => (w.task == current, w.woken),
+                None => (false, false),
+            }
         };
-
-        // Check for signal interruption (EINTR). Ownership guard: only act on
-        // the slot if it still belongs to us (task pointer matches).
-        {
-            let slot = WAITER_POOL[waiter_idx].lock_irqsave();
-            let mine = slot.as_ref().map(|w| w.task == current).unwrap_or(false);
-            drop(slot);
-            if !mine {
-                // Slot was recycled underneath us (should not happen now that
-                // the waker never frees slots, but stay defensive).
-                return 0;
-            }
-            if crate::signal::signal_pending() {
-                let woken = {
-                    let slot = WAITER_POOL[waiter_idx].lock_irqsave();
-                    slot.as_ref().map(|w| w.woken).unwrap_or(false)
-                };
-                if !woken {
-                    remove_waiter(live_bucket, waiter_idx);
-                    return -crate::errno::constants::EINTR as i64;
-                }
-            }
-        }
-
-        // After waking up, check if we were explicitly woken. The waiter owns
-        // its slot: unlink paths that did not wake us leave it in the chain
-        // (remove), the waker unlinked it already (just free the slot).
-        let mut was_spurious = false;
-        {
-            let mut slot = WAITER_POOL[waiter_idx].lock_irqsave();
-            let mine = slot.as_ref().map(|w| w.task == current).unwrap_or(false);
-            if mine {
-                let was_woken = slot.as_ref().map(|w| w.woken).unwrap_or(false);
-                if !was_woken {
-                    // Not explicitly woken (spurious wakeup or the timeout
-                    // timer): still in the chain.
-                    drop(slot);
-                    remove_waiter(live_bucket, waiter_idx);
-                    // Timeout semantics (review 2R.9): if we were not woken and
-                    // the deadline has passed, this is a genuine ETIMEDOUT —
-                    // returning success here broke every timed waiter.
-                    // 63rd: absolute monotonic-ns deadlines.
-                    if let Some(dl) = deadline {
-                        if crate::drivers::timer::monotonic_ns_since_boot() >= dl {
-                            return -ETIMEDOUT as i64;
-                        }
-                    }
-                    // Spurious: loop — re-check the value and sleep again.
-                    was_spurious = true;
-                } else {
-                    // Woken: the waker unlinked us from the chain and left the
-                    // slot for us to free.
-                    *slot = None;
-                    // sc58: occupancy counter (paired with alloc_waiter).
-                    FUX_POOL_USED.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
-                    // Residency flag (see Task::futex_wait_enqueued): the
-                    // waker's unlink left the flag set for us to clear here.
-                    crate::sched::edges::task_shared(current).futex_wait_enqueued.store(false, core::sync::atomic::Ordering::Release);
-                }
-            }
-        }
-        if !was_spurious {
+        if !mine {
+            // Slot was recycled underneath us (should not happen now that
+            // the waker never frees slots, but stay defensive).
             return 0;
         }
-        // else: continue the loop (Linux futex_wait re-sleeps).
+        if was_woken {
+            // Woken: the waker unlinked us from the chain and left the
+            // slot for us to free. The common path takes no bucket lock
+            // (reference futex_unqueue: `q->lock_ptr == NULL`).
+            {
+                let mut slot = WAITER_POOL[waiter_idx].lock_irqsave();
+                *slot = None;
+            }
+            release_waiter_slot(current);
+            return 0;
+        }
+
+        // Not marked woken when we looked: take ourselves out. What the
+        // wait ended with is decided there, under the bucket lock (see
+        // remove_waiter). Reference parity (kernel/futex/waitwake.c
+        // futex_wait, after futex_wait_queue): "If we were woken (and
+        // unqueued), we succeeded, whatever" else is pending for the
+        // task. A waker that took the waiter between the look above and
+        // the lock has consumed a wake and counted it (FUTEX_WAKE
+        // returned 1); classifying that wake by a pending signal (EINTR)
+        // or by nothing (back to sleep) lost it, since no second wake
+        // comes: LTP pidns31's checkpoint wait was interrupted by
+        // SIGUSR1, the child's FUTEX_WAKE landed in that window, and the
+        // parent slept on to its 10 s timeout.
+        match remove_waiter(bucket_idx, waiter_idx, current) {
+            Unqueued::Removed => {}
+            // Taken by a waker: success, whatever else is pending.
+            Unqueued::Woken | Unqueued::Gone => return 0,
+        }
+
+        // We took ourselves out (the slot is freed): the timer, then a
+        // signal, then a spurious wake, in the reference's order.
+        //
+        // Timeout semantics (review 2R.9): if we were not woken and the
+        // deadline has passed, this is a genuine ETIMEDOUT — returning
+        // success here broke every timed waiter.
+        // 63rd: absolute monotonic-ns deadlines.
+        if let Some(dl) = deadline {
+            if crate::drivers::timer::monotonic_ns_since_boot() >= dl {
+                return -ETIMEDOUT as i64;
+            }
+        }
+        if !crate::signal::signal_pending() {
+            // Spurious: loop — re-check the value and sleep again.
+            continue;
+        }
+        return -crate::errno::constants::EINTR as i64;
     }
 }
 
-/// Remove waiter from hash chain.
+/// Bookkeeping of a waiter slot freed by its own task (the woken path):
+/// the occupancy counter and the residency flag the waker's unlink left
+/// for the owner (see Task::futex_wait_enqueued).
+fn release_waiter_slot(task: *mut Task) {
+    // sc58: occupancy counter (paired with alloc_waiter).
+    FUX_POOL_USED.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
+    // INV-SCE-2: called for the running task on its own wait path.
+    crate::sched::edges::task_shared(task).futex_wait_enqueued.store(false, core::sync::atomic::Ordering::Release);
+}
+
+/// What the waiter's unlink found, decided under the bucket lock.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Unqueued {
+    /// The waiter was still queued and this call took it out: the wait
+    /// was ended by something else (a signal, the timer, a spurious
+    /// wake). The slot is freed.
+    Removed,
+    /// A waker had taken the waiter: the wait succeeded. The slot is
+    /// freed here too (the waker leaves it to the owner).
+    Woken,
+    /// The slot holds nothing of the caller's (freed or recycled
+    /// underneath it).
+    Gone,
+}
+
+/// Take the waiter `target_idx`, owned by `owner`, out of its hash chain
+/// and say which of the three ways it went (see [`Unqueued`]).
 ///
 /// Reference parity (kernel/futex/core.c futex_unqueue): the caller read
 /// `w.bucket` WITHOUT any bucket lock, and FUTEX_REQUEUE can relink a
@@ -1613,21 +1633,30 @@ pub fn futex_wait_timeout(uaddr: usize, flags: u32, val: u32, bitset: u32, deadl
 /// then ate later FUTEX_WAKEs on the requeue target (the missed-wakeup
 /// shape the FFRT mutex-word park census flagged): the wake's budget was
 /// consumed unlinking a ghost whose task was long gone.
-fn remove_waiter(bucket_idx: usize, target_idx: usize) {
+///
+/// The decision of what a wake was belongs here, under the bucket lock
+/// (the reference's `futex_unqueue` returns 0 for a waiter the waker
+/// already removed). A waiter missing from the chain it names was taken
+/// by a waker: every waker sets `woken` and unlinks under the bucket
+/// lock, before it wakes the task. That waiter's wake was counted by the
+/// waker, so the waiter's wait succeeded; reading `woken` without the
+/// lock and unlinking afterwards had a window between the two in which
+/// the waiter was taken, and the wait was then classified by what else
+/// was pending. The orphaned slot was never freed in that window either.
+fn remove_waiter(bucket_idx: usize, target_idx: usize, owner: *mut Task) -> Unqueued {
     let mut b = bucket_idx;
     loop {
         let mut head = HASH_HEADS[b].lock_irqsave();
 
         // Revalidate under the bucket lock (futex_unqueue's lock_ptr
         // recheck-retry). Slot lock serializes against requeue's relink
-        // writes to the same fields.
+        // writes to the same fields. A slot that is not the caller's has
+        // nothing to remove (reference: q->lock_ptr == NULL case).
         let live = {
             let slot = WAITER_POOL[target_idx].lock_irqsave();
             match *slot {
-                Some(ref w) if !w.task.is_null() => w.bucket,
-                // Slot already freed or recycled underneath us: nothing
-                // to remove (reference: q->lock_ptr == NULL case).
-                _ => return,
+                Some(ref w) if w.task == owner => w.bucket,
+                _ => return Unqueued::Gone,
             }
         };
         if live != b {
@@ -1655,7 +1684,7 @@ fn remove_waiter(bucket_idx: usize, target_idx: usize) {
                 head.tail = None;
             }
             free_waiter(target_idx);
-            return;
+            return Unqueued::Removed;
         }
 
         let mut current_idx = head.head;
@@ -1694,18 +1723,34 @@ fn remove_waiter(bucket_idx: usize, target_idx: usize) {
 
             current_idx = next;
         }
-        if !found {
-            // Unreachable while the invariants hold (we held the bucket
-            // the waiter itself says it is linked into): surface it
-            // rather than silently leaking the slot, but do not spin.
-            // HOTPATH-PRINT: hunt-era diagnostic on a rare adjudication path (wedge/freeze class).
-            crate::pr_warn!(
-                "futex-remove-miss: slot {} bucket {} not in chain",
-                target_idx,
-                b
-            );
+        if found {
+            return Unqueued::Removed;
         }
-        return;
+        // Not in the chain it names, with the lock held: a waker took it.
+        // `woken` is stable under this lock (the wakers set it under the
+        // bucket lock, before the unlink and the wake).
+        let taken = {
+            let slot = WAITER_POOL[target_idx].lock_irqsave();
+            slot.as_ref().map(|w| w.woken).unwrap_or(false)
+        };
+        if taken {
+            free_waiter(target_idx);
+            // Residency flag: the waker's unlink left it set for the owner.
+            crate::sched::edges::task_shared(owner).futex_wait_enqueued.store(false, core::sync::atomic::Ordering::Release);
+            return Unqueued::Woken;
+        }
+        // Unreachable while the invariants hold (we held the bucket
+        // the waiter itself says it is linked into): surface it, free the
+        // orphan (nothing links to it) and report a wait that no waker
+        // ended. Do not spin.
+        // HOTPATH-PRINT: hunt-era diagnostic on a rare adjudication path (wedge/freeze class).
+        crate::pr_warn!(
+            "futex-remove-miss: slot {} bucket {} not in chain",
+            target_idx,
+            b
+        );
+        free_waiter(target_idx);
+        return Unqueued::Removed;
     }
 }
 
@@ -2732,4 +2777,213 @@ pub fn read_cstr_via_task(task: *const Task, va: usize, max: usize) -> alloc::st
         }
     }
     s
+}
+
+// Unit-test seam (kernel/src/tests/futex_test.rs): the steps of the
+// waiter's queued-state decision, each the same steps the wait, wake and
+// requeue paths run, without opening the module's private state.
+
+#[cfg(feature = "unit-test")]
+pub(crate) mod test_support {
+    //! The waiter's queued-state decision (kernel/src/tests/futex_test.rs):
+    //! link a waiter of the running task into a chain, let a waker take
+    //! it or a requeue move it, and read what the unlink step decides.
+
+    use super::*;
+
+    /// The wait path's insertion: a waiter of the running task at the
+    /// tail of `bucket`'s chain. Returns its slot.
+    pub fn queue_waiter(bucket: usize) -> usize {
+        let owner = match crate::sched::current() {
+            Some(t) => t as *mut Task,
+            None => panic!("futex test_support: no current task"),
+        };
+        let idx = match alloc_waiter() {
+            Some(i) => i,
+            None => panic!("futex test_support: waiter pool full"),
+        };
+        {
+            let mut slot = WAITER_POOL[idx].lock_irqsave();
+            let w = match *slot {
+                Some(ref mut w) => w,
+                None => unreachable!("alloc_waiter reserved the slot"),
+            };
+            w.key = FutexKey::new(0, 0, 0);
+            w.task = owner;
+            w.bitset = FUTEX_BITSET_MATCH_ANY;
+            w.woken = false;
+            w.park_j = 0;
+            w.bucket = bucket;
+            w.next = None;
+        }
+        let mut head = HASH_HEADS[bucket].lock_irqsave();
+        match head.tail {
+            Some(t) => {
+                let mut tslot = WAITER_POOL[t].lock_nested(&head.proof());
+                if let Some(ref mut tw) = *tslot {
+                    tw.next = Some(idx);
+                }
+                head.tail = Some(idx);
+            }
+            None => {
+                head.head = Some(idx);
+                head.tail = Some(idx);
+            }
+        }
+        idx
+    }
+
+    /// What a waker does to a queued waiter under the bucket lock, minus
+    /// the wake of its task (futex_wake_in_mm): `woken` set, the waiter
+    /// unlinked, the slot left to its owner.
+    pub fn waker_takes(bucket: usize, slot: usize) {
+        let mut head = HASH_HEADS[bucket].lock_irqsave();
+        let mut prev_idx: Option<usize> = None;
+        let mut cur = head.head;
+        while let Some(idx) = cur {
+            let next = {
+                let slot_g = WAITER_POOL[idx].lock_nested(&head.proof());
+                match *slot_g {
+                    Some(ref w) => w.next,
+                    None => break,
+                }
+            };
+            if idx == slot {
+                {
+                    let mut slot_g = WAITER_POOL[idx].lock_nested(&head.proof());
+                    if let Some(ref mut w) = *slot_g {
+                        w.woken = true;
+                    }
+                }
+                if prev_idx.is_none() {
+                    head.head = next;
+                    if next.is_none() {
+                        head.tail = None;
+                    }
+                } else if let Some(prev) = prev_idx {
+                    let mut ps = WAITER_POOL[prev].lock_nested(&head.proof());
+                    if let Some(ref mut pw) = *ps {
+                        pw.next = next;
+                    }
+                    if next.is_none() {
+                        head.tail = prev;
+                    }
+                }
+                return;
+            }
+            prev_idx = Some(idx);
+            cur = next;
+        }
+        panic!("futex test_support: slot {} not in chain {}", slot, bucket);
+    }
+
+    /// What FUTEX_REQUEUE does to a waiter beyond its wake count: out of
+    /// `from`'s chain, at the tail of `to`'s, with the bucket bookkeeping
+    /// updated under both bucket locks (index order).
+    pub fn requeue_moves(from: usize, to: usize, slot: usize) {
+        let (lo, hi) = if from < to { (from, to) } else { (to, from) };
+        let mut lo_g = HASH_HEADS[lo].lock_irqsave();
+        let mut hi_g = HASH_HEADS[hi].lock_irqsave();
+        let (src, dst) = if from < to { (&mut lo_g, &mut hi_g) } else { (&mut hi_g, &mut lo_g) };
+        let mut prev_idx: Option<usize> = None;
+        let mut cur = src.head;
+        while let Some(idx) = cur {
+            let next = {
+                let slot_g = WAITER_POOL[idx].lock_irqsave();
+                match *slot_g {
+                    Some(ref w) => w.next,
+                    None => break,
+                }
+            };
+            if idx == slot {
+                if prev_idx.is_none() {
+                    src.head = next;
+                    if next.is_none() {
+                        src.tail = None;
+                    }
+                } else if let Some(prev) = prev_idx {
+                    let mut ps = WAITER_POOL[prev].lock_irqsave();
+                    if let Some(ref mut pw) = *ps {
+                        pw.next = next;
+                    }
+                    if next.is_none() {
+                        src.tail = prev;
+                    }
+                }
+                {
+                    let mut slot_g = WAITER_POOL[idx].lock_irqsave();
+                    if let Some(ref mut w) = *slot_g {
+                        w.bucket = to;
+                        w.next = None;
+                    }
+                }
+                match dst.tail {
+                    None => {
+                        dst.head = Some(idx);
+                        dst.tail = Some(idx);
+                    }
+                    Some(t) => {
+                        let mut tslot = WAITER_POOL[t].lock_irqsave();
+                        if let Some(ref mut tw) = *tslot {
+                            tw.next = Some(idx);
+                        }
+                        dst.tail = Some(idx);
+                    }
+                }
+                return;
+            }
+            prev_idx = Some(idx);
+            cur = next;
+        }
+        panic!("futex test_support: slot {} not in chain {}", slot, from);
+    }
+
+    /// The unlink step of the waiter that owns `slot`.
+    pub fn unqueue(bucket: usize, slot: usize) -> Unqueued {
+        let owner = match crate::sched::current() {
+            Some(t) => t as *mut Task,
+            None => panic!("futex test_support: no current task"),
+        };
+        remove_waiter(bucket, slot, owner)
+    }
+
+    /// Whether `slot` still holds a waiter.
+    pub fn slot_live(slot: usize) -> bool {
+        let slot_g = WAITER_POOL[slot].lock_irqsave();
+        slot_g.is_some()
+    }
+
+    /// Whether `bucket`'s chain links `slot`.
+    pub fn chain_has(bucket: usize, slot: usize) -> bool {
+        let head = HASH_HEADS[bucket].lock_irqsave();
+        let mut cur = head.head;
+        while let Some(idx) = cur {
+            if idx == slot {
+                return true;
+            }
+            let next = {
+                let slot_g = WAITER_POOL[idx].lock_nested(&head.proof());
+                match *slot_g {
+                    Some(ref w) => w.next,
+                    None => break,
+                }
+            };
+            cur = next;
+        }
+        false
+    }
+
+    /// The slot at the head of `bucket`'s chain, and the one after it.
+    pub fn chain_head(bucket: usize) -> (Option<usize>, Option<usize>) {
+        let head = HASH_HEADS[bucket].lock_irqsave();
+        let first = head.head;
+        let second = match first {
+            None => None,
+            Some(f) => {
+                let slot_g = WAITER_POOL[f].lock_nested(&head.proof());
+                slot_g.as_ref().and_then(|w| w.next)
+            }
+        };
+        (first, second)
+    }
 }
