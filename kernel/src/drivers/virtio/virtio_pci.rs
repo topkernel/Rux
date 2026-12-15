@@ -1309,23 +1309,16 @@ fn read_block_once(
         // Reclaim descriptors that the device has finished with
         virt_queue.reclaim_descs();
 
-        // Allocate the chain's three descriptors (consecutive free-running
-        // ids). Slot/window safety against live pendings is checked BELOW
-        // (pci_pending_slot_reservable) and is RETRYABLE — a still-live
-        // occupant means the completion walker is lagging, not a hard
-        // failure.
-        let header_desc_idx = match virt_queue.alloc_desc() {
+        // The chain's three descriptors in one reservation (consecutive
+        // free-running ids). Its window is checked against the live chains
+        // below BEFORE anything is written into the table: a refused chain
+        // gives its ids back.
+        let header_desc_idx = match virt_queue.alloc_desc_run(3) {
             Some(idx) => idx,
-            None => break 'blk Err("Failed to alloc header descriptor"),
+            None => break 'blk Err("Failed to alloc descriptors"),
         };
-        let data_desc_idx = match virt_queue.alloc_desc() {
-            Some(idx) => idx,
-            None => break 'blk Err("Failed to alloc data descriptor"),
-        };
-        let resp_desc_idx = match virt_queue.alloc_desc() {
-            Some(idx) => idx,
-            None => break 'blk Err("Failed to alloc response descriptor"),
-        };
+        let data_desc_idx = (header_desc_idx + 1) % virt_queue.queue_size;
+        let resp_desc_idx = (header_desc_idx + 2) % virt_queue.queue_size;
 
         // Convert virtual addresses to physical addresses
         let header_phys_addr = crate::arch::mm::virt_to_phys(
@@ -1339,6 +1332,32 @@ fn read_block_once(
         let data_phys_addr = crate::arch::mm::virt_to_phys(
             crate::arch::mm::VirtAddr::new(buf.as_ptr() as u64),
         ).0;
+
+        // Get current expected value (used.idx expected value before submit)
+        let prev_expected = crate::drivers::virtio::get_expected_used_idx_at(slot);
+
+        // Reserve OUR ordinal slot (submission order) + verify the chain's
+        // descriptor window does not overlap a live pending/tombstone
+        // BEFORE touching the device: if this chain cannot be tracked,
+        // it must not be submitted (an untracked chain's used-ring entry
+        // would be misattributed). "Not reservable" = walker lag — the
+        // outer retry drains completions and tries again.
+        if !crate::drivers::virtio::pci_pending_slot_reservable(
+            slot,
+            virt_queue.queue_size as u32,
+            prev_expected,
+            header_desc_idx,
+        ) {
+            // The three descriptors may lie in a live chain's window: the
+            // table is still that chain's (nothing was written), and the
+            // ids go back so the next reservation starts where this one
+            // did.
+            virt_queue.unalloc_desc_run(3);
+            // SAFETY: io_buf was allocated above and nothing references it
+            // yet (no chain was built from these descriptors); freed
+            // below, OUTSIDE the lock.
+            break 'blk Err("Pending table lag (completion walker behind)");
+        }
 
         // Set request header descriptor
         virt_queue.set_desc(
@@ -1366,27 +1385,6 @@ fn read_block_once(
             VIRTQ_DESC_F_WRITE,
             0,
         );
-
-        // Get current expected value (used.idx expected value before submit)
-        let prev_expected = crate::drivers::virtio::get_expected_used_idx_at(slot);
-
-        // Reserve OUR ordinal slot (submission order) + verify the chain's
-        // descriptor window does not overlap a live pending/tombstone
-        // BEFORE touching the device: if this chain cannot be tracked,
-        // it must not be submitted (an untracked chain's used-ring entry
-        // would be misattributed). "Not reservable" = walker lag — the
-        // outer retry drains completions and tries again.
-        if !crate::drivers::virtio::pci_pending_slot_reservable(
-            slot,
-            virt_queue.queue_size as u32,
-            prev_expected,
-            header_desc_idx,
-        ) {
-            // SAFETY: io_buf was allocated above and nothing references it
-            // yet (no chain was built from these descriptors); freed
-            // below, OUTSIDE the lock.
-            break 'blk Err("Pending table lag (completion walker behind)");
-        }
 
         // Submit to the available ring QUIETLY (no MMIO under the lock —
         // the kick happens after the guard drops; see below).
@@ -1588,20 +1586,15 @@ fn write_block_once(
         // Reclaim descriptors that the device has finished with
         virt_queue.reclaim_descs();
 
-        // Allocate the chain's three descriptors (consecutive free-running
-        // ids); slot/window safety is checked below and is RETRYABLE.
-        let header_desc_idx = match virt_queue.alloc_desc() {
+        // The chain's three descriptors in one reservation; its window is
+        // checked below BEFORE anything is written into the table (same
+        // discipline as the read path — see read_block_once).
+        let header_desc_idx = match virt_queue.alloc_desc_run(3) {
             Some(idx) => idx,
-            None => break 'blk Err("Failed to alloc header descriptor"),
+            None => break 'blk Err("Failed to alloc descriptors"),
         };
-        let data_desc_idx = match virt_queue.alloc_desc() {
-            Some(idx) => idx,
-            None => break 'blk Err("Failed to alloc data descriptor"),
-        };
-        let resp_desc_idx = match virt_queue.alloc_desc() {
-            Some(idx) => idx,
-            None => break 'blk Err("Failed to alloc response descriptor"),
-        };
+        let data_desc_idx = (header_desc_idx + 1) % virt_queue.queue_size;
+        let resp_desc_idx = (header_desc_idx + 2) % virt_queue.queue_size;
 
         // Convert virtual addresses to physical addresses
         let header_phys_addr = crate::arch::mm::virt_to_phys(
@@ -1615,6 +1608,25 @@ fn write_block_once(
         let data_phys_addr = crate::arch::mm::virt_to_phys(
             crate::arch::mm::VirtAddr::new(buf.as_ptr() as u64),
         ).0;
+
+        // Get current expected value (used.idx expected value before submit)
+        let prev_expected = crate::drivers::virtio::get_expected_used_idx_at(slot);
+
+        // Reserve OUR ordinal slot + verify the window before submitting.
+        if !crate::drivers::virtio::pci_pending_slot_reservable(
+            slot,
+            virt_queue.queue_size as u32,
+            prev_expected,
+            header_desc_idx,
+        ) {
+            // Nothing was written into the table: the ids go back (see
+            // the read path).
+            virt_queue.unalloc_desc_run(3);
+            // SAFETY: io_buf was allocated above and nothing references it
+            // yet (no chain was built from these descriptors); freed
+            // below, OUTSIDE the lock.
+            break 'blk Err("Pending table lag (completion walker behind)");
+        }
 
         // Set request header descriptor (device reads this)
         virt_queue.set_desc(
@@ -1642,23 +1654,6 @@ fn write_block_once(
             VIRTQ_DESC_F_WRITE,
             0,
         );
-
-        // Get current expected value (used.idx expected value before submit)
-        let prev_expected = crate::drivers::virtio::get_expected_used_idx_at(slot);
-
-        // Reserve OUR ordinal slot + verify the window before submitting
-        // (same discipline as the read path — see read_block_once).
-        if !crate::drivers::virtio::pci_pending_slot_reservable(
-            slot,
-            virt_queue.queue_size as u32,
-            prev_expected,
-            header_desc_idx,
-        ) {
-            // SAFETY: io_buf was allocated above and nothing references it
-            // yet (no chain was built from these descriptors); freed
-            // below, OUTSIDE the lock.
-            break 'blk Err("Pending table lag (completion walker behind)");
-        }
 
         // Submit quietly (no MMIO under the lock; kick after release).
         virt_queue.submit_quiet(header_desc_idx);
@@ -1832,15 +1827,14 @@ fn flush_block_once(slot: usize) -> Result<usize, &'static str> {
 
         virt_queue.reclaim_descs();
 
-        // FLUSH is a 2-descriptor chain: header -> resp (no data).
-        let header_desc_idx = match virt_queue.alloc_desc_chain(2) {
+        // FLUSH is a 2-descriptor chain: header -> resp (no data), taken in
+        // one reservation; its window is checked below BEFORE anything is
+        // written into the table.
+        let header_desc_idx = match virt_queue.alloc_desc_run(2) {
             Some(idx) => idx,
-            None => break 'blk Err("Failed to alloc header descriptor"),
+            None => break 'blk Err("Failed to alloc descriptors"),
         };
-        let resp_desc_idx = match virt_queue.alloc_desc_chain(2) {
-            Some(idx) => idx,
-            None => break 'blk Err("Failed to alloc response descriptor"),
-        };
+        let resp_desc_idx = (header_desc_idx + 1) % virt_queue.queue_size;
 
         let header_phys_addr = crate::arch::mm::virt_to_phys(
             crate::arch::mm::VirtAddr::new(header_ptr as u64),
@@ -1848,6 +1842,27 @@ fn flush_block_once(slot: usize) -> Result<usize, &'static str> {
         let resp_phys_addr = crate::arch::mm::virt_to_phys(
             crate::arch::mm::VirtAddr::new(resp_ptr as u64),
         ).0;
+
+        let prev_expected = crate::drivers::virtio::get_expected_used_idx_at(slot);
+
+        // Reserve OUR ordinal slot + verify the window before submitting
+        // (same discipline as the read/write paths; a FLUSH chain is only
+        // 2 descriptors wide, covered conservatively by the 3-wide window
+        // check).
+        if !crate::drivers::virtio::pci_pending_slot_reservable(
+            slot,
+            virt_queue.queue_size as u32,
+            prev_expected,
+            header_desc_idx,
+        ) {
+            // Nothing was written into the table: the ids go back (see
+            // the read path).
+            virt_queue.unalloc_desc_run(2);
+            // SAFETY: io_buf was allocated above and nothing references it
+            // yet (no chain was built from these descriptors); freed
+            // below, OUTSIDE the lock.
+            break 'blk Err("Pending table lag (completion walker behind)");
+        }
 
         virt_queue.set_desc(
             header_desc_idx,
@@ -1863,24 +1878,6 @@ fn flush_block_once(slot: usize) -> Result<usize, &'static str> {
             VIRTQ_DESC_F_WRITE,
             0,
         );
-
-        let prev_expected = crate::drivers::virtio::get_expected_used_idx_at(slot);
-
-        // Reserve OUR ordinal slot + verify the window before submitting
-        // (same discipline as the read/write paths; a FLUSH chain is only
-        // 2 descriptors wide, covered conservatively by the 3-wide window
-        // check).
-        if !crate::drivers::virtio::pci_pending_slot_reservable(
-            slot,
-            virt_queue.queue_size as u32,
-            prev_expected,
-            header_desc_idx,
-        ) {
-            // SAFETY: io_buf was allocated above and nothing references it
-            // yet (no chain was built from these descriptors); freed
-            // below, OUTSIDE the lock.
-            break 'blk Err("Pending table lag (completion walker behind)");
-        }
 
         // Submit quietly (no MMIO under the lock; kick after release).
         virt_queue.submit_quiet(header_desc_idx);

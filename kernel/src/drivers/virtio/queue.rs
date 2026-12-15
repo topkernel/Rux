@@ -1142,24 +1142,32 @@ break 'wait_done prev_used;
     /// buffers (2*3+3 > 8) even though the queue holds 8. Passing the real
     /// chain length restores the full ring for 1-desc (RX) and 2-desc
     /// (net TX) users; blk keeps the 3-desc accounting via alloc_desc().
-    pub fn alloc_desc_chain(&mut self, _chain_len: u16) -> Option<u16> {
-        self.alloc_desc_run_checked(1)
+    ///
+    /// The whole chain is checked against the descriptors-held budget;
+    /// one id is taken here (the caller takes the rest one by one).
+    pub fn alloc_desc_chain(&mut self, chain_len: u16) -> Option<u16> {
+        self.alloc_desc_core(chain_len.max(1), 1)
     }
 
-    /// Common admission + allocation core. Reserves `n` CONSECUTIVE
-    /// descriptor ids (one free-running fetch_add — callers build chains
-    /// that occupy exactly [base, base+n) mod queue_size) after both
-    /// admission guards pass:
+    /// Common admission + allocation core. The chain's `footprint` goes
+    /// through both admission guards, `take` ids are reserved (one
+    /// free-running fetch_add — callers build chains that occupy exactly
+    /// [base, base+take) mod queue_size):
     ///
     /// 1. the legacy chains-in-flight guard (unchanged semantics: caps the
     ///    MMIO size-8 queue at 2 chains, keeps the PCI queue's coarse
     ///    chain-count bound);
-    /// 2. the descriptors-held budget (`descs_held + n <= queue_size`) —
-    ///    accurate for SG chains whose length the legacy guard cannot see.
+    /// 2. the descriptors-held budget (`descs_held + footprint <= queue_size`)
+    ///    — accurate for SG chains whose length the legacy guard cannot see.
     ///
     /// The held budget counts only PUBLISHED chains, so a reservation here
-    /// that later fails to publish must not (and does not) touch it.
+    /// that later fails to publish must not (and does not) touch it; its
+    /// ids go back through `unalloc_desc_run`.
     fn alloc_desc_run_checked(&mut self, n: u16) -> Option<u16> {
+        self.alloc_desc_core(n, n)
+    }
+
+    fn alloc_desc_core(&mut self, footprint: u16, take: u16) -> Option<u16> {
         let used_idx = self.get_used();
         let avail_idx = self.get_avail();
 
@@ -1204,15 +1212,28 @@ break 'wait_done prev_used;
         // SG-aware budget (see `descs_held`): the legacy guard above
         // assumes 3 descriptors per chain and under-counts whenever long
         // chains dominate the ring. This is the accurate gate.
-        if n > 0 {
+        if footprint > 0 {
             let held = self.descs_held.load(Ordering::Acquire);
-            if held.saturating_add(n) > self.queue_size {
+            if held.saturating_add(footprint) > self.queue_size {
                 return None;
             }
         }
 
-        let idx = self.next_desc.fetch_add(n, Ordering::AcqRel) % self.queue_size;
+        let idx = self.next_desc.fetch_add(take, Ordering::AcqRel) % self.queue_size;
         Some(idx)
+    }
+
+    /// Give back the ids of a reservation that was not published (the
+    /// caller's window check refused the chain). Called under the BLK lock
+    /// right after the allocation it undoes: the counter only moves inside
+    /// that lock, so it returns to the value the allocation saw. Without
+    /// it a refused run stayed taken: later chains then started inside a
+    /// live chain's window, and the window check was the only thing left
+    /// between them and that chain's descriptors (the device's
+    /// "missing headers": a chain head overwritten before the device took
+    /// it).
+    pub fn unalloc_desc_run(&mut self, n: u16) {
+        self.next_desc.fetch_sub(n, Ordering::AcqRel);
     }
 
     /// Allocate `n` consecutive descriptors for one multi-segment chain

@@ -2282,9 +2282,7 @@ fn pci_submit_data_async_sg(
                 None => {
                     // In-flight/held guard exhausted. Draining completions
                     // advances the used ring and lowers the guard, so
-                    // retry after the drain below; the burned descriptor
-                    // ids are harmless (free-running counter, nothing
-                    // submitted through them).
+                    // retry after the drain below (no id was taken).
                     lagging = true;
                     0
                 }
@@ -2299,7 +2297,12 @@ fn pci_submit_data_async_sg(
                 if !pci_pending_slot_reservable_len(
                     slot, q, prev_expected, header_desc_idx, n_descs,
                 ) {
-                    // Walker lag: retry after drain below.
+                    // Walker lag: retry after drain below. The reservation
+                    // is given back — keeping it ("burned" ids) moved the
+                    // next allocation into a live chain's window, where
+                    // only the window check stood between it and that
+                    // chain's descriptors.
+                    virt_queue.unalloc_desc_run(n_descs);
                     lagging = true;
                 } else {
                     virt_queue.set_desc(header_desc_idx, header_phys,
