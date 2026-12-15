@@ -1375,7 +1375,20 @@ Rules:
     `get_unmapped_area` and `mmap_region`; chosen under a read hold
     and inserted later, two threads got the same gap and the second
     attach failed with ENOMEM. Suite test, group `shm attach pair`.
-37. The node counts of the binder protocol follow the reference's
+37. A read that can wait has the two ways out that the reference's
+    `kmsg_read` and `syslog_print` have: a description opened without
+    blocking (`O_NONBLOCK`) gets EAGAIN when there is nothing to read,
+    and a pending signal ends the wait, with the restart sentinel (the
+    signal path restarts the read, or reports EINTR). A loop that sleeps
+    and looks again looks at what the sleep ended on; a sleep that
+    returns because a signal is pending is not an interval that is
+    over. Here the read of /proc/kmsg ignored the flag and went on
+    waiting past a pending signal: the reader spun in the kernel, no
+    signal reached it, and the boot it ran in stopped (LTP `proc01`,
+    every scan until r26; 2026-12-14, kernel/src/printk.rs
+    `proc_kmsg_read`, `kmsg_poll_sleep`). Suite test, group `kmsg read`.
+
+38. The node counts of the binder protocol follow the reference's
     functions and nothing else, and one blocking read of its command
     stream delivers one transaction. A node's count of a kind moves
     only when a reference's own count goes 0 to 1
@@ -1399,20 +1412,25 @@ Rules:
     transaction (2026-12-15, ipc/binder.rs). `scripts/test/binderrefs_boot.py`
     and `scripts/test/binderoneread_boot.py` are the reproducers.
 
-37. A read that can wait has the two ways out that the reference's
-    `kmsg_read` and `syslog_print` have: a description opened without
-    blocking (`O_NONBLOCK`) gets EAGAIN when there is nothing to read,
-    and a pending signal ends the wait, with the restart sentinel (the
-    signal path restarts the read, or reports EINTR). A loop that sleeps
-    and looks again looks at what the sleep ended on; a sleep that
-    returns because a signal is pending is not an interval that is
-    over. Here the read of /proc/kmsg ignored the flag and went on
-    waiting past a pending signal: the reader spun in the kernel, no
-    signal reached it, and the boot it ran in stopped (LTP `proc01`,
-    every scan until r26; 2026-12-14, kernel/src/printk.rs
-    `proc_kmsg_read`, `kmsg_poll_sleep`). Suite test, group `kmsg read`.
+39. An entry that stands for an object leaves its table with the
+    object, and a lookup by address compares the object's identity
+    before the entry is used. A binder node whose owner was told of
+    nothing and that no handle, local count or oneway transaction
+    holds leaves the owner's table when its last reference goes (the
+    last branch of `binder_dec_node_nilocked`, the refless arm of the
+    read's `BINDER_WORK_NODE`); an object is translated through the
+    node at its address only when its cookie is the node's
+    (`binder_translate_binder`). Here the node stayed until its owner
+    exited and was matched by address alone, so the next object a
+    service allocated at that address was called with the destroyed
+    object's cookie and refused, and the stock OH image stayed on its
+    logo (2026-12-16, ipc/binder.rs).
+    `scripts/test/bindernodereuse_boot.py` is the reproducer.
 
 - [ ] Reference implementation consulted (diff cites the function)?
+- [ ] A lookup of an object through a table keyed by its address:
+      does it compare the object's identity, and does the entry leave
+      the table with the object (rules 38 and 39)?
 - [ ] A name of an attribute that the reference acts on (a list of
       POSIX, a security label, a capability of a file): is it acted on
       here, is the rule for who may write it the reference's, and does a

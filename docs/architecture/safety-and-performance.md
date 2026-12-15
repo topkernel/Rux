@@ -6662,3 +6662,66 @@ equal.
   tool.
 - A write to `/dev/null` takes 330 to 450 ms once in 20,000 on an idle
   guest, on every tree measured.
+
+## Binder node round (2026-12-16): a destroyed object's node outlived it
+## and took the next object at its address (irqstack lane)
+
+Evidence: the probe below on the host kernel (7.0.0, `binder_linux`)
+and on the kernels before and after the fix; the stock OH image in
+series on the console flow, judged by the screen; the gate.
+
+1. **A node outlived its object, and the next object at its address
+   was found through it** (`d2c732619`, `32a5723d8`). The nodes of a
+   process that is alive never left its table: it was cleaned only
+   when the process exited. A node that nothing held stayed, and the
+   next object a service allocated at the same address was translated
+   through it, by address alone: the owner was asked to acquire it,
+   and called, with the cookie of the destroyed object, and refused
+   both (`ProcessSkeleton::IsValidObject`, "OnAcquireObject: N is
+   invalid"). On the image the system-ready callback that starts the
+   lock screen is one such call; the image stays on its logo (one boot
+   of forty-eight on the kernel of 2026-12-15, `dk1-5`). Three rules
+   of the reference are in place now: the read side frees a node that
+   has no weak and no strong reference left in the refless arm of
+   `BINDER_WORK_NODE`; `binder_dec_node_nilocked`'s last branch takes
+   a node that nothing holds out of its owner's table once the owner
+   was told of no reference (the release of an oneway slot and the end
+   of a transaction's pin on its target reach the same decision);
+   `binder_translate_binder` refuses an object whose cookie is not the
+   node's. Probe `test/bindernodereuse.c`
+   (`scripts/test/bindernodereuse_boot.py`), two cases of 200 rounds
+   each ("seen": the owner has read the release of the first object
+   before the address is used again; "unseen": it never read the
+   acquire commands of that object):
+
+   | kernel | "seen" | "unseen" |
+   |---|---|---|
+   | host | 200 of 200 (3 of 3 runs) | 200 of 200 (3 of 3 runs) |
+   | before | fails in round 0: 2 acquires not seen by the node addressed, 1 reply from another node | fails in round 0, the same counts |
+   | after | 200 of 200 | 200 of 200 |
+
+Taxonomy: safe code; a table entry whose lifetime did not follow the
+reference's, and a lookup without the cookie compare. Nothing was
+corrupted. A call to a service object was lost, and the image stayed
+on its logo.
+
+**The stock image in series.** The kernel with the fix (release image,
+30 boots): 29 reach the lock screen (27 at 10.1 s, one at 9.0 s, one
+at 8.0 s); one boot ends in a kernel panic at 3.5 s that is older than
+this round and not a binder one (`NSLPARK-DEAD-TIMER`, the next
+round's subject). The kernel without it on the day before (`land3`,
+30 boots): 28 lock screens, one stall at the logo (the lock screen's
+window was refused, 1300002), one boot with no lock screen; neither
+of those two appears in the 30 boots with the fix.
+
+**Performance.** Tier 1 of the gate, release image: 24 of 24 rows in
+band (null call 65 ns, clock_gettime 82 ns, read 394 ns, write 70 ns,
+nanosleep of 1 ms p99 1.067 ms, tick 100 per second on both CPUs,
+census TERM 8 and REFUSED 0). Tier 2, release images, two CPUs, one
+board each, both with the null call at 0.050 µs: against the previous
+gate's board of the kernel without this round, pipe ping-pong 0.310
+against 0.310, stream write 0.350 against 0.341, stream sendto 0.341
+against 0.341, datagram sendto 0.521 against 0.691, datagram recv
+with peek 0.611. The node's release path runs when its last reference
+goes; the transaction path gained one compare per object (the
+cookie), and its mismatch print is on the protocol-error path only.

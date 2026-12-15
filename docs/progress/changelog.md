@@ -4,6 +4,45 @@ This document records important changes and fixes to the Rux kernel.
 
 ## [Unreleased]
 
+### 2026-12-16: a destroyed object's binder node outlived it and took the next object at its address
+
+Two kernel commits, `d2c732619` and `32a5723d8`, and the probe's
+(`9db108259`).
+
+- The nodes of a process that is alive never left its table; it was
+  cleaned only when the process exited. A node that nothing held
+  stayed, and the next object a service allocated at the same address
+  was translated through it, by address alone: the owner was asked to
+  acquire it, and called, with the cookie of the destroyed object, and
+  refused both. On the stock OH image the system-ready callback that
+  starts the lock screen is one such call, and the image stayed on its
+  logo. A node leaves its owner's table with its last reference, as
+  the reference's `binder_dec_node_nilocked` and the refless arm of
+  `BINDER_WORK_NODE` do, and an object with another cookie does not
+  take an existing node (`binder_translate_binder`'s cookie check).
+- The probe `bindernodereuse` fails on main's kernel in its first
+  round and passes 200 rounds on the kernel with the fix; the
+  reference kernel passes.
+
+The stock image in series: 30 boots, 29 reach the lock screen (27 at
+10.1 s), one ends in a kernel panic at 3.5 s that is older than these
+commits (`NSLPARK-DEAD-TIMER`, the next round).
+
+Gate: x86_64 debug and release, riscv64 and aarch64 build; the minimal
+system boots at 2G, 4G and 8G; the riscv64 regression boot passes; unit
+suites 3280 of 3280 on x86_64 and 3392 of 3392 on riscv64; Tier 1 in
+band in all 24 rows; Tier 2 against the previous gate's board of the
+kernel without this round: clock_gettime 0.060 against 0.070 µs, context
+switch 0.150 against 0.160, datagram sendto 0.521 against 0.691, the
+other rows within 8 percent; LTP over the full list PASS 1100 against
+1097 on the lane's baseline, no kernel panic. The tests that were worse
+than on the lane's baseline or on the landed tree's scan, twenty-nine,
+were rerun alone twice: 21 and 20 of the block of twenty-two pass,
+`pidns12` and `select02` pass both times, and `diotest1` fails its file
+compare once (a direct read returning other data than the file's, older
+than this branch, a separate round).
+Report: `docs/test/2026-12-16-binder-node-reuse.md`.
+
 ### 2026-12-15: one binder read handed out two transactions and a released reference stayed taken; the stock OH image reaches its lock screen in 43 boots of 48
 
 Six commits of the binder round, `984462e18` to `2c98f9184`, the
