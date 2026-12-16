@@ -581,6 +581,28 @@ fn ext4_dio_read_batched(
         };
     }
 
+    // Before a piece is served outside the chains (a partial block, a
+    // block the cache holds, a hole), the window must be empty. Such a
+    // piece adds to the count of bytes served, and that count is the
+    // truth only when nothing waits in the window: a waiting run is
+    // served by the drain, which sets the count to the end of what it
+    // served, and the bytes the piece had added beyond that end are
+    // lost (a read of 64 blocks whose last ten came block by block
+    // returned 54). The window is drained first and the piece is looked
+    // at again where the data stopped.
+    macro_rules! drain_before_serve {
+        () => {
+            if count > 0 {
+                let served_before = total_read;
+                drain_mid!();
+                if total_read == served_before {
+                    finish!(total_read);
+                }
+                continue;
+            }
+        };
+    }
+
     // Outer resume loop (GUP-DIO): the drain's descriptor-budget wave
     // may settle a window with un-served runs left (the ring depth is
     // the wave bound); this loop re-records them into the next window
@@ -593,6 +615,7 @@ fn ext4_dio_read_batched(
         // Head/tail partial block: per-block serve (DMA must stay
         // sector-aligned inside the destination).
         if block_offset != 0 || remaining < block_size {
+            drain_before_serve!();
             match serve_one_block(fs, inode, current_offset, buf_offset, dst, remaining, block_size)
             {
                 Some(n) => {
@@ -644,6 +667,7 @@ fn ext4_dio_read_batched(
             } else {
                 core::cmp::min(remaining, block_size)
             };
+            drain_before_serve!();
             match dst.put_zeroes(buf_offset, zero_len) {
                 Some(n) => {
                     total_read += n;
@@ -668,21 +692,25 @@ fn ext4_dio_read_batched(
         if blocks_in_window + n > MAX_BLOCKS_PER_WINDOW {
             n = MAX_BLOCKS_PER_WINDOW.saturating_sub(blocks_in_window).max(1);
         }
-        // The run ends before the first block the cache holds, the first
-        // block included (a cached member may hold dirty bytes the disk
-        // does not have; only a one-block run looked at its first block
-        // before).
+        // The run ends before the first block whose cached buffer is
+        // dirty, the first block included (it holds bytes the disk does
+        // not have; only a one-block run looked at its first block
+        // before). A clean buffer holds what the disk holds: after a
+        // buffered write-back every block of a file is in the cache, and
+        // a direct read that served each of them block by block was no
+        // direct read.
         let mut k: u64 = 0;
         while k < n {
-            if bio::block_cached(fs.device, run_phys + k) {
+            if bio::block_dirty_cached(fs.device, run_phys + k) {
                 break;
             }
             k += 1;
         }
         n = k;
-        // The first block is in the cache (n == 0): per-block serve (bread
-        // serves the cached, possibly dirty, truth).
+        // The first block's buffer is dirty (n == 0): per-block serve
+        // (bread serves the cached truth).
         if n == 0 {
+            drain_before_serve!();
             match serve_one_block(fs, inode, current_offset, buf_offset, dst, remaining, block_size)
             {
                 Some(n2) => {
@@ -707,6 +735,13 @@ fn ext4_dio_read_batched(
                 // ends where its data stopped.
                 finish!(total_read);
             }
+            // The run above was resolved for the position before the
+            // drain. The drain may have served less than it recorded,
+            // and the run would then be recorded for that earlier
+            // position: later blocks of the file, earlier bytes of the
+            // buffer. It is resolved again from where the data stopped
+            // (the next pass records it: the window is empty).
+            continue;
         }
 
         let span_bytes = n as usize * block_size;
