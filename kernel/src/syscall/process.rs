@@ -2807,30 +2807,42 @@ pub fn sys_prctl(args: SyscallArgs) -> i64 {
                 }
             }
         }
-        30 => {
+        29 => {
             // PR_SET_TIMERSLACK: nanoseconds; 0 resets to the process's
-            // DEFAULT slack (Linux kernel/sys.c PR_SET_TIMERSLACK). The
-            // default is set at fork to the parent's CURRENT value
-            // (kernel/fork.c copy_process), so a forked child that resets
-            // lands on the inherited value, not the boot 50 us — LTP
-            // prctl08 "Child process" case.
+            // DEFAULT slack (the reference's kernel/sys.c
+            // PR_SET_TIMERSLACK). The default is set at fork to the
+            // parent's CURRENT value (kernel/fork.c copy_process), so a
+            // forked child that resets lands on the inherited value, not
+            // the boot 50 us — LTP prctl08 "Child process" case. A
+            // realtime task (FIFO, RR or deadline policy) keeps its
+            // slack: the reference breaks out before the store.
             // current is the running task's reference; signal field is
             // an Option.
-            if let Some(ref sig) = current.signal {
-                let slack_ns = if arg2 == 0 {
-                    sig.timer_slack_default_ns
-                        .load(core::sync::atomic::Ordering::Relaxed)
-                } else {
-                    arg2
-                };
-                sig.timer_slack_ns.store(slack_ns, core::sync::atomic::Ordering::Relaxed);
+            let is_realtime = matches!(
+                current.policy(),
+                crate::process::task::SchedPolicy::Fifo
+                    | crate::process::task::SchedPolicy::Rr
+                    | crate::process::task::SchedPolicy::Deadline
+            );
+            if !is_realtime {
+                if let Some(ref sig) = current.signal {
+                    let slack_ns = if arg2 == 0 {
+                        sig.timer_slack_default_ns
+                            .load(core::sync::atomic::Ordering::Relaxed)
+                    } else {
+                        arg2
+                    };
+                    sig.timer_slack_ns.store(slack_ns, core::sync::atomic::Ordering::Relaxed);
+                }
             }
             0
         }
-        29 => {
-            // PR_GET_TIMERSLACK (Linux 29; the old numbering swapped
-            // GET/SET against kernel/sys.c and broke PR_SET_TIMERSLACK
-            // callers).
+        30 => {
+            // PR_GET_TIMERSLACK. The option numbers are the reference's
+            // (its uapi prctl.h: SET 29, GET 30); the two arms were
+            // swapped once, which made every GET store its unused second
+            // argument as the slack: a 1 ms nanosleep then rounded up to
+            // a slack of 2^47-1 ns (LTP nanosleep01 never returned).
             if let Some(ref sig) = current.signal {
                 sig.timer_slack_ns.load(core::sync::atomic::Ordering::Relaxed) as i64
             } else {
