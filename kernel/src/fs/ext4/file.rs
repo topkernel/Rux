@@ -4421,6 +4421,7 @@ fn ext4_dio_write_gup_run(
         },
         &[0],
         true,
+        false,
     );
     Some(written)
 }
@@ -5279,7 +5280,21 @@ fn ext4_write_at_core(
     skip_pfns: &[u64],
     dio_fast: bool,
 ) -> isize {
-    ext4_write_at_core_src(fs, ext4_ino, inode, offset, defer_unjournaled, DioWriteSrc::Staging(buf), skip_pfns, dio_fast)
+    ext4_write_at_core_src(fs, ext4_ino, inode, offset, defer_unjournaled, DioWriteSrc::Staging(buf), skip_pfns, dio_fast, false)
+}
+
+/// Write-back's entry to the write core: the bytes a flush persisted,
+/// or 0 when the file's end does not cover `offset` (what lies beyond
+/// the end is dropped; see the core).
+fn ext4_writeback_at_core(
+    fs: &crate::fs::ext4::Ext4FileSystem,
+    ext4_ino: u32,
+    inode: Option<&crate::fs::inode::Inode>,
+    offset: u64,
+    buf: &[u8],
+    skip_pfns: &[u64],
+) -> isize {
+    ext4_write_at_core_src(fs, ext4_ino, inode, offset, true, DioWriteSrc::Staging(buf), skip_pfns, false, true)
 }
 
 /// The write core (source-parameterized GUP-DIO form): staging slice or
@@ -5306,6 +5321,9 @@ fn ext4_write_at_core_src(
     // the device straight from the caller's staging slice (or, GUP-DIO,
     // its pinned user frames).
     dio_fast: bool,
+    // A page-cache flush is the caller (ext4_writeback_at_core): the
+    // range is cut to the file's current end under the lock, below.
+    writeback: bool,
 ) -> isize {
     // SMP serialization for the write path (review 5.5 high: 写路径/位图
     // RMW 无锁——SMP 位图丢更新双分配): allocation, bitmap RMW, group
@@ -5371,6 +5389,47 @@ fn ext4_write_at_core_src(
         ext4_inode.get_size()
     } else {
         offset
+    };
+
+    // Write-back never extends the file. The reference's writeback drops
+    // what lies beyond i_size_read (__block_write_full_page), and a
+    // truncate removes those pages. flush_run judged its pages against
+    // the size BEFORE this lock; a truncate that ran since then has cut
+    // the file and freed the blocks, and the write below would take a
+    // page past the new end for an extending write: a new block where
+    // the freed one was, and the file grown back to the page's end (LTP
+    // ftest01, ftest05 and ftest07: the sync(2) of one process wrote the
+    // dirty pages of a file another process was truncating, and every
+    // size after that was wrong). The range is cut to the file's current
+    // end here; nothing is left when it lies beyond the end, and 0 goes
+    // back to the flush, which counts the range as dropped.
+    //
+    // The end is the larger of the inode table's size and the cached
+    // inode's: a buffered write publishes the cached size first and the
+    // inode table follows at write-back, so against the table's alone
+    // the cut dropped pages that lie inside the file. A truncate writes
+    // both under this lock.
+    let wsrc = if writeback {
+        let end = match inode {
+            Some(vi) => core::cmp::max(ext4_inode.get_size(), vi.get_size()),
+            None => ext4_inode.get_size(),
+        };
+        if offset >= end {
+            if journal_handle.is_some() {
+                crate::fs::jbd2::jbd2_handle_clear();
+                if let Some(mut h) = journal_handle {
+                    let _ = super::journal::ext4_journal_stop(&mut h);
+                }
+            }
+            return 0;
+        }
+        let keep = core::cmp::min(wsrc.len() as u64, end - offset) as usize;
+        match wsrc {
+            DioWriteSrc::Staging(b) => DioWriteSrc::Staging(&b[..keep]),
+            pinned => pinned,
+        }
+    } else {
+        wsrc
     };
 
     // Call internal write function
@@ -5743,24 +5802,33 @@ fn flush_run(
 
     // SAFETY: same (fs, ino, inode) discipline as the fd write paths;
     // stage[..run_bytes] carries the pinned frames' bytes.
-    let written = {
-        ext4_write_at_core(
-            fs,
-            inode.ino as u32,
-            Some(inode),
-            off0,
-            true,
-            &stage[..run_bytes],
-            &skip_pfns,
-            false,
-        )
-    };
+    let written = ext4_writeback_at_core(
+        fs,
+        inode.ino as u32,
+        Some(inode),
+        off0,
+        &stage[..run_bytes],
+        &skip_pfns,
+    );
     if written == run_bytes as isize {
         // Persist the run's data blocks now, in coalesced multi-block
         // requests (best-effort: a block left dirty by a fallback inside
         // is owned by the standing durability points — eviction, the
         // fsync data loop, sync(2)).
         run_sync_spans(fs, inode, off0, run_bytes, stage, flusher);
+        for k in 0..run_pages {
+            done_out[k] = (run[k].0, run[k].1, true);
+        }
+        return;
+    }
+    // The write core cut the run at the file's end: a truncate ran
+    // between the size this run was judged against and the core's lock.
+    // What lies inside the file is persisted; the rest is beyond the end
+    // now and is dropped, like the pages above.
+    if cut_at_end(inode, off0, written) {
+        if written > 0 {
+            run_sync_spans(fs, inode, off0, written as usize, stage, flusher);
+        }
         for k in 0..run_pages {
             done_out[k] = (run[k].0, run[k].1, true);
         }
@@ -5778,24 +5846,17 @@ fn flush_run(
         // SAFETY: same discipline as the run write; src borrows the
         // staged bytes (the pinned frames' copy).
         let mut written =
-            { ext4_write_at_core(fs, inode.ino as u32, Some(inode), off, true, src, &[pfn], false) };
+            ext4_writeback_at_core(fs, inode.ino as u32, Some(inode), off, src, &[pfn]);
+        if cut_at_end(inode, off, written) {
+            written = n_bytes as isize;
+        }
         if written != n_bytes as isize {
             let mut tries = 0u32;
             while tries < 3 {
                 tries += 1;
-                written = {
-                    ext4_write_at_core(
-                        fs,
-                        inode.ino as u32,
-                        Some(inode),
-                        off,
-                        true,
-                        src,
-                        &[pfn],
-                        false,
-                    )
-                };
-                if written == n_bytes as isize {
+                written = ext4_writeback_at_core(fs, inode.ino as u32, Some(inode), off, src, &[pfn]);
+                if written == n_bytes as isize || cut_at_end(inode, off, written) {
+                    written = n_bytes as isize;
                     break;
                 }
             }
@@ -5820,6 +5881,14 @@ fn flush_run(
         }
         done_out[k] = (idx, pfn, written == n_bytes as isize);
     }
+}
+
+/// True when a write-back at `off` that persisted `written` bytes ended
+/// at the file's current end: the write core cut the range there because
+/// a truncate ran since the flush judged its pages against the size, so
+/// what is left of the range lies beyond the end and is dropped.
+fn cut_at_end(inode: &crate::fs::inode::Inode, off: u64, written: isize) -> bool {
+    written >= 0 && off + written as u64 >= inode.get_size()
 }
 
 /// Persist a just-written run's data blocks in coalesced multi-block
