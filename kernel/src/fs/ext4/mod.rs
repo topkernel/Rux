@@ -2977,6 +2977,18 @@ fn ext4_setattr(inode: &Inode, attr: u32, arg1: u64, arg2: u64) -> i32 {
                     fs as *const Ext4FileSystem as u64,
                     inode.ino,
                 );
+                // The new size is the cached size. The refresh above
+                // lifts a cached size to the end of the file's dirty
+                // pages (the delayed-allocation guard), and after a
+                // truncate those pages lie beyond the end: a flush of
+                // another process may hold them pinned, the flush before
+                // the cut cannot clear their dirty bits then, and fstat
+                // kept reporting the size the truncate had replaced (LTP
+                // ftest01, ftest05, ftest07). The reference's
+                // truncate_setsize stores i_size with no condition.
+                if let Ok(mut cached) = sb_inode_of_mut(inode) {
+                    cached.size = ext4_inode.get_size();
+                }
             }
             // R108: the truncating ATTR_SIZE path publishes the shrunk
             // map HERE. write_inode marked the inode-table block dirty
