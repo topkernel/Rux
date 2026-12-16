@@ -249,7 +249,9 @@ Rules:
      (`syscall::file::path_buf()`);
    - batch state arrays (`[IoCompletion; 128]` with its bookkeeping:
      12 KiB in the ext4 read-ahead path; `WriteBatch`'s 32 inline slots
-     on the write path): heap-allocate;
+     on the write path; the pinned-pages write window's
+     `[IoCompletion; 32]`, 4 KiB of a 5304-byte frame that every ext4
+     write carried, 2026-12-16): heap-allocate;
    - a diagnostic function inlined into a hot path: the abort-reason
      dump's `[(u64, u64, usize); 1024]` (24 KiB) sat in `tkill`'s frame
      with the event unarmed: `#[inline(never)]`, and its table on the
@@ -1427,6 +1429,125 @@ Rules:
     logo (2026-12-16, ipc/binder.rs).
     `scripts/test/bindernodereuse_boot.py` is the reproducer.
 
+40. A loop that decides not to do a piece the fast way still moves
+    past the piece in that iteration: it does it another way, or the
+    loop ends. The reference's direct I/O loop (`__iomap_dio_rw`:
+    `while ((ret = iomap_iter(&iomi, ops)) > 0) iomi.processed =
+    iomap_dio_iter(&iomi, dio);`) moves its position on by what each
+    round did, and a range that cannot go direct is handed back
+    (`-ENOTBLK`, then the caller's buffered path) instead of being
+    tried again at the same offset. Here a direct write run left with
+    length zero (its first block was in the buffer cache) passed the
+    pinned-pages arm's "run served" test, and the block loop restarted
+    at the same block forever, the task holding the ext4 big lock
+    (2026-12-16, fs/ext4/file.rs `ext4_write_at_core_src`).
+    `scripts/test/dioverify_boot.py` with 64 KiB buffers and 8 threads
+    is the reproducer.
+
+41. A scan that cuts a range before its first element with a property
+    starts at the first element. The reference keeps direct I/O and the
+    page cache coherent by invalidating the range (`__iomap_dio_rw`:
+    `kiocb_invalidate_pages` before the transfer,
+    `kiocb_invalidate_post_direct_write` after a direct write); here
+    the direct run is cut before the first cached block instead, and
+    the cut examined the second block on, and the first only when the
+    run was one block long. A run whose first block was cached went to
+    the device whole under a buffer that could be dirty, and the
+    buffer's later write-back put old bytes over the new ones
+    (2026-12-16, fs/ext4/file.rs, the split in `ext4_dio_read_batched`
+    and in `ext4_file_write_src`). The same reproducer, with 55 to 59
+    of 80 iterations wrong before.
+
+42. Nothing is written into a reserved range before the reservation
+    is certain, a reservation that is not used is undone, and two
+    ranges on a ring overlap when the head of one lies inside the
+    other. In the reference's split ring (`virtqueue_add_split`) a chain
+    that does not fit is `-ENOSPC` with what it took given back, the
+    descriptors are filled before the avail ring entry is written, and
+    they return to the free list when the device is done
+    (`detach_buf_split` from `virtqueue_get_buf_ctx_split`); the block
+    layer holds the request until completions free the queue
+    (`virtblk_fail_to_queue`: `-ENOSPC` is `BLK_STS_DEV_RESOURCE`).
+    Here the synchronous read, write and flush chains filled their
+    descriptors before the window check, a refused reservation kept
+    its numbers, and the overlap test compared each head with the
+    wrong chain's length; the device took a chain whose head was
+    another chain's data descriptor and stopped ("virtio-blk missing
+    headers"), and the tasks waiting on the queue never returned
+    (2026-12-16, drivers/virtio/mod.rs `chain_windows_overlap_len`
+    and `pci_submit_data_async_sg`, virtio_pci.rs the three
+    `*_block_once`). `scripts/test/dioverify_boot.py` with 8 MiB
+    buffers and 4 threads is the reproducer.
+
+43. A record that names a wake timer ends with the timer. In the
+    reference a sleeper's timer is not looked at again once it is
+    cancelled: `do_nanosleep` cancels its timer when the sleep ends,
+    by signal or by expiry, and only then reads the remaining time and
+    copies it out; `hrtimer_wakeup` clears `task` when the timer fires.
+    Here the scheduler's park check reads the task's timed-sleep record
+    on every sleep, and the interrupted
+    nanosleep cancelled its timer and then copied the remaining time
+    with the record still naming the deleted timer; the copy faulted on
+    a cold page and slept, the check found the timer gone, and the
+    kernel panicked (`NSLPARK-DEAD-TIMER`, one boot of 150 on the stock
+    OH image; 2026-12-16, syscall/time.rs `nanosleep_impl`).
+    `scripts/test/nspin_boot.py` is the reproducer.
+
+44. A request that cannot go out for lack of room is not an error. In
+    the reference's split ring a chain that does not fit is `-ENOSPC`
+    (`virtqueue_add_split`), the block driver turns that into
+    `BLK_STS_DEV_RESOURCE` (`virtblk_fail_to_queue`) and the block
+    layer queues the request again when completions made room. Here a
+    submission refused by the descriptor budget, the in-flight guard
+    or an ordinal slot was tried three or five times at once, inside
+    the flight time of one large chain, and answered `-EIO`; one such
+    refusal of a journal write aborted the journal and the file system
+    answered `EROFS` for the rest of the boot (2026-12-16,
+    drivers/virtio/mod.rs `pci_submit_data_async_sg`). A task that may
+    sleep waits for the next completion and tries again; interrupt
+    context and lock holders fail as before.
+    `scripts/test/diopress_boot.py` is the reproducer.
+
+45. A transfer reports its error before it counts bytes, and a count
+    of zero is never the end of the file when the device refused the
+    request. The reference's direct I/O sets its result from the error
+    first (`iomap_dio_complete`: `ret = dio->error`, then the byte
+    count). Here the batched direct read answered 0 when its first
+    block failed, and a read of one page in the middle of a file
+    returned 0, which every reader takes for the end of the file
+    (2026-12-16, fs/ext4/file.rs `ext4_dio_read_batched`).
+
+46. A count of what a batched transfer served is the truth only once
+    nothing of the batch still waits to be served. The reference's
+    direct I/O advances its position by what each iteration did, in
+    order (`__iomap_dio_rw`: `iomi.processed = iomap_dio_iter(...)`,
+    `dio->size += iomi.processed`). Here a piece served outside the
+    chains (a partial block, a cached block, a hole) added its bytes
+    while earlier runs were only recorded, and the drain then set the
+    count to the end of what it served: a read of 64 blocks returned 54
+    with every page delivered (2026-12-16, fs/ext4/file.rs
+    `ext4_dio_read_batched`). The window is drained before such a piece
+    is served, and a run is resolved again after a drain.
+    `scripts/test/diopress_boot.py --matrix` is the reproducer.
+
+47. A wait for the I/O of a cached object runs without the lock its
+    lookup took. The reference's `__wait_on_buffer` holds no lock; the
+    buffer is referenced by the lookup and the wait follows. Here
+    `bread_async` waited for another caller's in-flight buffer with the
+    bucket lock held, and a sleep under a raw lock is the scheduler's
+    `SCHEDULE-BRACKET-LEAK` panic (2026-12-16, fs/bio.rs). Found by
+    reading; no run has reached the branch.
+
+48. A fixed-size name field is copied up to its NUL and padded with
+    zeros, and it is printed up to its NUL. The reference's
+    `__set_task_comm` is `strscpy_pad`, and `/proc/<pid>/comm` and
+    `PR_GET_NAME` show the name alone. Here `set_comm` wrote one NUL
+    and left the rest of the 16 bytes, and `prctl(PR_SET_NAME)` handed
+    it the whole buffer although `strncpy_from_user` returns the name
+    without its NUL, so bytes of the caller's memory after the name
+    became part of `comm` (2026-12-16, process/task.rs `set_comm`,
+    syscall/process.rs).
+
 - [ ] Reference implementation consulted (diff cites the function)?
 - [ ] A lookup of an object through a table keyed by its address:
       does it compare the object's identity, and does the entry leave
@@ -1524,7 +1645,9 @@ Rules:
       (suite test `proc: the uid and gid maps of a user namespace`)?
 - [ ] A file the reference lets a task write in its own /proc directory:
       is its owner the task (proc_pid_make_inode), or root?
-- [ ] Every errno the change answers: does a test compare it with the- [ ] An exec change: does the initial stack match the reference's
+- [ ] Every errno the change answers: does a test compare it with the
+      reference's?
+- [ ] An exec change: does the initial stack match the reference's
       create_elf_tables item by item (string packing, vector right above
       the lists, random bytes and platform string, AT_PHDR inside the
       mapped image), and does a dynamically linked program and a static
@@ -1582,6 +1705,18 @@ Rules:
       and is the test registered only where the wake of such a thread
       completes before boot does (x86_64; the note at `wake_timer_state`
       in `run_all_tests`)?
+- [ ] A submission, an allocation or a queueing that can be refused for
+      lack of room: does a caller that may sleep wait for a completion
+      and try again, and does a guest probe fill the queue from several
+      tasks at once (guest probe `diopress`)?
+- [ ] A batched transfer that mixes fast runs with pieces served one by
+      one: is the served count changed only once nothing of the batch
+      waits, and does a guest probe read lengths around the batch
+      limits (guest probe `diopress`, `--matrix`)?
+- [ ] A wait for the I/O of a cached object: does it run outside the
+      lock the lookup took?
+- [ ] A name copied into a fixed-size field: is the rest of the field
+      zeroed, and does a reader of the field stop at its NUL?
 
 ## 6. Error handling and panic discipline
 

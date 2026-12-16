@@ -6725,3 +6725,139 @@ against 0.341, datagram sendto 0.521 against 0.691, datagram recv
 with peek 0.611. The node's release path runs when its last reference
 goes; the transaction path gained one compare per object (the
 cookie), and its mismatch print is on the protocol-error path only.
+
+## Futex round (2026-12-16): a waiter woken in its wake window lost
+## the wake (irqstack lane)
+
+Evidence: the probe below on the host kernel (7.0.0) and on the
+kernels before and after the fix; LTP pidns12, pidns16 and pidns31
+alone; the unit test; the gate of the landing of the same day.
+
+1. **A waiter of `FUTEX_WAIT` lost its wake** (`005da3cf9`). The
+   waiter read its woken mark under the bucket lock, released it, and
+   unlinked itself under it again; a `FUTEX_WAKE` between the two took
+   the waiter out and returned 1 for it, and the waiter then answered
+   a pending signal (`EINTR`) or queued itself again. The wake was
+   counted and never delivered, and the waiter's unlink found nothing
+   and left the bucket slot taken. LTP's checkpoint library is a
+   wake-only protocol, so pidns31 (a `SIGUSR1` from a message queue
+   lands first), pidns16 and pidns12 timed out in some scans. The
+   decision now comes out of the unlink, under the bucket lock, as the
+   reference's `futex_wait` does after `futex_wait_queue`; what the
+   wait ended with is looked at in the reference's order (timer,
+   signal, spurious wake). Probe `test/futexsigwake.c`
+   (`scripts/test/futexsigwake_boot.py`), a wake swept over the first
+   12 us after a timer or a signal ends a wait:
+
+   | kernel | timer phase, 20000 waits | signal phase, 300 waits | `futex-remove-miss` prints |
+   |---|---|---|---|
+   | host | 0 lost | 0 lost | |
+   | before, 2 runs | 30 and 28 lost | 2 and 0 lost | 32 and 28 |
+   | after, 2 runs | 0 lost | 0 lost | 0 |
+
+   The three LTP tests alone, five runs with the fix: pass each time.
+
+Taxonomy: safe code; a decision about queue membership taken outside
+the queue's lock. Nothing was corrupted; a wake was lost and a slot
+leaked. Unit test `test_futex_unqueue`, seven cases. The wake path
+gained nothing on its fast path: the mark is read where it was, and
+the unlink's result is examined instead of the mark a second time.
+
+## Direct I/O round (2026-12-16): direct transfers of 64 KiB and more
+## hung or returned old bytes, descriptor windows of the block device
+## overlapped, and two kernel panics of the stock OH image (stack16 and
+## dio-resume lanes)
+
+Evidence: the probes below on the kernels before and after each fix
+(x86_64, KVM, q35, the release image); the stock OH image in series;
+the gate.
+
+1. **A direct write of 64 KiB or more could stay in its block loop
+   forever, holding the ext4 big lock** (`431589e3d`). A run left with
+   length zero (its first block in the buffer cache) passed the
+   pinned-pages arm's "run served" test. Probe `test/dioverify.c`,
+   64 KiB x 40 blocks, 8 threads: stops after 1214 to 1395 steps in 11
+   of 11 runs before; 80 iterations after.
+2. **The first block of a direct run was never compared with the
+   buffer cache** (`c7c54b071`). A direct read returned the disk's old
+   bytes while a dirty buffer held the new ones; a direct write was
+   overwritten by that buffer's write-back. The same probe with the
+   loop fix only: 55 to 59 of 80 iterations wrong (three runs); with
+   the split: 0 wrong (three runs). The batched reader's resume
+   (`ba493af8d`) closes the third way of the same probe's wrong bytes:
+   later blocks of the file recorded into earlier bytes of the buffer.
+3. **Descriptor windows of the PCI block device overlapped**
+   (`b3de7af69`, `50510f8ea`). The overlap test compared each head
+   with the wrong chain's length; the synchronous read, write and flush
+   chains filled their descriptors before the window check; a refused
+   reservation kept its numbers. With 8 MiB buffers and 4 threads the
+   device took a chain whose head was another chain's data descriptor
+   and stopped ("virtio-blk missing headers"); the threads never
+   returned. After: four runs without hang or device error.
+4. **A nanosleep that a signal interrupted could sleep after its wake
+   timer was deleted** (`8f581b4ef`); the scheduler's park check reads
+   the timed-sleep record on every sleep and panicked
+   (`NSLPARK-DEAD-TIMER`, one boot of 150 of the stock image, the same
+   panic once on 2026-12-07). Probe `test/nspin.c`: panic after 6 s
+   before; 406,286 sleeps and 23,616 interruptions after, no panic.
+5. **Every ext4 write carried a 4 KiB frame it did not need**
+   (`08d39087c`): 32 completions of 128 bytes on the stack of
+   `ext4_write_at_core_src`, a frame of 5304 bytes. Boot 91 of the
+   series overflowed the kernel stack in `open(O_TRUNC)` (the write
+   core flushing dirty pages, the scheduler's exit notification on
+   top), killed a task that held a spinlock, and stopped. The frame is
+   728 bytes now. Probe `test/kstackdeep.c`: overflow after 0.42 s in
+   2 of 2 runs before; 20 s, 2009 rounds, 37,091 children, no overflow
+   in 2 of 2 runs after.
+6. **A submission the ring refused for capacity failed with `EIO`
+   instead of waiting** (`124ffd2f8`). In the full LTP scan one
+   refused journal write under ftest01 aborted the journal and the
+   file system answered `EROFS` for the rest of the boot; ftest01
+   alone aborted it in 2 of 2 runs. Probe `test/diopress.c`, four
+   readers and four writers for 20 s: 25839 short reads and the abort
+   before; the scan of this gate has no abort.
+7. **The batched direct read returned fewer bytes than it delivered**
+   (`bd9c3f7b1`): a read of 64 blocks whose last ten came block by
+   block returned 54. The same probe: 20439 short reads before, none in
+   two runs after; the matrix of 38 reads, 10 short before and 38 full
+   after.
+8. **A batched direct read that had delivered nothing answered 0, the
+   end of the file, where the device had refused the request**
+   (`0cf541257`); **`bread_async` waited for an in-flight buffer under
+   the cache bucket lock** (`e0c6909e4`; found by reading); **a task's
+   name was copied without its padding and bytes after it became part
+   of `comm`** (`255ea3aa2`).
+
+Taxonomy: all in safe code. 1 and 4 are a record or a counter
+that did not follow the state it belongs to (a hang under a sleeping
+lock; a panic); 2 is stale data served against the buffer cache
+(data integrity: old bytes read where the file has new ones); 3 is
+the device-side face of a bookkeeping error: kernel memory was not
+written by the kernel out of place, but the device was handed a chain
+whose head another chain had rewritten, which is where a DMA to a
+wrong buffer would come from; 5 is a stack frame over the 16 KiB
+stack. Coding standards rules 40 to 48.
+
+**The stock image in series.** The stock OH image, thirty boots of the release image: the lock
+screen in 30 (27 at 10.1 s, 3 at 8.0 s), no panic, no lockup line,
+no late timer.
+
+**Performance.** Tier 1 of the performance gate, release image: 23 of 24 rows in band on the gate's run (`clock_gettime` 108 ns against 85.5 +-
+17.1); in two isolated reruns that row is 85 and 87 ns, and the
+rows that were out in one rerun are in band in the other. Null
+call 60 to 72 ns, read 385 to 392 ns, write 65 to 70 ns, nanosleep
+of 1 ms p99 1.05 to 1.09 ms, tick 99.5 to 100 per second. Tier 2, release image, two CPUs,
+two boards against the board of the tree before the last five commits:
+pipe ping-pong 0.300 and 0.310 against 0.301, context switch 0.160
+and 0.165 against 0.155, stream write 0.351 and 0.341 against 0.331,
+fork and exec 73.7 and 75.0 against 75.3, write and fsync 6347 and
+6381 against 6366, the other rows within 9 percent but mkdir and
+rmdir (47.6 and 30.7 against 35.4) and unlink (16.2 and 9.6 against
+12.2), which moved in both directions. The capacity wait adds no work
+to a submission that is admitted; the reader drains its window only
+before a piece served outside the chains; the name is zeroed on
+`set_comm` only. The split that starts at the first
+block adds one cache probe per run on the direct paths only; the
+reservation order adds no work; the heap-allocated completions trade
+a 4 KiB stack reservation for one allocation per write of 64 KiB and
+more.

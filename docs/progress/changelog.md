@@ -4,6 +4,119 @@ This document records important changes and fixes to the Rux kernel.
 
 ## [Unreleased]
 
+### 2026-12-16: a futex waiter woken in its wake window lost the wake; LTP pidns31's checkpoint timed out
+
+Three commits, `005da3cf9`, `8b447855d` and `11fedb4c0`. Report:
+`docs/test/2026-12-16-futex-unqueue.md`.
+
+- A waiter of `FUTEX_WAIT` read its woken mark without the bucket lock
+  and then took itself out of the chain; a `FUTEX_WAKE` in that window
+  took the waiter out and returned 1, and the waiter answered the
+  signal that was pending or queued itself again. Nobody woke it a
+  second time. The checkpoint of LTP (a word that never changes) hit
+  it: pidns31, pidns16 and pidns12 timed out in some scans. The
+  decision now comes out of the unlink under the bucket lock, as the
+  reference's `futex_wait` does after `futex_wait_queue`.
+- The probe `futexsigwake` sweeps a wake over the first 12 us after a
+  timer or a signal ends a wait: on main 30 and 28 wakes of 20000 are
+  lost in the timer phase and 2 and 0 of 300 in the signal phase; with
+  the fix none in two runs; the host kernel loses none. The three LTP
+  tests alone pass five times with the fix.
+
+The fix is three of the commits of the landing of the same day; its
+gate is the one of the entry above.
+
+### 2026-12-16: direct I/O of 64 KiB and more hung, returned old bytes or stopped the disk; two kernel panics of the stock OH image
+
+Thirteen kernel commits of two lanes, the probes `819198153` and
+`510de6df2`, and the coding-standard rules 40 to 48. Report:
+`docs/test/2026-12-16-direct-io-and-two-panics.md`.
+
+- A direct write of 64 KiB or more could stay in its block loop
+  forever, holding the ext4 big lock; every other task of the file
+  system waited on it (`431589e3d`). With 64 KiB buffers and 8 threads
+  the direct I/O check stopped after 1214 to 1395 steps in 11 of 11
+  runs; with the fix the same shape completes its 80 iterations.
+- The first block of a direct run was never compared with the buffer
+  cache (`c7c54b071`). A direct read returned the disk's old bytes
+  while a dirty buffer held the new ones, and a direct write was
+  overwritten by that buffer's write-back: 55 to 59 of 80 iterations
+  wrong before, 0 after, three runs each.
+- Descriptor windows of the PCI block device overlapped
+  (`b3de7af69`, `50510f8ea`): the overlap test compared each head with
+  the wrong chain's length, the synchronous chains filled their
+  descriptors before the window check, and a refused reservation kept
+  its numbers. With 8 MiB buffers and 4 threads the device took a
+  chain whose head was another chain's data descriptor, stopped with
+  "virtio-blk missing headers", and the threads never returned; with
+  the fixes four runs without hang or device error.
+- The batched direct read resumes where its data stopped (`ba493af8d`):
+  the window's descriptor budget left runs unserved and the outer loop
+  recorded later blocks of the file into earlier bytes of the buffer.
+- A nanosleep that a signal interrupted could sleep after its wake
+  timer was deleted, and the scheduler's park check panicked
+  (`NSLPARK-DEAD-TIMER`; one boot of 150 of the stock image;
+  `8f581b4ef`). The probe `nspin` panics the kernel without the fix
+  after 6 s; with it 406,286 sleeps and 23,616 interruptions pass
+  without one.
+- Every ext4 write carried a 4 KiB frame it did not need (`08d39087c`):
+  the frame of `ext4_write_at_core_src` is 5304 bytes before and 728
+  after. Boot 91 of the series overflowed the kernel stack in
+  `open(O_TRUNC)`, killed a task that held a spinlock, and stopped;
+  the probe `kstackdeep` does the same after 0.42 s in 2 of 2 runs
+  without the fix and runs 20 s with 37,091 children without an
+  overflow in 2 of 2 runs with it.
+
+- A submission the device's ring refused for capacity was retried at
+  once and then failed (`124ffd2f8`): in the full LTP scan one refused
+  journal write under ftest01 aborted the journal and the file system
+  answered `EROFS` for the rest of the boot. A task that may sleep now
+  waits for the next completion; the scan of this gate has no abort.
+- The batched direct read returned fewer bytes than it delivered and
+  cut its runs at clean cached blocks as well (`bd9c3f7b1`): a matrix
+  of 38 direct reads over a file written buffered came back short for
+  10 reads before and full for all 38 after; four readers against four
+  writers that fsync, 20439 short reads before and none in two runs
+  after; the direct I/O check with 8 MiB buffers and 4 threads failed
+  before and passes 8 of 8 iterations.
+- A batched direct read that had delivered nothing answered 0, the end
+  of the file, where the device had refused the request
+  (`0cf541257`).
+- `bread_async` waited for an in-flight buffer under the cache bucket
+  lock (`e0c6909e4`), and a task's name was copied without its padding
+  (`255ea3aa2`; the stock image's `usb_host` printed as "usb_host
+  PATH=/...").
+
+Still open from this round: `ftest01`, `ftest05` and `ftest07` fail on
+main as well (a write-back that raced a truncate, and the cached size
+after a truncate); two causes are found and the fix is not done; see
+the report.
+
+The stock OH image, thirty boots of the release image: the lock
+screen in 30 (27 at 10.1 s, 3 at 8.0 s), no panic, no lockup line,
+no late timer.
+
+Gate: x86_64 debug and release, riscv64 and aarch64 build; the minimal
+system boots at 2G, 4G and 8G; the riscv64 regression boot passes; unit
+suites 3307 of 3307 on x86_64 and 3419 of 3419 on riscv64.
+Tier 1 of the performance gate, release image: 23 of 24 rows in band on the gate's run (`clock_gettime` 108 ns against 85.5 +-
+17.1); in two isolated reruns that row is 85 and 87 ns, and the
+rows that were out in one rerun are in band in the other. Null
+call 60 to 72 ns, read 385 to 392 ns, write 65 to 70 ns, nanosleep
+of 1 ms p99 1.05 to 1.09 ms, tick 99.5 to 100 per second. Tier 2, release image, two CPUs, two boards against the board of the
+tree before the last five commits: pipe ping-pong 0.300 and 0.310
+against 0.301, context switch 0.160 and 0.165 against 0.155, stream
+write 0.351 and 0.341 against 0.331, fork and exec 73.7 and 75.0
+against 75.3, write and fsync 6347 and 6381 against 6366, the other
+rows within 9 percent but mkdir and rmdir (47.6 and 30.7 against 35.4)
+and unlink (16.2 and 9.6 against 12.2), which moved in both directions.
+LTP over the full list on the debug image: 1121 pass (main's scan:
+1100), 24 tests better (among them `dio_read`, `diotest1`, `2`,
+`3`, `5`, `6`, `pidns12`, `select02`); of the 8 worse, 6 now run
+where main's scan could not execute them or are killed at the
+wall clock instead of timing out, and `send02` and `setrlimit06`
+pass twice alone. No journal abort in the scan.
+
 ### 2026-12-16: a destroyed object's binder node outlived it and took the next object at its address
 
 Two kernel commits, `d2c732619` and `32a5723d8`, and the probe's
