@@ -226,21 +226,61 @@ fn shm_live_ids() -> u64 {
         .count() as u64
 }
 
-/// Whether a shm id has been removed (IPC_RMID'd) or no longer exists.
+/// The unmap half of the remap_file_pages() emulation on a System V shared
+/// memory mapping (the reference's do_remap_file_pages unmaps the range
+/// and maps the file back in).
 ///
-/// Used by the remap_file_pages() emulation: Linux's post-4.0 emulation
-/// (mm/mmap.c) tears the mapping down and re-establishes it with
-/// do_mmap(); when the segment was IPC_RMID'd in the window, the last
-/// attachment reference dies with the unmap and the remap fails — which
-/// is exactly what LTP shmctl05's race loop expects (`EIDRM`/`EINVAL`).
-pub fn shm_id_removed(shmid: i32) -> bool {
-    match SHM_IDS.find(shmid) {
-        None => true,
-        Some(idx) => {
-            let slots = SHM_IDS.slots.lock();
-            slots[idx].as_ref().map(|e| e.deleted).unwrap_or(true)
+/// The unmap drops one attachment and destroys a segment marked for
+/// removal when that was its last one, so the map back has no id to open.
+/// Returns true when the caller must unmap the range and fail with EIDRM:
+/// the id is gone, or the mapping was the last attachment of a marked
+/// segment (destroyed here). Returns false when the map back succeeds and
+/// the mapping stays as it is.
+///
+/// Until 2026-12-17 this answered by the slot's `deleted` flag alone. An
+/// IPC_RMID on a segment that is still attached only marks it, so the
+/// flag was never set while a mapping existed, the call returned 0 for as
+/// long as the mapping lived, and LTP shmctl05 (which repeats the call
+/// until it stops returning 0) was killed by its watchdog at 30 s.
+pub fn remap_file_pages(shmid: i32) -> bool {
+    // find_including_deleted: the segment may be RMID-marked.
+    let idx = match SHM_IDS.find_including_deleted(shmid) {
+        Some(i) => i,
+        None => return true,
+    };
+    let mut should_free = false;
+    {
+        let mut slots = SHM_IDS.slots.lock();
+        let Some(ref mut entry) = slots[idx] else {
+            return true;
+        };
+        if entry.deleted {
+            return true;
+        }
+        let inner = &mut entry.inner;
+        let now = ipc_current_time();
+        // The close of the mapping: one attachment less.
+        inner.shm_dtime.store(now, Ordering::Relaxed);
+        inner.lpid.store(crate::process::current_pid(), Ordering::Relaxed);
+        if inner.marked_destroy.load(Ordering::Relaxed) != 0
+            && inner.nattch.load(Ordering::Relaxed) == 1
+        {
+            inner.nattch.fetch_sub(1, Ordering::Relaxed);
+            // Mark deleted while still holding the lock, so that no new
+            // attachment can start against the segment being freed.
+            entry.deleted = true;
+            SHM_IDS.count.fetch_sub(1, Ordering::Relaxed);
+            should_free = true;
+        } else {
+            // The map back opens the segment again.
+            inner.shm_atime.store(now, Ordering::Relaxed);
         }
     }
+    // Slot lock released: the slot can be freed now.
+    if should_free {
+        SHM_IDS.free_slot(shmid);
+    }
+    should_free
 }
 
 fn get_current_pid() -> u32 {

@@ -4205,13 +4205,18 @@ pub fn sys_remap_file_pages(args: [u64; 6]) -> i64 {
 
     match vma.vma_type() {
         VmaType::SharedMemory => {
-            // shmat() stores the shmid in the VMA (set_file_fd). A removed
-            // segment fails the remap like Linux's unmap+remap emulation.
+            // shmat() stores the shmid in the VMA (set_file_fd). The
+            // reference emulates the call by unmapping the range and
+            // mapping the file back; when the unmap takes the last
+            // attachment of a removed segment, the map back fails and
+            // the range stays unmapped.
             let shmid = vma.file_fd();
-            if crate::ipc::sysv_shm::shm_id_removed(shmid) {
+            if crate::ipc::sysv_shm::remap_file_pages(shmid) {
+                let _ = aspace.munmap(crate::mm::page::VirtAddr::new(start), end - start);
+                crate::arch::mm::flush_tlb_all();
                 return -errno::EIDRM as i64;
             }
-            // Live segment, identity remap: mapping unchanged.
+            // The segment stays and the mapping is unchanged.
             0
         }
         // File-backed shared mappings: identity remap is a no-op (the
