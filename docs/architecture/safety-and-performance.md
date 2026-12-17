@@ -6861,3 +6861,56 @@ block adds one cache probe per run on the direct paths only; the
 reservation order adds no work; the heap-allocated completions trade
 a 4 KiB stack reservation for one allocation per write of 64 KiB and
 more.
+
+## Timer slack round (2026-12-17): the two timer slack options of prctl
+## were swapped and a read of the slack set it (ltp-hangs lane)
+
+Evidence: LTP on x86_64 with KVM, each test alone before and after; the
+full LTP list on the scan kernel of the fixed tree against the last
+accepted run (the tree of `624d98489`); the gate.
+
+1. **A read of the timer slack stored the caller's unused second
+   argument as the slack** (`383237e12`). `PR_GET_TIMERSLACK` is
+   option 30 and `PR_SET_TIMERSLACK` is 29 in the reference's header;
+   here the two arms had been swapped on 2026-12-04. LTP's timer test
+   framework reads the slack at setup with no second argument: a
+   breakpoint on the sleep of its child shows a request of 1 ms armed
+   for 140737.8 s, the request rounded up to a multiple of 2^47-1
+   nanoseconds. nanosleep01 and clock_nanosleep02 alone, before:
+   killed by the watchdog at 30 s; after: 7 and 7 passed, the slack
+   read as 50 us. prctl08 before: 6 passed, 4 failed; after: 10
+   passed. prctl09 before: killed; after: 7 passed.
+2. **A realtime task's `PR_SET_TIMERSLACK` is left alone**, as in the
+   reference. No test exercises it: LTP has none, and the unit suite's
+   runner is not a realtime task. Honest gap.
+3. **The full LTP list**: 1126 passed, 184 failed, 26 killed by a
+   signal, 3 scan timeouts, 449 not configured, 3 not executed, 4
+   warnings, against the last accepted run's 1121, 189, 27, 2, 449, 3
+   and 4. Four rows are better (the tests above) and two rows that
+   failed in the last run under host load pass again (send02,
+   setrlimit06). Two rows were worse in this scan and were rerun alone:
+   pselect01 passes 3 of 3 (its 1 ms waits ran with two other virtual
+   machines of other sessions on the host), fanotify13 is skipped 2 of
+   2 (skipped or killed in every earlier run).
+
+**What did not change.** The sleep still rounds its length up to a
+multiple of the slack. The reference applies the slack as a range on
+the deadline instead; the two differ for a slack set by a caller that
+does not divide the length. Not addressed here.
+
+**Performance.** Tier 1 of the performance gate, release image: with
+one virtual machine of another session up, 25 of 26 rows in band and
+`syscalls_per_s` 5604 against a floor of 5654; rerun alone on a host
+without another virtual machine: 26 of 26, `syscalls_per_s` 8303. Null
+call 65 and 66 ns, `clock_gettime` 84 and 86 ns, read 394 and 406 ns,
+write 65 and 67 ns, `nanosleep` of 1 ms p99 1.054 and 1.059 ms, tick
+100 per second on both CPUs, census 8 and 0. The change is two match
+arms of a call that no hot path makes.
+
+**The gate.** Builds of x86_64 (debug and release), riscv64 and
+aarch64; the riscv64 boot check; the unit suite on x86_64 and riscv64,
+all passed. The unit suite on aarch64 panics in its extent tree walk
+test on main without this change as well: the test hands a shifted
+buffer to `extent_node_step`, which forms a reference to the header
+from it (`fs/ext4/extent.rs`, `node_header`). Not fixed by this round;
+it is the next one.

@@ -4,6 +4,30 @@ This document records important changes and fixes to the Rux kernel.
 
 ## [Unreleased]
 
+### 2026-12-17: the two timer slack options of prctl were swapped; LTP's nanosleep and clock_nanosleep tests never returned
+
+One commit, `383237e12`. Report:
+`docs/test/2026-12-17-prctl-timerslack.md`.
+
+- `prctl(PR_SET_TIMERSLACK)` is option 29 and `prctl(PR_GET_TIMERSLACK)`
+  is 30; since 2026-12-04 the two were swapped. A caller that only
+  read the slack stored the unused second argument of its call as the
+  slack. LTP's timer test framework does so at setup and stored
+  2^47-1 nanoseconds, and its 1 ms `nanosleep` was rounded up to
+  140737 s: nanosleep01 and clock_nanosleep02 were killed by their
+  watchdog, prctl08 read 0 as the child's slack and prctl09 could not
+  set its own. `PR_SET_TIMERSLACK` also leaves a realtime task's slack
+  alone now, as the reference does.
+- The four tests alone, before: killed, killed, 6 of 10 passed,
+  killed; after: 7, 7, 10 and 7 passed. The full LTP list on the same
+  scan kernel class as the last accepted run: 1126 passed against
+  1121, 184 failed against 189; the two rows that were worse were
+  rerun alone and pass, or are skipped as in every earlier run.
+- Two more of the tests killed by the watchdog are not a kernel
+  defect: the guest's LTP is built with musl, whose `sigtimedwait`
+  repeats the call after `EINTR` while the first case of the test
+  waits for that error (sigtimedwait01, sigwaitinfo01).
+
 ### 2026-12-16: a futex waiter woken in its wake window lost the wake; LTP pidns31's checkpoint timed out
 
 Three commits, `005da3cf9`, `8b447855d` and `11fedb4c0`. Report:

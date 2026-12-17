@@ -1548,6 +1548,21 @@ Rules:
     became part of `comm` (2026-12-16, process/task.rs `set_comm`,
     syscall/process.rs).
 
+49. An option of a multiplexed call is taken by the number the
+    reference's header gives it, and an option that only reads changes
+    nothing. The reference's `PR_SET_TIMERSLACK` is 29 and
+    `PR_GET_TIMERSLACK` is 30; `PR_GET_TIMERSLACK` returns the slack
+    and never looks at the second argument, and `PR_SET_TIMERSLACK`
+    leaves a realtime task alone and takes 0 as "back to the default"
+    (`kernel/sys.c`). Here the two arms were swapped on 2026-12-04 by a
+    commit that did not open the header, so a reader of the slack
+    stored the unused second argument of its call as the slack; LTP's
+    timer test framework reads the slack at setup, stored 2^47-1
+    nanoseconds, and its 1 ms sleeps were rounded up to 140737 s
+    (2026-12-17, syscall/process.rs `sys_prctl`). LTP nanosleep01,
+    clock_nanosleep02, prctl08 and prctl09 are the tests; prctl08 and
+    prctl09 read the slack back after each option.
+
 - [ ] Reference implementation consulted (diff cites the function)?
 - [ ] A lookup of an object through a table keyed by its address:
       does it compare the object's identity, and does the entry leave
@@ -1717,6 +1732,15 @@ Rules:
       lock the lookup took?
 - [ ] A name copied into a fixed-size field: is the rest of the field
       zeroed, and does a reader of the field stop at its NUL?
+- [ ] An option of `prctl`, `fcntl`, `ioctl` or another multiplexed
+      call added or rewritten: is its number read from the reference's
+      header in the same change, does an option that reads leave every
+      field as it found it, and does a test call each option of the
+      rewrite and read the state back?
+- [ ] A wait that is orders of magnitude too long, with a clock and a
+      timer wheel that answer: is the size the wait was armed with
+      read back against the request, and is the field that sized it
+      traced to the call that last wrote it?
 
 ## 6. Error handling and panic discipline
 
