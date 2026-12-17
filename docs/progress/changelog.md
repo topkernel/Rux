@@ -4,6 +4,35 @@ This document records important changes and fixes to the Rux kernel.
 
 ## [Unreleased]
 
+### 2026-12-17: an unmount reported nothing to inotify, and an unaligned extent buffer stopped the aarch64 unit suite
+
+Two commits, `cc45cb7ed` and `5897ea43b`. Report:
+`docs/test/2026-12-17-inotify-unmount-extent-alignment.md`.
+
+- `umount` reported no `IN_UNMOUNT` and no `IN_IGNORED` to the watches
+  on the filesystem that went away. The reference reports both for
+  every watch and drops the watch (`fsnotify_unmount_inodes`). LTP
+  inotify03 reads the events of an unmount with a blocking `read` and
+  was killed by its watchdog at 30 s in every scan; it passes 3 of 3
+  now. The reports are made when the last mount of the filesystem
+  instance has left the mount table (`fs/vfs.rs` `vfs_umount`,
+  `fs/inotify.rs` `notify_unmount`).
+- The extent tree walker formed typed references to a node buffer
+  without checking the buffer's alignment. The debug build of the unit
+  suite for aarch64 checks the alignment of a reference, and its
+  extent tree walk test hands the walker a buffer shifted by one byte:
+  the suite stopped there on every run (`PANIC: misaligned pointer
+  dereference`). The walker answers `EIO` to such a buffer now
+  (`fs/ext4/extent.rs` `extent_node_step`); the suite runs to its end,
+  3158 passed and 3 failed (the `kprobe` argument capture tests behind
+  the former panic point, not looked at yet).
+- The full LTP list: 1126 passed, 184 failed, 26 killed by a signal, 3
+  scan timeouts, 449 not configured, the same totals as the last
+  accepted run. Two rows are better (inotify03, pselect01). Two rows were worse in that scan and
+  were rerun alone: send02 passes 5 of 5, and select02 is intermittent
+  on the last accepted kernel as well (under the scan runner alone it
+  fails 1 of 3 there and 2 of 2 here).
+
 ### 2026-12-17: the two timer slack options of prctl were swapped; LTP's nanosleep and clock_nanosleep tests never returned
 
 One commit, `383237e12`. Report:

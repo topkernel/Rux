@@ -6914,3 +6914,57 @@ test on main without this change as well: the test hands a shifted
 buffer to `extent_node_step`, which forms a reference to the header
 from it (`fs/ext4/extent.rs`, `node_header`). Not fixed by this round;
 it is the next one.
+
+## Inotify unmount and extent alignment round (2026-12-17): an unmount
+## reported nothing to its watchers, and a node buffer off its
+## alignment stopped the aarch64 unit suite (ltp-inotify lane)
+
+Evidence: LTP on x86_64 with KVM, each test alone before and after; the
+full LTP list on the scan kernel of the fixed tree against the last
+accepted run; the gate.
+
+1. **An unmount reports `IN_UNMOUNT` and `IN_IGNORED` to the watches
+   of the filesystem and drops them** (`cc45cb7ed`), as the reference's
+   `fsnotify_unmount_inodes` does. LTP inotify03 alone, before: killed
+   by its watchdog at 30 s, blocked in the `read` after the unmount;
+   after: 3 passed, twice. The reports are made when the last mount of
+   the filesystem instance has left the mount table.
+2. **An extent node buffer off the alignment of its fields is `EIO`
+   before any typed view of it is formed** (`5897ea43b`). The unit
+   suite for aarch64, before: `PANIC: misaligned pointer dereference`
+   in its extent tree walk test, on main without this change as well;
+   after: the suite runs to its end, 3158 passed and 3 failed (three
+   `kprobe` argument capture tests that were behind the panic point).
+3. **The full LTP list**: 1126 passed, 184 failed, 26 killed by a
+   signal, 3 scan timeouts, 449 not configured, 3 not executed, 4
+   warnings; the last accepted run has the same seven numbers. Two rows
+   are better (inotify03; pselect01, which failed one wait in the last
+   run with other virtual machines of other sessions on the host). Two
+   rows were worse in this scan and were rerun alone: send02 passes 5 of 5 alone (two on this
+   kernel, three on the last accepted one), so its scan failure was host
+   load. select02 is intermittent on both kernels: under the scan runner
+   alone it fails 2 of 2 on this kernel and 1 of 3 on the last accepted
+   one (run directly, 1 of 3 and 1 of 4), always in its two longest
+   sleeps (25 ms and 100 ms). Not a change of this round; the cause of
+   the late wake-up is not known.
+
+**What did not change.** A detached mount (`MNT_DETACH`) reports the
+unmount at the moment it leaves the mount table, not when its last open
+file goes; no test of the list tells the two apart. inotify07 and
+inotify08 stop in their setup at an overlayfs mount.
+
+**Performance.** Tier 1 on the release image, host without
+another virtual machine: 26 of 26 rows in band, `syscalls_per_s` 8249;
+null call 70 ns, `clock_gettime` 85 ns, read 384 ns, write 66 ns,
+`nanosleep` of 1 ms p99 1.055 ms, tick 100 and 99.5 per second, census
+8 and 0. Tier 2: one pbench board of this kernel against one of the
+last accepted kernel in the same quiet window (`p1_null` and `p1_clock`
+equal): every row within 20 percent or better; the largest change for
+the worse is `p6_mkdrmdir` 41.4 to 47.1 us, and `p7_sleep1ms` went from
+4.264 to 3.332 us. One board each. The two changes are on the unmount
+path and add one alignment test to the extent node walk.
+
+**The gate.** Builds of x86_64 (debug and release), riscv64 and
+aarch64; the riscv64 boot check; the unit suite on x86_64 (3308
+passed), riscv64 (3420 passed) and aarch64 (3158 passed, 3 failed, the
+tests of item 2).

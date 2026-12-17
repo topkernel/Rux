@@ -318,6 +318,19 @@ Rules:
    4096 B/s), pinned by `kernel/src/tests/blkdev_request.rs`
    (15df8ae5b, 8c0e0ca21). A late-completion drain applies the same test
    the wait applies; a chain abandoned unfinished keeps its memory.
+16. A typed view of a byte buffer (a reference to a packed on-disk
+    structure, or to the fields read through it) is formed only after
+    the buffer's address is checked against the strictest alignment of
+    the types it will be read as. A buffer off that alignment is not a
+    node, a header or an entry, and the caller gets the I/O error an
+    unreadable buffer gets. Precedent (2026-12-17, `fs/ext4/extent.rs`
+    `extent_node_step`): `node_header` formed a `&Ext4ExtentHeader` from
+    a byte pointer. The debug build of the unit suite for aarch64 checks
+    the alignment of a reference, and its extent tree walk test, which
+    hands the walker a buffer shifted by one byte on purpose, stopped
+    the whole suite there (`PANIC: misaligned pointer dereference`),
+    with three failing tests hidden behind it. x86_64 and riscv64 read
+    the same view without a word. Suite test `ext4 extent tree walk`.
 
 Review for:
 - [ ] New unsafe? Right file, per-statement granularity, INV comment
@@ -364,6 +377,10 @@ Review for:
       one contiguous block? The reclaim list as one doubling array
       asked for 4 MiB with 58 MiB free in blocks of at most 16 KiB
       (2026-12-12); it is chunks of 16 KiB now.
+- [ ] A reference formed from a byte buffer: is the buffer's address
+      checked against the alignment of the type before the reference
+      exists, on every path that forms one, and does a test hand in a
+      buffer off the alignment?
 
 ## 3. Concurrency and lock discipline
 
@@ -1563,6 +1580,18 @@ Rules:
     clock_nanosleep02, prctl08 and prctl09 are the tests; prctl08 and
     prctl09 read the slack back after each option.
 
+50. An operation that takes an object away reports that to whoever
+    asked to be told about the object, at the moment the object goes.
+    The reference's teardown path of the object is the list of those
+    reports; for an unmount it is `fsnotify_unmount_inodes`: `IN_UNMOUNT`
+    and then `IN_IGNORED` for every watch, and the watch is gone.
+    Precedent (2026-12-17, `fs/vfs.rs` `vfs_umount`, `fs/inotify.rs`
+    `notify_unmount`): the unmount detached the mount and said nothing.
+    LTP inotify03, which reads the events of the unmount with a blocking
+    `read`, was killed by its watchdog at 30 s in every scan. The
+    reports are made when the last mount of the filesystem instance has
+    left the mount table.
+
 - [ ] Reference implementation consulted (diff cites the function)?
 - [ ] A lookup of an object through a table keyed by its address:
       does it compare the object's identity, and does the entry leave
@@ -1737,6 +1766,10 @@ Rules:
       header in the same change, does an option that reads leave every
       field as it found it, and does a test call each option of the
       rewrite and read the state back?
+- [ ] A path that removes an object others can watch or hold (a mount,
+      a device, a queue): does it make every report the reference's own
+      teardown path makes, named from that path's source in the same
+      change, and does a test wait for each report?
 - [ ] A wait that is orders of magnitude too long, with a clock and a
       timer wheel that answer: is the size the wait was armed with
       read back against the request, and is the field that sized it
