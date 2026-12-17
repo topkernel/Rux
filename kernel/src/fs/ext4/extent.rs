@@ -695,11 +695,20 @@ const MAX_EXTENT_DEPTH: u32 = 5;
 /// for `logical_block`. Both count fields come from disk and may be
 /// forged on a corrupted image: eh_entries is bounded by eh_max, and
 /// eh_max by the block's entry capacity ((block_size - 12) / 12 slots).
+///
+/// The node is read through typed views of its bytes (the header, then
+/// the entries), which is sound only over a buffer aligned like the
+/// on-disk structures. Every reader hands in a block buffer, which is;
+/// a buffer shifted off that alignment is not a node and answers EIO
+/// before any view of it is formed.
 pub(crate) fn extent_node_step(
     data: &[u8],
     logical_block: u64,
     block_size: usize,
 ) -> Result<ExtentNodeStep, i32> {
+    if !node_aligned(data) {
+        return Err(errno::Errno::IOError.as_neg_i32());
+    }
     let header = node_header(data);
 
     if header.eh_magic != EXT4_EXT_MAGIC {
@@ -863,13 +872,28 @@ fn external_node_cap(fs: &crate::fs::ext4::Ext4FileSystem) -> usize {
 // The header accessors assert the 12-byte minimum: every caller passes
 // an i_block (60 B) or a full block, and a too-small buffer was UB
 // before, not a value path.
+//
+// The views also need the buffer aligned like the on-disk fields (the
+// u32 of an entry). That holds for every buffer the readers pass (a
+// block buffer, the u32-aligned i_block array); `node_aligned` is the
+// check for a byte buffer of unknown origin, used by `extent_node_step`.
+
+/// Is `data` aligned the way an on-disk node is (the alignment of its
+/// widest field)? A typed view of it may be formed only then.
+fn node_aligned(data: &[u8]) -> bool {
+    let need = core::mem::align_of::<Ext4ExtentHeader>()
+        .max(core::mem::align_of::<Ext4Extent>())
+        .max(core::mem::align_of::<Ext4ExtentIdx>());
+    data.as_ptr() as usize & (need - 1) == 0
+}
 
 fn node_header(data: &[u8]) -> &Ext4ExtentHeader {
     assert!(
         data.len() >= core::mem::size_of::<Ext4ExtentHeader>(),
         "extent node buffer smaller than its header"
     );
-    // repr(C) on-disk layout; size asserted above.
+    // repr(C) on-disk layout; size asserted above, alignment is the
+    // caller's (see `node_aligned`).
     crate::fs::edges::raw_ref(data.as_ptr() as *const Ext4ExtentHeader)
 }
 

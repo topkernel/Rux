@@ -131,8 +131,15 @@ pub fn test_ext4_extent_walk() {
     test_assert_eq!(extent_node_step(&tree[&501], 4, 4096), Ok(ExtentNodeStep::Hole), "ext4w: leaf without a match");
 
     // ---- forged headers --------------------------------------------------
+    // A buffer shifted off the alignment of the on-disk fields is not a
+    // node: EIO before any typed view of it is formed (a view of an
+    // unaligned buffer is undefined, and the suite build for aarch64
+    // checks alignment).
     let bad = node(0, 1, MAX_SLOTS_4K);
-    test_assert_eq!(extent_node_step(&bad[1..], 0, 4096), Err(EIO), "ext4w: shifted buffer fails the magic");
+    test_assert_eq!(extent_node_step(&bad[1..], 0, 4096), Err(EIO), "ext4w: shifted buffer is not a node");
+    let mut bad = node(0, 1, MAX_SLOTS_4K);
+    wr16(&mut bad, 0, MAGIC ^ 0xffff);
+    test_assert_eq!(extent_node_step(&bad, 0, 4096), Err(EIO), "ext4w: wrong magic on an aligned buffer");
     let mut bad = node(0, 3, 2);
     bad[HDR..HDR + 36].copy_from_slice(&leaf(&[(0, 1, 1), (1, 1, 2), (2, 1, 3)])[HDR..HDR + 36]);
     test_assert_eq!(extent_node_step(&bad, 0, 4096), Err(EIO), "ext4w: more entries than eh_max");
