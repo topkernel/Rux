@@ -987,7 +987,31 @@ pub fn vfs_umount(mountpoint: &str, lazy: bool, nofollow: bool) -> Result<(), i3
     // dead mount's page cache. Best-effort: an EIO from the final device
     // cache persist does not fail an otherwise-complete unmount.
     let _ = sync_dirty_filesystems();
+    inotify_instance_detached(&mnt);
     Ok(())
+}
+
+/// A mount just left the registry. When no other mount of the same
+/// filesystem instance is attached any more (a bind mount still attached
+/// keeps it, as the reference's superblock stays alive), the inotify
+/// watches on that instance are told the filesystem went away
+/// (IN_UNMOUNT, IN_IGNORED) and are dropped, as the reference's
+/// fsnotify_unmount_inodes does when the superblock shuts down.
+fn inotify_instance_detached(mnt: &Arc<VfsMountInternal>) {
+    let fs_id = match mnt.root.get_inode() {
+        Some(i) => i.fs_id,
+        None => return,
+    };
+    let still_mounted = {
+        let state = VFS_STATE.lock();
+        state
+            .mounts
+            .iter()
+            .any(|m| m.root.get_inode().is_some_and(|i| i.fs_id == fs_id))
+    };
+    if !still_mounted {
+        crate::fs::inotify::notify_unmount(fs_id);
+    }
 }
 
 /// sc98: detach one known mount OBJECT (namespace-teardown path —
@@ -1002,6 +1026,8 @@ pub fn vfs_umount_object(mnt: &Arc<VfsMountInternal>) {
         // inode instead) or already torn down: just drop the registry row.
         let mut state = VFS_STATE.lock();
         state.mounts.retain(|m| !Arc::ptr_eq(m, mnt));
+        drop(state);
+        inotify_instance_detached(mnt);
         return;
     };
     {
@@ -1026,6 +1052,8 @@ pub fn vfs_umount_object(mnt: &Arc<VfsMountInternal>) {
                 let mut state = VFS_STATE.lock();
                 state.mounts.retain(|m| !Arc::ptr_eq(m, mnt));
                 mount_index_remove(&mut state, mnt, &mp);
+                drop(state);
+                inotify_instance_detached(mnt);
                 return;
             }
             *cur = None;
@@ -1068,6 +1096,7 @@ pub fn vfs_umount_object(mnt: &Arc<VfsMountInternal>) {
         }
     }
     mnt.root.clear_mountpoint_back();
+    inotify_instance_detached(mnt);
 }
 
 /// Relative component names from `anc` down to `d` (exclusive of `anc`),

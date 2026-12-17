@@ -428,6 +428,44 @@ pub fn notify_ex(
     }
 }
 
+/// A filesystem instance left the mount table: every watch on one of its
+/// inodes is told so in the reference's order (fsnotify_unmount_inodes),
+/// IN_UNMOUNT and then IN_IGNORED, and the watch is dropped whatever its
+/// mask requested. inotify_rm_watch(2) on such a wd answers EINVAL
+/// afterwards. The caller passes the instance identity (`Inode::fs_id`)
+/// and calls only once no mount of that instance is left (a bind mount
+/// that is still attached keeps the instance alive, as the reference's
+/// superblock does).
+pub fn notify_unmount(fs_id: u64) {
+    if WATCH_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    // Lock order registry -> inner (same as notify_ex): the events are
+    // queued while the registrations are still in the table, then the
+    // registrations and the per-instance watches are dropped.
+    let victims: Vec<(Arc<InotifyInstance>, i32)> = {
+        let registry = WATCH_REGISTRY.lock();
+        registry
+            .iter()
+            .filter(|r| r.key.0 == fs_id)
+            .map(|r| (Arc::clone(&r.instance), r.wd))
+            .collect()
+    };
+    if victims.is_empty() {
+        return;
+    }
+    for (instance, wd) in &victims {
+        instance.enqueue(*wd, IN_UNMOUNT, 0, None, false);
+        instance.enqueue(*wd, IN_IGNORED, 0, None, false);
+    }
+    for (instance, _) in &victims {
+        instance.inner.lock().watches.retain(|w| w.key.0 != fs_id);
+    }
+    let mut registry = WATCH_REGISTRY.lock();
+    registry.retain(|r| r.key.0 != fs_id);
+    WATCH_COUNT.store(registry.len(), Ordering::Release);
+}
+
 /// Notify through a File: extracts the subject inode plus the parent
 /// dentry/name so directory watches see named events. Used for
 /// IN_OPEN/IN_ACCESS/IN_MODIFY/IN_CLOSE_* on the read/write/close paths.
