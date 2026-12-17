@@ -1341,40 +1341,43 @@ pub static GLOBAL_EXT4_FS: core::sync::atomic::AtomicPtr<Ext4FileSystem> =
 //
 // This registry is the liveness authority: an instance is registered when
 // it is mounted and unregistered BEFORE its box is freed.
+//
+// The table grows with the number of instances. Until 2026-12-17 it had
+// eight rows: every freshly formatted loop image that is mounted takes one
+// (a new superblock is a new instance; the per-device reuse table only
+// serves an image whose superblock did not change), and a row is not
+// given up before its box is freed, which the loop instances never are
+// (see mount_loop_instance). Eight such mounts in one boot filled the
+// table: in one run of the LTP list eleven of its eighteen chunks
+// printed the "registry full" warning, up to 32 times. Every later
+// instance was then refused by the three resolvers below, which answer
+// from the inode cache alone for such a filesystem. No loss was
+// reproduced from that (8 MB written to the ninth instance of a boot,
+// by write and by a shared mapping, then 2048 other files, sync,
+// unmount and a read of the device back: no bad block in either). The
+// refusal is wrong by the registry's own contract, and the warning is
+// gone.
 
-const EXT4_INSTANCE_SLOTS: usize = 8;
-static EXT4_INSTANCES: [core::sync::atomic::AtomicPtr<Ext4FileSystem>; EXT4_INSTANCE_SLOTS] =
-    [const { core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()) }; EXT4_INSTANCE_SLOTS];
+// The rows are addresses (a raw pointer is not shareable between
+// tasks, an integer is).
+static EXT4_INSTANCES: Spinlock<alloc::vec::Vec<usize>> = Spinlock::new(alloc::vec::Vec::new());
 
 /// Register a live ext4 instance (called right after the instance is
 /// created and its pointer published).
 pub fn ext4_instance_register(fs_ptr: *mut Ext4FileSystem) {
-    use core::sync::atomic::Ordering;
     if fs_ptr.is_null() {
         return;
     }
-    for slot in EXT4_INSTANCES.iter() {
-        if slot.load(Ordering::Acquire).is_null() {
-            slot.store(fs_ptr, Ordering::Release);
-            return;
-        }
+    let mut table = EXT4_INSTANCES.lock();
+    if !table.contains(&(fs_ptr as usize)) {
+        table.push(fs_ptr as usize);
     }
-    // Registry full: the instance stays usable through the pointer paths
-    // (the mount table keeps it alive); the writeback resolver will simply
-    // refuse to materialize an inode for it rather than risk a stale
-    // dereference.
-    crate::pr_warn!("ext4: instance registry full ({} slots)", EXT4_INSTANCE_SLOTS);
 }
 
 /// Unregister an instance BEFORE its box is freed.
 pub fn ext4_instance_unregister(fs_ptr: *mut Ext4FileSystem) {
-    use core::sync::atomic::Ordering;
-    for slot in EXT4_INSTANCES.iter() {
-        if slot.load(Ordering::Acquire) == fs_ptr {
-            slot.store(core::ptr::null_mut(), Ordering::Release);
-            return;
-        }
-    }
+    let mut table = EXT4_INSTANCES.lock();
+    table.retain(|p| *p != fs_ptr as usize);
 }
 
 /// Resolve a page-cache `fs_id` (the instance pointer) to a LIVE instance.
@@ -1382,20 +1385,15 @@ pub fn ext4_instance_unregister(fs_ptr: *mut Ext4FileSystem) {
 /// Returns None for an id that is not a registered instance — a stale
 /// page-cache entry must never dereference a freed filesystem.
 pub fn ext4_instance_from_id(fs_id: u64) -> Option<&'static Ext4FileSystem> {
-    use core::sync::atomic::Ordering;
     if fs_id == 0 {
         return None;
     }
-    for slot in EXT4_INSTANCES.iter() {
-        let p = slot.load(Ordering::Acquire);
-        if !p.is_null() && p as u64 == fs_id {
-            // the registry entry is published only for instances
-            // whose Box was leaked (static lifetime) and is cleared before
-            // any free, so the pointer stays valid while it is listed.
-            return Some(crate::fs::edges::raw_ref(p));
-        }
-    }
-    None
+    let table = EXT4_INSTANCES.lock();
+    let found = table.iter().find(|p| **p as u64 == fs_id);
+    // the registry entry is published only for instances
+    // whose Box was leaked (static lifetime) and is cleared before
+    // any free, so the pointer stays valid while it is listed.
+    found.map(|p| crate::fs::edges::raw_ref(*p as *mut Ext4FileSystem))
 }
 
 /// Resolve the VFS inode a page-cache writeback target refers to.
