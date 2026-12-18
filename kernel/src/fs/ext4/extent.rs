@@ -151,7 +151,8 @@ pub const EXT4_EXT_UNWRITTEN: u16 = 0x8000;
 /// end in a lookup error or in a block that is not the file's, and a
 /// direct read of a file under write-back returned either (LTP dio_read;
 /// the diostale probe).
-static TREE_STATE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub(crate) static TREE_STATE: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
 
 /// Walk attempts a reader makes before it waits on the big lock for a
 /// writer that stays active (an allocation, a truncate, a punch, a
