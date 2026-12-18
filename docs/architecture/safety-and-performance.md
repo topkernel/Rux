@@ -7080,3 +7080,89 @@ against main, has no row past 20 percent.
 aarch64; the riscv64 boot check; the unit suite on x86_64 (3349
 passed), riscv64 (3461 passed) and aarch64 (3199 passed, 3 failed: the
 three `kprobe` argument capture tests of the round before).
+
+## Mapping file, SIGCHLD default and report lock round (2026-12-18): a
+## file mapping was visible without its file, every wait of the system
+## answered ECHILD behind a default disposition, and a segfault storm
+## could park a CPU (ltp-autoreap lane)
+
+Evidence: LTP on x86_64 with KVM, 95 tests of ten families alone
+against the last accepted run; the full LTP list on the scan kernel;
+the reproducer of the worktree before and after; the gate.
+
+1. **A mapping's file is installed with the mapping's record**
+   (`810424690`, `cbf588f87`). `sys_mmap` inserted the record with a
+   descriptor of -1 and patched descriptor, size, offset and the file
+   on in two more lock holds. In that window a fault of another thread
+   of the process found no file arm and mapped a writable zero page in
+   place of the file's page; the stores of the mapping went there.
+   Reproducer, 300000 iterations, one writer and three readers on two
+   CPUs: before, the writer's fresh mapping was a zero page 6 times or
+   more and a reader read 298766 zeros in a row; after, none in
+   300000 iterations nor in 100 seconds (about 20 million). LTP mmap1
+   failed 1360 checks per run before and passes now (2290000 mappings,
+   2128223 handled segfaults). Two mappings of one open file that
+   continue each other merge as in the reference; the merge compares
+   the open file, since a descriptor number is reused by a later open.
+2. **A child nobody waits for is released at its exit, and only such a
+   child** (`ec83d7a1c`, `87e31260f`). The reference's `exit_notify`
+   releases a child whose parent disposes SIGCHLD as SIG_IGN or with
+   SA_NOCLDWAIT; LTP getrusage03 was killed by its watchdog in every
+   scan. The first commit alone broke every wait of the system for as
+   long as it was the only one: a fresh signal state held SIGCHLD at
+   SIG_IGN, the rule read every parent as one that waits for nothing,
+   and 52 of 52 tests of two LTP families ended TBROK after their
+   TPASS line. Found by the targeted rerun, fixed in the same round
+   before the gate; SIGCHLD's default disposition is SIG_DFL, which
+   also makes `sigaction()` and the SigIgn row of `/proc/<pid>/status`
+   answer as the reference does.
+3. **The owner of the report lock is not preemptible while it holds
+   it** (`1ad90edb0`). The owner check keys on the CPU id; with
+   preemption enabled a preempted owner sent the next task faulting on
+   that CPU down the nested branch, which parks the CPU for good.
+   Probe: three of five runs lost a CPU before, none after.
+4. **A handled segfault prints nothing** (`df5924305`), the rule of the
+   reference's `show_signal_msg`. Before, every handled fault of a
+   fault-driven workload printed a forensics block and a console line.
+5. **The full LTP list**: 1137 PASS, 172 FAIL, 26 CRASH, 3 TIMEOUT,
+   3 EXECFAIL, 5 WARN, 449 TCONF, against 1130, 180, 26, 3, 3, 4, 449
+   of the last accepted run. Eight rows better (mmap1, getrusage03,
+   fork13, mmap3, dio_sparse, dio_truncate, writev03, select02), one
+   worse (getrusage04, which fails alone on the kernel of the round
+   before too: FAIL and FAIL there, PASS and FAIL here).
+6. **The runner**: eight tests of the list declare a runtime of
+   their own; the runner's clock of 30 s ended them before their first
+   verdict in every scan so far. From this round the runner asks each
+   test for the runtime it declares and runs a long one with `-I 4`
+   (`90f92bc86`). Their rows change class for that reason. The first
+   form used the library's runtime factor and broke three tests with a
+   shorter runtime; the full list caught it before the push.
+
+**Performance.** Tier 1 (the release kernel, one quiet boot, rerun
+once): every row in band in both boots except two readings,
+`syscalls_per_s` 5411 in the first boot (the boot in which the services
+start at 12 s; the rerun gave 8224, band 7067 +-1413) and `fork_per_s`
+0.02 and 0.03 (band 0.07 +-0.01: one to four forks in a window, thread
+creations of the services; runs of 2026-12-12, 12-13 and 12-18 on
+kernels without this round read 0.03, 0.02, 0.03 and 0.03). In band:
+null 69 and 70 ns, clock_gettime 80 and 85 ns, read 381 and 390 ns,
+write 68 and 67 ns, nanosleep of 1 ms p99 1.052 and 1.057 ms, context
+switches 3017/s and 3006/s, tick 100/s. Tier 2 (pbench, two boards per
+kernel, 29 rows): no row slower on this kernel in both pairs;
+fork+exec 74.9 and 75.0 µs against 74.1 and 74.5, fork+exit 42.4 and
+44.8 against 41.8 and 41.5, context switch 0.15 against 0.16 and
+0.155, write+fsync 6.10 and 7.22 ms against 6.56 and 6.13. The rows
+outside +-20 % in a pair (mkdir+rmdir, open+close, read of a cached
+page, stream send) move the other way in the other pair.
+
+**The gate.** Builds of x86_64 (debug and release), riscv64 and
+aarch64; the riscv64 boot check; the unit suite on x86_64 (3375
+passed), riscv64 (3487 passed) and aarch64 (3225 passed, 3 failed: the
+three `kprobe` argument capture tests of the rounds before). The
+unit-suite images were run from a copy in tmpfs: the first run of the
+gate read them from the system disk and the x86_64 suite failed five
+file-system tests on a journal abort with EIO, the known stall of that
+disk. The kernel commits were gated on the tree before its history was
+rewritten (`96851a297`); its kernel code outside the tests is the
+landing tree's, and the second form of the runner was gated again with
+the full list.

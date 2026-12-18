@@ -761,6 +761,25 @@ Review for:
 - [ ] Any interruptible wait: after the sleep, does it return on a
       pending signal before it tests its condition again (rule 19)?
 
+20. A record that other threads of the process can look up is inserted
+    finished: every attribute it will ever answer a lookup with is set
+    before the insertion, inside the same hold of the lock the lookup
+    takes, and never patched on in a second hold. Between two holds
+    another thread runs and reads the half-made record. Incident
+    (2026-12-18, `kernel/src/syscall/memory.rs`,
+    `kernel/src/arch/*/mm/mm_ops.rs`): `sys_mmap` inserted the mapping's
+    record with a descriptor of -1, set descriptor, size and offset
+    under a second hold and pinned the file under a third; in that
+    window a fault of another thread found no file arm (each keys on
+    the descriptor number), mapped a writable zero page in place of the
+    file's page, and the mapping's stores went there. The reference
+    sets `vm_file` and `vm_pgoff` before `vma_link`. LTP mmap1 is the
+    test.
+- [ ] Any record inserted into a structure another thread walks: are all
+      the fields a walker reads set before the insertion, under the
+      walker's lock (rule 20)? Any lookup that patches a record right
+      after an insert?
+
 ## 4. Scheduler and task lifecycle
 
 There is no rescue machinery. Since 2026-12-03 the wake path, the
@@ -1839,6 +1858,24 @@ Rules:
       read back against the request, and is the field that sized it
       traced to the call that last wrote it?
 
+53. A signal's default action is not a disposition: the action table
+    holds SIG_DFL for every signal the task has not disposed explicitly,
+    the ones whose default action is to do nothing included (SIGCHLD,
+    SIGURG, SIGWINCH), and the default action is applied where the
+    action is looked at. An entry that stores SIG_IGN for them makes the
+    default and the explicit setting one value. Incident (2026-12-18,
+    `kernel/src/signal.rs`): `sigaction()` reported SIG_IGN for a fresh
+    process and `/proc/<pid>/status` listed SIGCHLD under SigIgn, and
+    the automatic reap of `exit_notify`, which asks whether the parent's
+    disposition of SIGCHLD is SIG_IGN, read every parent as one that
+    waits for nothing: every child was released at its exit and every
+    wait answered ECHILD (52 of 52 tests of two LTP families ended TBROK
+    after their TPASS line). LTP getrusage03, which sets SIG_IGN, with
+    the fork, wait and exec families passing, is the test.
+- [ ] A rule that asks for a disposition, a policy or a mode: is the
+      default entry of the table it reads a different value from the
+      explicit setting the rule looks for (rule 53)?
+
 ## 6. Error handling and panic discipline
 
 Safe Rust turns most corruption classes into loud panics — that is the
@@ -2066,6 +2103,20 @@ Review for:
 - [ ] A test that waits for a woken thread: x86_64-only, reason at the
       call site?
 - [ ] Guest sources tarballed, not loose?
+14. A rule that reads an entry of a per-task table is driven, in a unit
+    test, through a freshly made table as well as through the decision
+    function's own rows: the fresh state is what every task starts
+    with. A decision table over hand-made inputs is green while the
+    default entry sends every task down the special branch. Incident
+    (2026-12-18, `kernel/src/tests/exit_autoreap.rs`): the automatic
+    reap rule passed nine rows of explicit dispositions; the fresh
+    signal state's SIGCHLD entry was SIG_IGN, and no test asked the rule
+    about a fresh state. A targeted rerun of two LTP families found it
+    before the gate; the unit suite alone had not.
+- [ ] A new rule over a table: does a test feed it the table as a new
+      task has it (rule 14)? Did a load that forks and waits run on the
+      kernel after the change, before the gate (the LTP families around
+      the change)?
 - [ ] New failure rerun 2x isolated before regression is claimed?
 - [ ] New fuzz findings quantified and filed?
 - [ ] OH boot verdict taken on the stock flow, lock screen as the
@@ -2238,9 +2289,33 @@ Rules:
     where they landed: with one other process busy on a two-CPU guest
     the pipe ping-pong reads 0.200 µs and with both CPUs free 0.301,
     on the same kernel.
+14. The unit-suite images are run from a copy in tmpfs. On the host's
+    system disk the x86_64 suite image stalls its block requests about
+    once in four runs; the guest's journal aborts with EIO and five
+    file-system tests fail (2026-12-13, and again in a gate on
+    2026-12-18). From `/tmp` the suite has been clean in every run.
+15. A unit test that does not need one architecture lives in a module
+    declared for every architecture. Two tests added to the x86_64-only
+    module `segv_forensics_lock` on 2026-12-18 compiled nowhere else:
+    the riscv64 and aarch64 suites of the gate failed in the build. The
+    unit suite of one architecture is not the build of the others.
+16. A change to how the tests are run (the scan runner, an image, the
+    arguments a test gets) is gated like a kernel change: the full
+    list once, class by class against the last accepted run, before it
+    is committed. A few tests run alone show that the change does what
+    it was meant to do and nothing about what it does to the rest.
+    Incident (2026-12-18, `scripts/test/ltpscan/ltpscan.c`): a runtime
+    factor of 0.08 was committed after three tests had been run alone;
+    the first full run showed three tests that declare 10 s to 12 s
+    ending TBROK with "Runtime not set!" (the product is an integer and
+    was 0) and nine still over the clock.
 
 Review for:
 - [ ] Any new waiter/pkill with a self-matching pattern?
+- [ ] Suite images read from a copy in /tmp? A new test module declared
+      without an architecture condition unless it needs one (rules 14,
+      15)? A change to the runner, an image or a test's arguments run
+      once over the full list against the last accepted run (rule 16)?
 - [ ] Boards compared: null-call and clock_gettime rows equal on both
       sides, more than one board each, in one time window?
 - [ ] Any host scratch left to accumulate in /tmp?

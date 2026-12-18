@@ -4,6 +4,57 @@ This document records important changes and fixes to the Rux kernel.
 
 ## [Unreleased]
 
+### 2026-12-18: mmap published a file mapping without its file, SIGCHLD's default disposition read as SIG_IGN, and a segfault storm could park a CPU
+
+Eight commits, `f33cd0055`, `ec83d7a1c`, `1ad90edb0`, `df5924305`,
+`810424690`, `cbf588f87`, `87e31260f` and `90f92bc86`. Report:
+`docs/test/2026-12-18-mapping-file-sigchld-default-and-report-lock.md`.
+
+- A file mapping was inserted without its file and patched in a second
+  lock hold. For that window a fault of another thread of the process
+  found no file arm (each keys on the descriptor number) and mapped a
+  writable zero page in place of the file's page; the mapping's stores
+  went there. LTP mmap1 failed 1360 checks per run. The file is
+  installed with the record in the write hold that inserts it, on
+  every architecture and in `mremap`, as the reference sets `vm_file`
+  before `vma_link` (`mm/mm_struct.rs`, `arch/*/mm/mm_ops.rs`,
+  `syscall/memory.rs`). Two mappings of one open file that continue
+  each other merge as in the reference; the merge compares the open
+  file, not the descriptor number (`mm/vma.rs`).
+- A child whose parent disposes SIGCHLD as SIG_IGN or with
+  SA_NOCLDWAIT is released at its exit and never becomes a zombie, as
+  the reference's `exit_notify` does. LTP getrusage03 was killed by its
+  watchdog in every scan (`process/exit.rs`).
+- The default disposition of SIGCHLD is SIG_DFL. A fresh signal state
+  held it at SIG_IGN, so `sigaction()` reported SIG_IGN for a fresh
+  process, `/proc/<pid>/status` listed SIGCHLD under SigIgn, and the
+  rule above read every parent as one that waits for nothing: with the
+  two commits alone every wait of the system answered ECHILD
+  (`signal.rs`).
+- The owner of the report lock runs with preemption off until it
+  releases it. The owner check keys on the CPU id; a preempted owner
+  sent the next task faulting on that CPU down the nested branch, which
+  parks the CPU for good. Three of five runs of a probe with one
+  thread storing into a mapping that three threads unmap under it lost
+  a CPU (`debug/oops.rs`).
+- A segfault prints only when no handler takes it, as the reference's
+  `show_signal_msg` does. Every handled fault printed a forensics block
+  and a console line (`signal.rs`, `arch/x86_64/trap.rs`,
+  `arch/unsafe.rs`, `arch/x86_64/mm/exception.rs`).
+- The scan runner asks each test for the runtime it declares and runs
+  a test that declares more than 20 s with `-I 4`: eight tests of the
+  list loop until their runtime is over and were killed by the runner's
+  30 s clock before their first verdict. This is the runner and not
+  the kernel; their rows change class from this round on
+  (`scripts/test/ltpscan/ltpscan.c`).
+The full LTP list through the scan runner, against the last accepted
+  run: 1137 PASS, 172 FAIL, 26 CRASH, 3 TIMEOUT, 3 EXECFAIL, 5 WARN,
+  449 TCONF (before 1130, 180, 26, 3, 3, 4, 449). Eight rows are better
+  (mmap1, getrusage03, fork13, mmap3, dio_sparse, dio_truncate,
+  writev03, select02), one is worse (getrusage04: alone it fails on
+  the kernel of the round before as well, FAIL and FAIL there, PASS
+  and FAIL here), and msgstress01 moved from FAIL to WARN with a pass.
+
 ### 2026-12-18: /dev/kmsg handed out cut records without a facility and its blocking read ignored a signal, and a print of a dying task could silence the console
 
 Five commits, `759132c6f`, `b491d46ea`, `80c239de4`, `e93b271a3` and
