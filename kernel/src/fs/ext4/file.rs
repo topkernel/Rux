@@ -5644,7 +5644,21 @@ pub fn ext4_flush_dirty_inode(
         if cursor > last_index {
             break;
         }
-        let n = cache.collect_dirty_range(fs_id, ino, cursor, last_index, &mut chunk);
+        // Nothing unwritten left: no lock, no work. (fsync of a clean
+        // file, a direct read of a clean range.) The probe is the last
+        // dirty page: one tree descent when there is none.
+        if cache.dirty_extent_hint(fs_id, ino).is_none() {
+            break;
+        }
+        // The collection takes the ext4 big lock for the length of the
+        // collect call (never across the I/O): a truncate or a punch
+        // holds the same lock from its check that no write-back of the
+        // file is in flight until it has freed the blocks and retired the
+        // pages, so no flush can stage a page of the file in between.
+        let n = {
+            let _collect_guard = crate::fs::ext4::EXT4_BIG_LOCK.lock();
+            cache.collect_dirty_range(fs_id, ino, cursor, last_index, &mut chunk)
+        };
         if n == 0 {
             break;
         }

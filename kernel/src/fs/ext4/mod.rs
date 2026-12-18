@@ -1940,8 +1940,6 @@ pub fn ext4_fallocate_on(
         return Err(errno::Errno::FileTooLarge.as_neg_i32());
     }
 
-    let _ext4_guard = EXT4_BIG_LOCK.lock();
-
     // PUNCH-PATH DATA SYNC (falloc-wedge lane, 2026-11-16): a punch
     // on a file whose buffered writes are still unflushed must first
     // WRITE THOSE PAGES BACK — the reference ext4_punch_hole starts
@@ -1956,16 +1954,30 @@ pub fn ext4_fallocate_on(
     // no loop io claim (syscall context), so the writeback engine's
     // re-entry discipline is satisfied; WRITEBACK_GUARD serializes
     // against concurrent flush engines.
-    if mode & FALLOC_FL_PUNCH_HOLE != 0 {
-        let fs_id = fs as *const Ext4FileSystem as u64;
-        if let Some(vfs_ino) = crate::fs::ext4::resolve_writeback_inode(fs_id, ino as u64) {
-            crate::fs::ext4::file::ext4_flush_dirty_inode(
-                &vfs_ino,
-                0,
-                u64::MAX,
-            );
+    //
+    // The flush and the wait run BEFORE the big lock, like the
+    // truncate's (ext4_setattr): a flush another process started may
+    // hold staged pages of this file, and the punch must not free the
+    // blocks or retire the pages under it. The check for that is made
+    // under the lock, and the flush engine collects only under the same
+    // lock, so the punch proceeds only while no flush holds a page.
+    let _ext4_guard = loop {
+        if mode & FALLOC_FL_PUNCH_HOLE != 0 {
+            let fs_id = fs as *const Ext4FileSystem as u64;
+            if let Some(vfs_ino) = crate::fs::ext4::resolve_writeback_inode(fs_id, ino as u64) {
+                crate::fs::ext4::file::ext4_flush_dirty_inode(&vfs_ino, 0, u64::MAX);
+            }
+            crate::fs::page_cache::get_page_cache().wait_writeback_idle(fs_id, ino as u64);
         }
-    }
+        let guard = EXT4_BIG_LOCK.lock();
+        let racing = mode & FALLOC_FL_PUNCH_HOLE != 0
+            && crate::fs::page_cache::get_page_cache()
+                .writeback_in_flight(fs as *const Ext4FileSystem as u64, ino as u64);
+        if !racing {
+            break guard;
+        }
+        drop(guard);
+    };
 
     let mut ext4_inode = fs.read_inode(ino)?;
     if !ext4_inode.is_reg() {
@@ -2622,15 +2634,47 @@ fn ext4_setattr(inode: &Inode, attr: u32, arg1: u64, arg2: u64) -> i32 {
             }
         }
     }
-    if attr == setattr_attr::ATTR_SIZE {
-        crate::fs::ext4::file::ext4_flush_dirty_inode(inode, 0, u64::MAX);
-    }
-
     // ext4 has no internal concurrency protection on the block
     // allocator / inode writer (review 5.5 high: EXT4_BIG_LOCK 仅覆盖
     // namei): take the big lock for the whole setattr — truncate frees
     // blocks (bitmap RMW) and rewrites the inode.
-    let _ext4_guard = EXT4_BIG_LOCK.lock();
+    //
+    // A truncate takes it only when no write-back of the file is in
+    // flight. Its own flush above wrote what was dirty; a flush another
+    // process started (sync(2), a reclaim) may still hold staged pages
+    // of this file, bytes that exist nowhere else since the flush took
+    // the frames' dirty bit. Retiring the pages under it dropped them
+    // (LTP ftest01, ftest05, ftest07: written chunks read back as
+    // zeros), and a staged page written after the cut landed in a block
+    // the truncate had freed. The reference's truncate waits for the
+    // write-back of the pages it removes (filemap_write_and_wait_range,
+    // truncate_inode_pages locking each page) before ext4_truncate frees
+    // anything. The check is made UNDER the lock and the flush engine
+    // collects only under the same lock (ext4_flush_dirty_inode), so no
+    // flush can stage a page between the check and the invalidate.
+    let _ext4_guard = loop {
+        if attr == setattr_attr::ATTR_SIZE {
+            crate::fs::ext4::file::ext4_flush_dirty_inode(inode, 0, u64::MAX);
+            if let Some(ptr) = inode.private_data {
+                crate::fs::page_cache::get_page_cache().wait_writeback_idle(
+                    ptr as u64,
+                    inode.ino as u64,
+                );
+            }
+        }
+        let guard = EXT4_BIG_LOCK.lock();
+        let racing = attr == setattr_attr::ATTR_SIZE
+            && inode.private_data.is_some_and(|ptr| {
+                crate::fs::page_cache::get_page_cache()
+                    .writeback_in_flight(ptr as u64, inode.ino as u64)
+            });
+        if !racing {
+            break guard;
+        }
+        // A flush staged pages after the wait returned: it needs this
+        // lock to finish, so step aside and come back.
+        drop(guard);
+    };
 
     // Every setattr flavor mutates on-disk state; a read-only mount
     // answers EROFS (Linux notify_change/mnt_want_write; sc21). atime
