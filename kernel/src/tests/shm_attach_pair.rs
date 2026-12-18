@@ -23,6 +23,8 @@ use super::{test_fail, test_group_start, test_pass};
 
 const SEG: usize = 256 * PAGE_SIZE;
 const BASE: usize = 0x20_0000_0000;
+/// The identity of one open file in the merge rows.
+const FILE: usize = 0xffff8880_1000_0000;
 
 fn at(addr: usize) -> VirtAddr {
     VirtAddr::new(addr)
@@ -46,11 +48,15 @@ fn anonymous(start: usize, end: usize) -> Vma {
     Vma::new(VirtAddr::new(start), VirtAddr::new(end), flags())
 }
 
-fn file(start: usize, end: usize, offset: usize, fd: i32) -> Vma {
+/// A file mapping that keeps its file: `file_id` is the identity of the
+/// open file (an address, so any two distinct non-zero values are two
+/// files).
+fn file(start: usize, end: usize, offset: usize, fd: i32, file_id: usize) -> Vma {
     let mut v = Vma::new(VirtAddr::new(start), VirtAddr::new(end), flags());
     v.set_type(VmaType::FileBacked);
     v.set_offset(offset);
     v.set_file_fd(fd);
+    v.set_file_id(file_id);
     v
 }
 
@@ -99,12 +105,41 @@ pub fn test_shm_attach_pair() {
     );
     check_eq(
         "a mapping that continues a file mapping is one record with it",
-        manager(&[file(BASE, BASE + SEG, 0, 3), file(BASE + SEG, BASE + 2 * SEG, SEG, 3)]).count(),
+        manager(&[
+            file(BASE, BASE + SEG, 0, 3, FILE),
+            file(BASE + SEG, BASE + 2 * SEG, SEG, 3, FILE),
+        ])
+        .count(),
         1,
     );
     check_eq(
         "two mappings of one file at the same offset stay two records",
-        manager(&[file(BASE, BASE + SEG, 0, 3), file(BASE + SEG, BASE + 2 * SEG, 0, 3)]).count(),
+        manager(&[
+            file(BASE, BASE + SEG, 0, 3, FILE),
+            file(BASE + SEG, BASE + 2 * SEG, 0, 3, FILE),
+        ])
+        .count(),
+        2,
+    );
+    // The reference's vma_merge compares vm_file, never the descriptor
+    // number: a number is reused by a later open, and one record would
+    // serve both ranges through the first one's file.
+    check_eq(
+        "two files behind one descriptor number stay two records",
+        manager(&[
+            file(BASE, BASE + SEG, 0, 3, FILE),
+            file(BASE + SEG, BASE + 2 * SEG, SEG, 3, FILE + 0x100),
+        ])
+        .count(),
+        2,
+    );
+    check_eq(
+        "a file mapping that keeps no file merges with nothing",
+        manager(&[
+            file(BASE, BASE + SEG, 0, 3, FILE),
+            file(BASE + SEG, BASE + 2 * SEG, SEG, 3, 0),
+        ])
+        .count(),
         2,
     );
     {
@@ -172,7 +207,7 @@ pub fn test_shm_attach_pair() {
     let m = manager(&[
         shm(BASE, BASE + SEG, 4),
         shm(BASE + SEG, BASE + 2 * SEG, 5),
-        file(BASE + 2 * SEG, BASE + 3 * SEG, 2 * SEG, 4),
+        file(BASE + 2 * SEG, BASE + 3 * SEG, 2 * SEG, 4, FILE + 0x200),
         anonymous(BASE + 3 * SEG, BASE + 4 * SEG),
     ]);
     check_eq(

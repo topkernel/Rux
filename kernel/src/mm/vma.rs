@@ -224,6 +224,13 @@ pub struct Vma {
     /// File size for file-backed mappings (0 for anonymous)
     file_size: u64,
 
+    /// Identity of the open file the record maps: the address of the file
+    /// the mapping keeps (`MmStruct::pin_vma_file`), 0 when the record
+    /// keeps none. The reference's `vma_merge` compares two records'
+    /// `vm_file`; a descriptor number is reused by a later open and says
+    /// nothing about the file.
+    file_id: usize,
+
     /// Origin stamp — which kernel path created this record (see
     /// [`VmaOrigin`). Forensic-only; fits existing struct padding.
     origin: VmaOrigin,
@@ -366,6 +373,7 @@ impl Vma {
             vma_type: VmaType::Anonymous,
             file_fd: -1,
             file_size: 0,
+            file_id: 0,
             origin: VmaOrigin::default(),
             vm_ops: None,
             vm_private: 0,
@@ -483,6 +491,18 @@ impl Vma {
         self.file_size
     }
 
+    /// Set the identity of the open file the record maps (0: none).
+    #[inline]
+    pub fn set_file_id(&mut self, id: usize) {
+        self.file_id = id;
+    }
+
+    /// Get the identity of the open file the record maps (0: none).
+    #[inline]
+    pub fn file_id(&self) -> usize {
+        self.file_id
+    }
+
     /// Get origin stamp (which path created this Vma record).
     #[inline]
     pub fn origin(&self) -> VmaOrigin {
@@ -537,6 +557,7 @@ impl Vma {
             vma_type: self.vma_type,
             file_fd: self.file_fd,
             file_size: self.file_size,
+            file_id: self.file_id,
             origin: self.origin,
             vm_ops: self.vm_ops,
             vm_private: self.vm_private,
@@ -573,6 +594,15 @@ impl Vma {
             || !same_vm_ops(self.vm_ops, other.vm_ops)
             || self.vm_private != other.vm_private
         {
+            return false;
+        }
+        // A record that names a descriptor merges only with a record of
+        // the same open file (the reference compares `vm_file`). The
+        // number alone is reused by a later open, and the merged record
+        // would serve both ranges through the first one's pinned file. A
+        // record that keeps no file (a shared memory attachment names its
+        // segment id here) has nothing to compare and does not merge.
+        if self.file_fd >= 0 && (self.file_id == 0 || self.file_id != other.file_id) {
             return false;
         }
         // Backing continuity: a mapping with a backing object merges only
