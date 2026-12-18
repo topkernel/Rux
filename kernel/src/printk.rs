@@ -1550,6 +1550,14 @@ fn kmsg_file_read(file: &crate::fs::file::File, buf: &mut [u8]) -> isize {
                 crate::arch::cpu::restore_irq(true);
                 crate::sched::schedule();
                 KMSG_READ_WQ.finish_wait(current);
+                // An interruptible wait ends with a pending signal (the
+                // reference's wait_event_interruptible: -ERESTARTSYS).
+                // Until 2026-12-17 the loop went back to sleep with the
+                // signal pending: LTP kmsg01's blocking-read child, which
+                // its parent kills with SIGTERM, never left the read.
+                if crate::signal::signal_pending() {
+                    return ERESTARTSYS;
+                }
                 continue;
             }
 
