@@ -77,8 +77,9 @@ const RING_BUFFER_CAPACITY: usize = crate::config::PRINTK_RING_BUFFER_SIZE / REC
 pub(crate) struct LogRecord {
     /// Log level (0-7).
     level: u8,
-    /// Padding for alignment.
-    _pad: u8,
+    /// Syslog facility of the record: 0 (LOG_KERN) for a line of the
+    /// kernel's own, LOG_USER for a line user space wrote to /dev/kmsg.
+    facility: u8,
     /// The reference's `caller_id`: the thread id of the task that
     /// printed, or `0x80000000 | cpu` when the line comes from an
     /// interrupt context.
@@ -109,7 +110,7 @@ impl LogRecord {
     const fn empty() -> Self {
         Self {
             level: 0,
-            _pad: 0,
+            facility: 0,
             caller_id: 0,
             text_len: 0,
             seq: 0,
@@ -374,6 +375,12 @@ fn printk_ring_always(level: u8, args: fmt::Arguments) {
 /// enters the ring unconditionally and the console copy is gated by
 /// CONSOLE_LOGLEVEL.
 fn printk_ring_always_ex(level: u8, args: fmt::Arguments, echo_console: bool) {
+    printk_ring_facility(0, level, args, echo_console);
+}
+
+/// `printk_ring_always_ex` with the record's syslog facility: 0 for a
+/// line of the kernel's own, LOG_USER for a line user space wrote.
+fn printk_ring_facility(facility: u8, level: u8, args: fmt::Arguments, echo_console: bool) {
     // Re-entrancy guard: if already in printk, discard
     let _guard = match PrintkGuard::try_new() {
         Some(g) => g,
@@ -409,7 +416,7 @@ fn printk_ring_always_ex(level: u8, args: fmt::Arguments, echo_console: bool) {
 
     // Write to ring buffer (if initialized)
     if PRINTK_INITIALIZED.load(Ordering::Relaxed) {
-        write_to_ring_buffer(level, &buf[..text_len], timestamp, caller_id);
+        write_to_ring_buffer(facility, level, &buf[..text_len], timestamp, caller_id);
     }
 
     // Console emit (level gated here: printk() pre-filtered already,
@@ -434,7 +441,7 @@ pub fn ring_stash_console(bytes: &[u8]) {
     };
     if PRINTK_INITIALIZED.load(Ordering::Relaxed) {
         let timestamp = crate::arch::cpu::read_time();
-        write_to_ring_buffer(loglevel::KERN_INFO, bytes, timestamp, printk_caller_id());
+        write_to_ring_buffer(0, loglevel::KERN_INFO, bytes, timestamp, printk_caller_id());
     }
 }
 
@@ -712,7 +719,7 @@ fn printk_bytes(level: u8, text: &[u8]) {
 
     // Write to ring buffer (if initialized)
     if PRINTK_INITIALIZED.load(Ordering::Relaxed) {
-        write_to_ring_buffer(level, text, timestamp, caller_id);
+        write_to_ring_buffer(0, level, text, timestamp, caller_id);
     }
 
     // Console emit (level filter already passed above).
@@ -827,7 +834,7 @@ pub fn console_drain_pending(budget: usize) -> usize {
 
 // ==================== Ring Buffer Write ====================
 
-fn write_to_ring_buffer(level: u8, text: &[u8], timestamp: u64, caller_id: u32) {
+fn write_to_ring_buffer(facility: u8, level: u8, text: &[u8], timestamp: u64, caller_id: u32) {
     crate::debug::syscost::note_printk_ring(text.len()); // syscost probe
 
     // LOCK-FREE writer (Rule 2, grq-lock-1st): one fetch_add reserves a
@@ -848,6 +855,7 @@ fn write_to_ring_buffer(level: u8, text: &[u8], timestamp: u64, caller_id: u32) 
     rec.pub_seq.store(0, Ordering::Relaxed);
     core::sync::atomic::fence(Ordering::Release);
     rec.level = level;
+    rec.facility = facility;
     rec.caller_id = caller_id;
     rec.timestamp = timestamp;
     rec.seq = seq;
@@ -1582,7 +1590,7 @@ fn kmsg_file_read(file: &crate::fs::file::File, buf: &mut [u8]) -> isize {
                 continue;
             }
 
-            // Format: "level,seq,timestamp_us,-;text\n"
+            // Format: "facility << 3 | level,seq,timestamp_us,-;text\n"
             let timestamp_us = record.timestamp / 10; // cycles to microseconds (10MHz clock)
 
             // Format into a local buffer
@@ -1590,7 +1598,8 @@ fn kmsg_file_read(file: &crate::fs::file::File, buf: &mut [u8]) -> isize {
             let mut lpos;
 
             // Write "level,seq,timestamp_us,-;"
-            let header = alloc::format!("{},{},{},-;", record.level, record.seq, timestamp_us);
+            let prefix = ((record.facility as u16) << 3) | record.level as u16;
+            let header = alloc::format!("{},{},{},-;", prefix, record.seq, timestamp_us);
             let header_bytes = header.as_bytes();
             let header_len = header_bytes.len().min(line_buf.len());
             line_buf[..header_len].copy_from_slice(&header_bytes[..header_len]);
@@ -1756,7 +1765,11 @@ fn kmsg_record(parts: &[&[u8]]) -> isize {
     }
     let text = core::str::from_utf8(&joined).unwrap_or("<binary>");
     let bytes = text.as_bytes();
-    let (level, text) = if bytes.first() == Some(&b'<') {
+    // The reference's devkmsg_write: the lower three bits of the prefix
+    // are the level and the rest is the facility. No prefix, or a prefix
+    // that names facility 0, gives LOG_USER, so that a line user space
+    // wrote is never taken for one of the kernel's.
+    let (facility, level, text) = if bytes.first() == Some(&b'<') {
         // position() on the tail returns a RELATIVE index; make it the
         // absolute index of '>' before slicing (the <27> case: digits at
         // bytes[1..gt], text from bytes[gt+1..]).
@@ -1767,21 +1780,25 @@ fn kmsg_record(parts: &[&[u8]]) -> isize {
                     .unwrap_or("")
                     .parse()
                     .unwrap_or(6);
-                ((v & 7) as u8, core::str::from_utf8(&bytes[g + 1..]).unwrap_or(text))
+                let facility = ((v >> 3) as u8).max(LOG_USER);
+                (facility, (v & 7) as u8, core::str::from_utf8(&bytes[g + 1..]).unwrap_or(text))
             }
-            _ => (loglevel::KERN_INFO, text),
+            _ => (LOG_USER, loglevel::KERN_INFO, text),
         }
     } else {
-        (loglevel::KERN_INFO, text)
+        (LOG_USER, loglevel::KERN_INFO, text)
     };
     let echo = kmsg_console_allows_echo();
     // The record text enters the ring and the console VERBATIM (after the
     // <N> prefix is stripped): the reference's devkmsg_write stores the
     // user line as-is and its console render adds only the standard printk
     // timestamp — no source tag.
-    printk_ring_always_ex(level, format_args!("{}", text), echo);
+    printk_ring_facility(facility, level, format_args!("{}", text), echo);
     joined.len() as isize
 }
+
+/// The syslog facility of a line that user space wrote to /dev/kmsg.
+const LOG_USER: u8 = 1;
 
 /// Poll handler for /dev/kmsg: POLLIN iff a record newer than the fd's
 /// position exists; always writable. The old stub returned POLLERR —
