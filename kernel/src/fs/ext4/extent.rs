@@ -2004,6 +2004,116 @@ pub fn ext4_ext_materialize_block(
     }
 }
 
+/// The index entries that lead from `node` down to the entry that points
+/// at `leaf`, this node's entry first: (the node's block, 0 for the root;
+/// the entry's position). Only index nodes are visited. False when no
+/// entry of the subtree points at `leaf`.
+fn index_path_to(
+    fs: &crate::fs::ext4::Ext4FileSystem,
+    i_block: &[u32; 15],
+    node: u64,
+    leaf: u64,
+    path: &mut alloc::vec::Vec<(u64, usize)>,
+) -> Result<bool, i32> {
+    let data = if node == 0 {
+        i_block_bytes(i_block).to_vec()
+    } else {
+        read_node(fs, node)?
+    };
+    let h = node_header(&data);
+    if h.eh_magic != EXT4_EXT_MAGIC || h.eh_depth == 0 {
+        return Ok(false);
+    }
+    let cap = if node == 0 {
+        ROOT_NODE_CAP
+    } else {
+        external_node_cap(fs)
+    };
+    let n = h.eh_entries as usize;
+    if n > cap {
+        return Err(errno::Errno::IOError.as_neg_i32());
+    }
+    let idxs = node_indices(&data, n);
+    if h.eh_depth == 1 {
+        if let Some(pos) = idxs.iter().position(|ix| ix.leaf_block() == leaf) {
+            path.push((node, pos));
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+    for (pos, ix) in idxs.iter().enumerate() {
+        path.push((node, pos));
+        if index_path_to(fs, i_block, ix.leaf_block(), leaf, path)? {
+            return Ok(true);
+        }
+        path.pop();
+    }
+    Ok(false)
+}
+
+/// ext4_ext_correct_indexes: `leaf` got a new FIRST extent, `border` is
+/// its block. The index entry that points at the leaf takes that block
+/// as its key, and so does the entry above it while each corrected entry
+/// is its node's first: the key of a leftmost child is the smallest block
+/// its subtree maps, and a lookup of a block left of every key is a hole.
+///
+/// Until 2026-12-19 the key stayed where it was. A write into a hole left
+/// of a leaf's first extent went to that leaf's first slot
+/// (find_covering_leaf_blk hands a block left of the first key to the
+/// first leaf), the key above did not move, and no lookup found the
+/// extent again: the block kept the bytes and the file read a hole. It
+/// only showed once the page left the cache, so only under memory
+/// pressure (LTP ftest01, ftest05 and ftest07 in the full list after
+/// fork13 had leaked every kernel stack: every page a child wrote was
+/// flushed and evicted at once, and the chunk read back as zeros;
+/// `ftlike` with ftl_press=900, `exthole`).
+///
+/// `i_block` is the root; the other index nodes go through the block
+/// cache like every external node.
+fn ext4_ext_correct_indexes(
+    fs: &crate::fs::ext4::Ext4FileSystem,
+    i_block: &mut [u32; 15],
+    leaf: u64,
+    border: u32,
+    csum_seed: u32,
+) -> Result<(), i32> {
+    {
+        let h = node_header(i_block_bytes(i_block));
+        if h.eh_magic != EXT4_EXT_MAGIC || h.eh_depth == 0 {
+            return Ok(());
+        }
+    }
+    let mut path: alloc::vec::Vec<(u64, usize)> = alloc::vec::Vec::new();
+    if !index_path_to(fs, i_block, 0, leaf, &mut path)? {
+        return Ok(());
+    }
+    // Bottom-up like the reference: the leaf's parent entry always, the
+    // next one up only while the entry below it is its node's first.
+    let mut k = path.len() - 1;
+    loop {
+        let (blk, pos) = path[k];
+        if blk == 0 {
+            let n = node_header(i_block_bytes(i_block)).eh_entries as usize;
+            if pos >= node_indices(i_block_bytes(i_block), n).len() {
+                return Err(errno::Errno::IOError.as_neg_i32());
+            }
+            node_indices_mut(i_block_bytes_mut(i_block), n)[pos].ei_block = border;
+        } else {
+            let mut data = read_node(fs, blk)?;
+            let n = node_header(&data).eh_entries as usize;
+            if pos >= node_indices(&data, n).len() {
+                return Err(errno::Errno::IOError.as_neg_i32());
+            }
+            node_indices_mut(&mut data, n)[pos].ei_block = border;
+            write_node(fs, blk, &data, csum_seed)?;
+        }
+        if k == 0 || pos != 0 {
+            return Ok(());
+        }
+        k -= 1;
+    }
+}
+
 /// Insert a WRITTEN extent (any tree depth): inline root keeps the sorted
 /// fast path; deep trees insert into the covering leaf (rebuild fallback).
 /// `meta_delta` accumulates the SIGNED metadata-sector delta (see
@@ -2105,6 +2215,11 @@ pub fn ext4_ext_insert_written(
          node_extents_mut(&mut leaf, cap)[..new_entries.len()].copy_from_slice(&new_entries) ;
         // SAFETY: leaf_blk valid.
          write_node(fs, leaf_blk, &leaf, csum_seed)? ;
+        if pos == 0 {
+            // The extent is the leaf's first now: the key of the entry
+            // that points at the leaf comes down to it.
+            ext4_ext_correct_indexes(fs, i_block, leaf_blk, ee_block as u32, csum_seed)?;
+        }
         Ok(())
     } else {
         // Leaf full: whole-tree rebuild with the entry inserted sorted.
