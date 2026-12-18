@@ -234,6 +234,8 @@ pub mod mm_compaction_remap;
 #[cfg(all(feature = "unit-test", target_arch = "x86_64"))]
 pub mod segv_forensics_lock;
 #[cfg(feature = "unit-test")]
+pub mod report_lock;
+#[cfg(feature = "unit-test")]
 pub mod pipe_signal_edges;
 #[cfg(feature = "unit-test")]
 pub mod page_cache_sched;
@@ -1227,6 +1229,8 @@ pub fn run_all_tests() {
     // (tests/segv_forensics_lock.rs).
     #[cfg(target_arch = "x86_64")]
     segv_forensics_lock::test_segv_forensics_lock_released();
+
+    report_lock::test_report_lock_holder_not_preemptible();
 
     // Dispatch sweep part 3 (tests/dispatch_probe3.rs): file.rs wrapper
     // validation arms through the real entry.

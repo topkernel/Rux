@@ -107,6 +107,15 @@ static DIE_OWNER: AtomicIsize = AtomicIsize::new(-1);
 
 /// Take the report lock; `true` = the calling CPU is the owner already
 /// (the nested branch).
+///
+/// The owner runs with preemption off until `die_lock_exit` (the
+/// reference holds `die_lock` from `oops_begin` to `oops_end` with
+/// local interrupts off). The owner check keys on the CPU, so it is
+/// only a nesting proof while the owner cannot be switched out: a
+/// preempted owner left `DIE_OWNER` at this CPU, and the next task
+/// faulting there took the nested branch and parked a healthy CPU for
+/// good (three of five probe runs on 2026-12-18 lost a CPU to another
+/// thread's ordinary segfault inside `user_segv_forensics`).
 pub fn die_lock_enter() -> bool {
     let cpu = crate::arch::cpu_id() as isize;
     if DIE_LOCK
@@ -125,13 +134,20 @@ pub fn die_lock_enter() -> bool {
         }
     }
     DIE_OWNER.store(cpu, Ordering::Relaxed);
+    crate::interrupt::preempt::preempt_count_add(1);
     false
 }
 
-/// Release the report lock (the `oops_end` half).
-pub fn die_lock_exit() {
+fn unlock_report_lock() {
     DIE_OWNER.store(-1, Ordering::Relaxed);
     DIE_LOCK.store(false, Ordering::Release);
+}
+
+/// Release the report lock (the `oops_end` half) and let the caller be
+/// preempted again.
+pub fn die_lock_exit() {
+    unlock_report_lock();
+    crate::interrupt::preempt::preempt_count_sub(1);
 }
 
 /// Is a CPU inside a crash report right now? (read-only; for tests
@@ -141,9 +157,10 @@ pub fn die_lock_held() -> bool {
 }
 
 /// Release the report lock from the nested branch, which parks this
-/// CPU for good.
+/// CPU for good. The outer entry's preemption count stays as it is: the
+/// caller never reaches a scheduling point again.
 pub fn die_lock_release_parking() {
-    die_lock_exit();
+    unlock_report_lock();
 }
 
 /// `panic_on_oops` — seeded from the `oops=panic` kernel parameter
