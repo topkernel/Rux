@@ -377,6 +377,12 @@ struct CachedPage {
     /// msync/fsync flush. Dirty entries skip eviction — their content
     /// exists nowhere else but the frame.
     dirty: core::sync::atomic::AtomicBool,
+    /// A flush staged this frame's bytes and has not finished writing
+    /// them (the reference's PG_writeback). The frame stays pinned for
+    /// the length of the flush; a truncate or a punch waits for that to
+    /// end before it frees blocks and retires pages. Set only for a
+    /// frame no mapping pins (see `collect_dirty_range`).
+    writeback: core::sync::atomic::AtomicBool,
 }
 
 impl CachedPage {
@@ -492,6 +498,11 @@ pub(crate) struct InodePageCache {
     /// dirty extent at read time (`dirty_tail_eof`), and any prefix of
     /// it that reached writeback is covered by the on-disk size.
     dirty_eof: core::sync::atomic::AtomicU64,
+    /// Frames whose dirty bit a flush took and whose write-back has not
+    /// ended (`CachedPage::writeback`). A truncate or a punch waits for
+    /// zero before it frees blocks and retires pages
+    /// (`wait_writeback_idle`).
+    writeback: core::sync::atomic::AtomicU32,
 }
 
 impl InodePageCache {
@@ -502,9 +513,15 @@ impl InodePageCache {
             fs_id,
             ino,
             dirty_eof: core::sync::atomic::AtomicU64::new(0),
+            writeback: core::sync::atomic::AtomicU32::new(0),
         }
     }
 }
+
+/// Where a truncate or a punch sleeps until the write-backs of its file
+/// end (`PageCache::wait_writeback_idle`); `flush_done` wakes it.
+static WRITEBACK_WAIT: crate::process::wait::WaitQueueHead =
+    crate::process::wait::WaitQueueHead::new();
 
 /// Global page cache, keyed by the combined (fs_id, inode) cache key.
 ///
@@ -1876,6 +1893,11 @@ impl PageCache {
     /// with (page_index, pfn) pairs; returns the count collected. Callers
     /// MUST balance every collected entry with `flush_done`.
     ///
+    /// A frame no mapping pins is marked `writeback` for the length of
+    /// the flush: its bytes are now the flush's to write, and a truncate
+    /// or a punch waits for that to end (`wait_writeback_idle`) before
+    /// it frees blocks and retires pages.
+    ///
     /// PROGRESS RULE (session 26): a collected-and-flushed page whose
     /// mapping is still up STAYS dirty (flush_done clears the bit only at
     /// pin count zero), so a caller looping "collect until empty" would
@@ -1910,6 +1932,10 @@ impl PageCache {
                 if page.invalidated || !page.dirty.load(Ordering::Acquire) {
                     continue;
                 }
+                if page.count_locked() == 0 {
+                    page.writeback.store(true, Ordering::Release);
+                    entry.writeback.fetch_add(1, Ordering::Release);
+                }
                 page.pin_locked();
                 out[n] = (idx, page.pfn as u64);
                 n += 1;
@@ -1918,6 +1944,48 @@ impl PageCache {
         };
         drop(entry);
         n
+    }
+
+    /// Does a flush of (fs, ino) hold a frame whose write-back has not
+    /// ended? Those bytes exist only in the flush's staged copy.
+    pub fn writeback_in_flight(&self, fs_id: u64, ino: u64) -> bool {
+        let key = cache_key(fs_id, ino);
+        self.lookup_claimed(key)
+            .is_some_and(|entry| entry.writeback.load(Ordering::Acquire) != 0)
+    }
+
+    /// Wait until no flush of (fs, ino) is in flight.
+    ///
+    /// The reference's truncate waits for the write-back of the pages it
+    /// removes before it frees a block (filemap_write_and_wait_range,
+    /// and truncate_inode_pages locking each page in turn): the flush's
+    /// copy of a page must land while the page's block is still the
+    /// file's. Uninterruptible, like the reference's wait_on_page_writeback:
+    /// a flush that never ends is a hang the deadlock watchdog reports,
+    /// not a condition to paper over.
+    pub fn wait_writeback_idle(&self, fs_id: u64, ino: u64) {
+        crate::wait_event!(&WRITEBACK_WAIT, !self.writeback_in_flight(fs_id, ino));
+    }
+
+    /// Is `pfn` still the live frame cached at `page_index` of (fs, ino)?
+    /// A flush that staged a page asks this under the ext4 big lock
+    /// before it writes the staged bytes: a truncate or a punch that ran
+    /// since the collection retired the frame (invalidated, or removed
+    /// and replaced by a younger frame), and the staged bytes are data of
+    /// a file range that no longer exists; the reference's write-back
+    /// cannot outlive the truncate that removes its page.
+    pub fn frame_is_live(&self, fs_id: u64, ino: u64, page_index: u64, pfn: u64) -> bool {
+        let key = cache_key(fs_id, ino);
+        let Some(entry) = self.lookup_claimed(key) else {
+            return false;
+        };
+        let out = {
+            let g = entry.lock.lock();
+            g.get(&page_index)
+                .is_some_and(|page| !page.invalidated && page.pfn as u64 == pfn)
+        };
+        drop(entry);
+        out
     }
 
     /// Highest byte offset covered by a DIRTY entry of this (fs, inode):
@@ -1939,10 +2007,7 @@ impl PageCache {
             let g = entry.lock.lock();
             // BTreeMap iterates in key order: the LAST dirty entry has the
             // highest index.
-            let last = g
-                .iter()
-                .rev()
-                .find(|(_, p)| !p.invalidated && p.dirty.load(Ordering::Acquire))?;
+            let last = g.iter().rev().find(|(_, p)| !p.invalidated && p.dirty.load(Ordering::Acquire))?;
             Some((last.0 + 1) * PAGE_SIZE as u64)
         };
         drop(entry);
@@ -1960,10 +2025,7 @@ impl PageCache {
         let entry = self.lookup_claimed(key)?;
         let out = {
             let g = entry.lock.lock();
-            let last = g
-                .iter()
-                .rev()
-                .find(|(_, p)| !p.invalidated && p.dirty.load(Ordering::Acquire))?;
+            let last = g.iter().rev().find(|(_, p)| !p.invalidated && p.dirty.load(Ordering::Acquire))?;
             let extent = (last.0 + 1) * PAGE_SIZE as u64;
             Some(core::cmp::min(
                 entry.dirty_eof.load(Ordering::Acquire),
@@ -2129,6 +2191,9 @@ impl PageCache {
                     // deferred-writeback latitude).
                     let mut clear_dirty = false;
                     let decremented = page.unpin_locked();
+                    if page.writeback.swap(false, Ordering::AcqRel) {
+                        entry.writeback.fetch_sub(1, Ordering::Release);
+                    }
                     if decremented {
                         clear_dirty = page.count_locked() == 0 && !page.invalidated && write_ok;
                     }
@@ -2164,6 +2229,9 @@ impl PageCache {
             self.remove_entry(key, &entry);
         }
         drop(entry);
+        // A truncate or a punch waiting for this file's write-backs
+        // (wait_writeback_idle) re-checks its own file on the wake.
+        WRITEBACK_WAIT.wake_up_all();
     }
 
     /// Invalidate all cached pages for a given inode.
@@ -2487,6 +2555,7 @@ impl PageCache {
                             invalidated: false,
                             released: core::sync::atomic::AtomicBool::new(false),
                             dirty: core::sync::atomic::AtomicBool::new(true),
+                            writeback: core::sync::atomic::AtomicBool::new(false),
                         },
                     );
                     DIRTY_PAGES.fetch_add(1, Ordering::Relaxed);
@@ -2699,6 +2768,7 @@ impl PageCache {
                             invalidated: false,
                             released: core::sync::atomic::AtomicBool::new(false),
                             dirty: core::sync::atomic::AtomicBool::new(dirty),
+                            writeback: core::sync::atomic::AtomicBool::new(false),
                         },
                     );
                     if dirty {
@@ -3078,6 +3148,7 @@ impl PageCache {
                                     invalidated: false,
                                     released: core::sync::atomic::AtomicBool::new(false),
                                     dirty: core::sync::atomic::AtomicBool::new(mark_dirty),
+                                    writeback: core::sync::atomic::AtomicBool::new(false),
                                 });
                                 appended += 1;
                             }
@@ -3159,6 +3230,9 @@ impl PageCache {
                                             ),
                                             dirty: core::sync::atomic::AtomicBool::new(
                                                 mark_dirty,
+                                            ),
+                                            writeback: core::sync::atomic::AtomicBool::new(
+                                                false,
                                             ),
                                         },
                                     );
