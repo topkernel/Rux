@@ -5424,6 +5424,38 @@ fn ext4_write_at_core_src(
             return 0;
         }
         let keep = core::cmp::min(wsrc.len() as u64, end - offset) as usize;
+        // And every staged page must still be the file's. A truncate or a
+        // punch retires the frames of the range it removes, but a flush
+        // that staged a page before that holds the OLD bytes; when the
+        // file is extended again the size above no longer stops that
+        // page, and its write would put bytes of the removed range into
+        // a newly allocated block (LTP ftest01, ftest05 and ftest07: a
+        // chunk the test had truncated away read back its previous
+        // contents). The reference's write-back of a page cannot outlive
+        // the truncate that removes the page. The range is cut at the
+        // first page that is no longer the cache's live frame.
+        let ps = crate::mm::PAGE_SIZE as u64;
+        let fs_id = fs as *const crate::fs::ext4::Ext4FileSystem as u64;
+        let mut live = wsrc.len() as u64;
+        let first_page = offset / ps;
+        for (k, pfn) in skip_pfns.iter().enumerate() {
+            if !page_cache::get_page_cache()
+                .frame_is_live(fs_id, ext4_ino as u64, first_page + k as u64, *pfn)
+            {
+                live = k as u64 * ps;
+                break;
+            }
+        }
+        if live == 0 {
+            if journal_handle.is_some() {
+                crate::fs::jbd2::jbd2_handle_clear();
+                if let Some(mut h) = journal_handle {
+                    let _ = super::journal::ext4_journal_stop(&mut h);
+                }
+            }
+            return 0;
+        }
+        let keep = core::cmp::min(keep, live as usize);
         match wsrc {
             DioWriteSrc::Staging(b) => DioWriteSrc::Staging(&b[..keep]),
             pinned => pinned,
@@ -5851,7 +5883,11 @@ fn flush_run(
 
     // Short/failed run write: per-page fallback with the bounded retry
     // (razor-6). Each page is judged on its own clamped length (a mid-run
-    // ENOSPC may legitimately cover fewer bytes than the run did).
+    // ENOSPC may legitimately cover fewer bytes than the run did). A page
+    // the write core refused because the file no longer has it (past the
+    // end after a truncate, or retired by a truncate or a punch while the
+    // flush held it staged) is a discard, not a failure.
+    let fs_id = fs as *const crate::fs::ext4::Ext4FileSystem as u64;
     for k in 0..run_pages {
         let (idx, pfn) = run[k];
         let off = idx * ps;
@@ -5861,7 +5897,9 @@ fn flush_run(
         // staged bytes (the pinned frames' copy).
         let mut written =
             ext4_writeback_at_core(fs, inode.ino as u32, Some(inode), off, src, &[pfn]);
-        if cut_at_end(inode, off, written) {
+        if cut_at_end(inode, off, written)
+            || !page_cache::get_page_cache().frame_is_live(fs_id, inode.ino as u64, idx, pfn)
+        {
             written = n_bytes as isize;
         }
         if written != n_bytes as isize {
