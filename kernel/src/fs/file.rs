@@ -129,6 +129,12 @@ pub struct FileOps {
     /// pread at scale (ext4, tmpfs) provide a native entry; the generic
     /// fallback in File::read_at covers the rest.
     pub read_at: Option<fn(&File, u64, &mut [u8]) -> isize>,
+    /// file_operations.open: called by the open path once the file has
+    /// its operations and before it is given a descriptor. The reference's
+    /// place for the state of one open file description (the first
+    /// record a fresh /dev/kmsg reader starts at). A nonzero return
+    /// fails the open.
+    pub open: Option<fn(&File) -> i32>,
 }
 
 /// Capability-checked FileOps construction (rust-design-headroom §1,
@@ -153,6 +159,7 @@ impl FileOps {
                 poll: None,
                 flush: None,
                 read_at: None,
+                open: None,
             },
         }
     }
@@ -171,6 +178,11 @@ impl FileOpsBuilder {
     pub const fn write(mut self, f: fn(&File, &[u8]) -> isize) -> Self {
         assert!(self.ops.write.is_none(), "FileOps: duplicate write capability");
         self.ops.write = Some(f);
+        self
+    }
+    pub const fn open(mut self, f: fn(&File) -> i32) -> Self {
+        assert!(self.ops.open.is_none(), "FileOps: duplicate open capability");
+        self.ops.open = Some(f);
         self
     }
     pub const fn lseek(mut self, f: fn(&File, isize, i32) -> isize) -> Self {

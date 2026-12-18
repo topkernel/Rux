@@ -5925,6 +5925,14 @@ pub fn file_open(filename: &str, flags: u32, mode: u32) -> Result<usize, i32> {
         if let Some(ops) = inode.ops {
             if let Some(file_ops) = ops.call_get_file_ops(&*inode) {
                 file.set_ops(file_ops);
+                // The file's own open hook (the reference's
+                // file_operations.open), after the operations are set.
+                if let Some(open) = file_ops.open {
+                    let result = open(&file);
+                    if result != 0 {
+                        return Err(result);
+                    }
+                }
             }
             // Call open callback (e.g., procfs pre-read)
             let result = ops.call_open(&*inode, &*file, 0);
@@ -6023,6 +6031,11 @@ pub fn open_file_arc_from_vpath(vpath: &VfsPath) -> Option<alloc::sync::Arc<File
         // INV-VFSOPS-1 dispatchers; absent ops map to no-op.
         if let Some(file_ops) = ops.call_get_file_ops(&**inode) {
             file.set_ops(file_ops);
+            if let Some(open) = file_ops.open {
+                if open(&file) != 0 {
+                    return None;
+                }
+            }
         }
         if ops.call_open(&**inode, &*file, 0) != 0 {
             return None;
