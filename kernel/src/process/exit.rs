@@ -669,6 +669,15 @@ const RELEASE_DRAIN_JIFFIES: u64 = 300;
 pub(crate) fn release_task(task: *mut Task) {
     // SAFETY: zombie per the contract above; the reaper owns the release.
     let t = crate::process::edges::borrow_task_mut(task);
+    let deferred = drain_dead_members(t);
+    fold_rusage_children(t);
+    finish_release(t, deferred);
+}
+
+/// release_task's dead-members drain. Returns true when members stayed
+/// parked past the budget: the storage free is then not handed to the
+/// drainer (`finish_release` leaves the task to the last member's sweep).
+fn drain_dead_members(t: &mut Task) -> bool {
     // A reaped leader first drains its dead-members list — every exited
     // group member is fully released before the leader's own storage
     // goes away (their group_leader pointers name `task`).
@@ -696,7 +705,6 @@ pub(crate) fn release_task(task: *mut Task) {
     // the reaper RETURNS. A wedged member then leaks its group (loudly
     // printed) instead of wedging pid 1.
     let deadline = crate::drivers::timer::get_jiffies() + RELEASE_DRAIN_JIFFIES;
-    let mut deferred = false;
     loop {
         // One try_lock'd pass: free the DEAD members in place, leaving
         // stragglers parked. try_lock (not lock) so a WEDGED
@@ -764,14 +772,13 @@ pub(crate) fn release_task(task: *mut Task) {
             }
         };
         if drained {
-            break;
+            return false;
         }
         if crate::drivers::timer::get_jiffies() >= deadline {
             // Budget spent: DEFER the storage free. The members stay
             // parked on this task's dead_threads list; the finisher is
-            // the last dying member's sweep (and if a member never
-            // dies, the group leaks — printed — but the reaper lives).
-            deferred = true;
+            // the last dying member's sweep_dead_threads (and if a member
+            // never dies, the group leaks — printed — but the reaper lives).
             t.release_deferred.store(true, core::sync::atomic::Ordering::Release);
             {
                 static DEFER_N: core::sync::atomic::AtomicUsize =
@@ -800,7 +807,7 @@ pub(crate) fn release_task(task: *mut Task) {
                     crate::pr_warn!("{}", line);
                 }
             }
-            break;
+            return true;
         }
         // Sleeping yield (wait_for_thread_group_death's pattern), NOT a
         // hot spin: the stragglers need CPU to finish dying, and the
@@ -808,31 +815,39 @@ pub(crate) fn release_task(task: *mut Task) {
         crate::arch::cpu::restore_irq(true);
         crate::sched::schedule();
     }
+}
 
+/// The reaped child's times into the caller's RUSAGE_CHILDREN (reference
+/// wait_task_zombie). Runs before any child state is torn down.
+///
+/// Only the reap calls this: release_task runs in the REAPING parent's
+/// wait context (do_wait/do_waitid, including init reaping orphans), and
+/// the child's own parent pointer is already None here (the E8-REPAR
+/// claim), so the fold targets the caller.
+fn fold_rusage_children(t: &Task) {
     // ===== RUSAGE_CHILDREN fold at reap (reference wait_task_zombie) =====
     // The reaped child's own tick totals PLUS the totals it accumulated
     // from ITS reaped children roll into the real parent's cutime/cstime;
     // ru_maxrss takes the max over (child's own exit rss, child's own
-    // children-hiwater). Runs before any child state is torn down.
-    {
-        use core::sync::atomic::Ordering::Relaxed;
-        let u = t.utime_ticks.load(Relaxed);
-        let s = t.stime_ticks.load(Relaxed);
-        let cu = t.cutime_ticks.load(Relaxed);
-        let cs = t.cstime_ticks.load(Relaxed);
-        let rss = t.exit_maxrss_kb.load(Relaxed);
-        let crss = t.cmaxrss_kb.load(Relaxed);
-        // release_task only ever runs in the REAPING parent's wait
-        // context (do_wait/do_waitid, including init reaping orphans);
-        // the child's own parent pointer is already None here (the
-        // E8-REPAR claim), so the fold targets the caller.
-        if let Some(parent) = crate::sched::current() {
-            (*parent).cutime_ticks.fetch_add(u + cu, Relaxed);
-            (*parent).cstime_ticks.fetch_add(s + cs, Relaxed);
-            let _ = (*parent).cmaxrss_kb.fetch_max(rss.max(crss), Relaxed);
-        }
+    // children-hiwater).
+    use core::sync::atomic::Ordering::Relaxed;
+    let u = t.utime_ticks.load(Relaxed);
+    let s = t.stime_ticks.load(Relaxed);
+    let cu = t.cutime_ticks.load(Relaxed);
+    let cs = t.cstime_ticks.load(Relaxed);
+    let rss = t.exit_maxrss_kb.load(Relaxed);
+    let crss = t.cmaxrss_kb.load(Relaxed);
+    if let Some(parent) = crate::sched::current() {
+        (*parent).cutime_ticks.fetch_add(u + cu, Relaxed);
+        (*parent).cstime_ticks.fetch_add(s + cs, Relaxed);
+        let _ = (*parent).cmaxrss_kb.fetch_max(rss.max(crss), Relaxed);
     }
+}
 
+/// The pid half of a release: the task is off the process tree (claimed)
+/// and its children were reparented. The storage is the caller's to hand
+/// on.
+fn release_semantics(t: &mut Task) {
     // Remove from PID hash table before freeing resources
     crate::process::pid_hash::pid_hash_remove(t.pid());
 
@@ -859,7 +874,7 @@ pub(crate) fn release_task(task: *mut Task) {
         // Screened plausible above; remove_child takes the tree
         // lock itself.
         crate::process::edges::borrow_task(parent as *mut Task)
-            .remove_child(task);
+            .remove_child(t as *mut Task);
     }
 
     // Every child of this task was reparented when the task died (the
@@ -886,9 +901,16 @@ pub(crate) fn release_task(task: *mut Task) {
         }
     }
 
-    // Free PID — belongs to the reap SEMANTICS (the number returns to
-    // the pool even when the storage free is deferred).
+    // Free PID — belongs to the reap SEMANTICS (the number returns to the
+    // pool even when the storage free is deferred).
     crate::process::pid::free_pid(t.pid());
+}
+
+/// The pid and storage half of a release. `deferred`: the drain left
+/// members parked (see `drain_dead_members`), and the storage free is
+/// then not handed to the drainer: it is left to the last member's sweep.
+fn finish_release(t: &mut Task, deferred: bool) {
+    release_semantics(t);
 
     if deferred {
         // 69th: the storage free (RCU grace + stack/Arc/Task free) is
@@ -904,11 +926,11 @@ pub(crate) fn release_task(task: *mut Task) {
     // single-threaded shape), so 1000 reaps = 3000 s and P4 could
     // never finish. Over cap (wedged drainer) the old bounded
     // synchronous path stands as the fallback.
-    if !crate::sched::reapdrain::defer_reap_storage(task) {
+    if !crate::sched::reapdrain::defer_reap_storage(t as *mut Task) {
         // Over-cap fallback: the obligation the drainer could not take
         // is minted here and burned synchronously (the cold path's
         // exactly-once, typed the same way).
-        if let Some(c) = crate::sched::reapdrain::ReapClaim::mint(task) {
+        if let Some(c) = crate::sched::reapdrain::ReapClaim::mint(t as *mut Task) {
             release_task_storage(c);
         }
     }
