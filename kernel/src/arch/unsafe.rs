@@ -9260,14 +9260,7 @@ pub mod riscv64 {
                 use crate::mm::vma::VmaFlags;
 
                 let page_virt_addr = PageVirtAddr::new(fault_addr.as_usize());
-
-                let stack_limit = addr_space.stack_limit();
                 let fault_addr_val = fault_addr.as_usize();
-
-                // Check if fault address is within stack expansion range
-                if fault_addr_val < stack_limit {
-                    return MmFaultResult::Segfault;
-                }
 
                 // Try to find the stack VMA (with GROWSDOWN flag)
                 let vma_mgr_read = addr_space.vma_read();
@@ -9286,8 +9279,18 @@ pub mod riscv64 {
                     return MmFaultResult::Segfault;
                 }
 
-                // Check if expansion would exceed stack limit
-                if new_start.as_usize() < stack_limit {
+                // The rules of the reference's expand_downwards: the lowest
+                // mappable address, RLIMIT_STACK against the length of the
+                // grown mapping, and the guard gap to the mapping below.
+                if vma_mgr_read
+                    .stack_growth_refusal(
+                        stack_vma,
+                        new_start.as_usize(),
+                        crate::arch::mm::user_addr::MIN_MAP_ADDR,
+                        crate::process::current_stack_rlimit(),
+                    )
+                    .is_some()
+                {
                     return MmFaultResult::Segfault;
                 }
 
@@ -19537,15 +19540,7 @@ irq_exit_maybe_preempt_kernel(regs_ref);
                 use crate::mm::page::PAGE_SIZE as MM_PAGE_SIZE;
 
                 let page_virt_addr = PageVirtAddr::new(fault_addr.as_usize());
-
-                let stack_limit = addr_space.stack_limit();
                 let fault_addr_val = fault_addr.as_usize();
-
-                // Check if fault address is within stack expansion range
-            crate::arch::mm::page_fault::FILL_REFUSAL_SITE.store(1, core::sync::atomic::Ordering::Relaxed);
-                if fault_addr_val < stack_limit {
-                    return MmFaultResult::Segfault;
-                }
 
                 // Try to find the stack VMA (with GROWSDOWN flag)
                 let vma_mgr_read = addr_space.vma_read();
@@ -19566,10 +19561,27 @@ irq_exit_maybe_preempt_kernel(regs_ref);
                     return MmFaultResult::Segfault;
                 }
 
-                // Check if expansion would exceed stack limit
-            crate::arch::mm::page_fault::FILL_REFUSAL_SITE.store(4, core::sync::atomic::Ordering::Relaxed);
-                if new_start.as_usize() < stack_limit {
-                    return MmFaultResult::Segfault;
+                // The rules of the reference's expand_downwards: the lowest
+                // mappable address, RLIMIT_STACK against the length of the
+                // grown mapping, and the guard gap to the mapping below.
+                {
+                    use crate::mm::vma::StackGrowthRefusal;
+                    match vma_mgr_read.stack_growth_refusal(
+                        stack_vma,
+                        new_start.as_usize(),
+                        crate::arch::mm::user_addr::MIN_MAP_ADDR,
+                        crate::process::current_stack_rlimit(),
+                    ) {
+                        Some(StackGrowthRefusal::BelowMinAddr) => {
+                            crate::arch::mm::page_fault::FILL_REFUSAL_SITE.store(1, core::sync::atomic::Ordering::Relaxed);
+                            return MmFaultResult::Segfault;
+                        }
+                        Some(_) => {
+                            crate::arch::mm::page_fault::FILL_REFUSAL_SITE.store(4, core::sync::atomic::Ordering::Relaxed);
+                            return MmFaultResult::Segfault;
+                        }
+                        None => {}
+                    }
                 }
 
                 // Get VMA attributes before dropping the lock
@@ -23853,13 +23865,7 @@ pub mod aarch64 {
                 use crate::mm::vma::VmaFlags;
 
                 let page_virt_addr = PageVirtAddr::new(fault_addr.as_usize());
-
-                let stack_limit = addr_space.stack_limit();
                 let fault_addr_val = fault_addr.as_usize();
-
-                if fault_addr_val < stack_limit {
-                    return MmFaultResult::Segfault;
-                }
 
                 // Find the stack VMA (GROWSDOWN flag)
                 let vma_mgr_read = addr_space.vma_read();
@@ -23872,11 +23878,23 @@ pub mod aarch64 {
 
                 let new_start = PageVirtAddr::new(fault_addr_val & !(MM_PAGE_SIZE - 1));
 
-                // New start must be below the current VMA start and above the limit
+                // New start must be below the current VMA start
                 if new_start.as_usize() >= vma_start.as_usize() {
                     return MmFaultResult::Segfault;
                 }
-                if new_start.as_usize() < stack_limit {
+
+                // The rules of the reference's expand_downwards: the lowest
+                // mappable address, RLIMIT_STACK against the length of the
+                // grown mapping, and the guard gap to the mapping below.
+                if vma_mgr_read
+                    .stack_growth_refusal(
+                        stack_vma,
+                        new_start.as_usize(),
+                        crate::arch::mm::user_addr::MIN_MAP_ADDR,
+                        crate::process::current_stack_rlimit(),
+                    )
+                    .is_some()
+                {
                     return MmFaultResult::Segfault;
                 }
 

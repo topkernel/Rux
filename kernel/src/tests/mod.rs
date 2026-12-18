@@ -414,6 +414,8 @@ pub mod shm_attach_pair;
 #[cfg(feature = "unit-test")]
 pub mod vma_file;
 #[cfg(feature = "unit-test")]
+pub mod stack_growth;
+#[cfg(feature = "unit-test")]
 pub mod shm_remap_pages;
 #[cfg(feature = "unit-test")]
 pub mod ext4_instance_registry;
@@ -920,6 +922,7 @@ pub fn run_all_tests() {
     ipc_shm_rmid::test_ipc_shm_rmid();
     shm_attach_pair::test_shm_attach_pair();
     vma_file::test_vma_file_installed_with_record();
+    stack_growth::test_stack_growth_rules();
     shm_remap_pages::test_shm_remap_pages();
     ext4_instance_registry::test_ext4_instance_registry();
     exit_autoreap::test_exit_autoreap();

@@ -2555,8 +2555,8 @@ pub fn sys_getsid(args: SyscallArgs) -> i64 {
 ///            CAP_SYS_RESOURCE; targeting another process (no ptrace
 ///            infrastructure yet, so only self is permitted)
 ///  - EFAULT: bad user pointers
-/// RLIMIT_STACK stores also reprogram the mm stack-limit (GROWSDOWN
-/// fault bound), keeping try_expand_stack in sync with the rlimit.
+/// The stack growth of the page fault path reads RLIMIT_STACK from the
+/// task, so a store needs nothing else.
 pub fn sys_prlimit64(args: SyscallArgs) -> i64 {
     use crate::process::task::{rlimit_res, RLIM_NLIMITS};
 
@@ -2627,12 +2627,6 @@ pub fn sys_prlimit64(args: SyscallArgs) -> i64 {
         }
 
         current.rlimits.lock_irqsave()[resource] = (req_cur, req_max);
-
-        // Side effect: keep the mm stack bound in sync with RLIMIT_STACK
-        // (try_expand_stack faults on addresses below mm.stack_limit).
-        if resource == rlimit_res::STACK {
-            sync_stack_limit(current, req_cur);
-        }
     }
 
     // Return old/current limits
@@ -2646,31 +2640,6 @@ pub fn sys_prlimit64(args: SyscallArgs) -> i64 {
     }
 
     0
-}
-
-/// Reprogram the address space's stack growth bound from an
-/// RLIMIT_STACK soft limit (used by setrlimit/prlimit64 and exec).
-fn sync_stack_limit(task: &crate::process::task::Task, rlim_cur: u64) {
-    use crate::arch::mm::user_addr::STACK_MAX_SIZE;
-
-    if let Some(aspace) = task.address_space() {
-        let stack_start = aspace.start_stack();
-        if stack_start != 0 {
-            // The bound is measured from the top of the stack's mapping,
-            // as the reference measures a growth from the start of its
-            // stack area. The start the address space keeps is the string
-            // of argv[0] (mm->start_stack), below the top by the strings of
-            // the exec.
-            let top = crate::mm::page::VirtAddr::new(stack_start);
-            let top = aspace
-                .find_vma(top)
-                .filter(|vma| vma.contains(top))
-                .map_or(stack_start, |vma| vma.end().as_usize());
-            let size = (rlim_cur.min(STACK_MAX_SIZE as u64)) as usize;
-            let limit = top.saturating_sub(size) + crate::mm::page::PAGE_SIZE;
-            aspace.set_stack_limit(limit);
-        }
-    }
 }
 
 /// sys_prctl - manipulate process attributes
@@ -5343,11 +5312,6 @@ pub fn sys_setrlimit(args: SyscallArgs) -> i64 {
     }
 
     current.rlimits.lock_irqsave()[resource] = (rlim_cur, rlim_max);
-
-    // Keep the mm stack growth bound in sync with RLIMIT_STACK.
-    if resource == rlimit_res::STACK {
-        sync_stack_limit(current, rlim_cur);
-    }
 
     0
 }

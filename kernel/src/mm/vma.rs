@@ -1076,10 +1076,11 @@ impl VmaManager {
     /// Lookup is O(log n) via the BTreeMap: the candidate is either the VMA
     /// containing `addr`, or — for a fault BELOW the stack bottom — the
     /// first VMA starting above `addr`.  The caller (page fault path)
-    /// enforces the growth limit (`mm.stack_limit`, from RLIMIT_STACK);
-    /// unlike the old 1-page window this allows growing to any depth below
-    /// the current bottom until the limit or a collision — matching
-    /// Linux's `expand_downwards()` behavior (guard-gap omitted).
+    /// asks `stack_growth_refusal` whether the mapping may grow to `addr`
+    /// (the lowest mappable address, RLIMIT_STACK and the guard gap); this
+    /// allows growing to any depth below the current bottom until one of
+    /// them or a collision — the rules of the reference's
+    /// `expand_downwards()`.
     ///
     /// # Arguments
     /// - `addr`: Address to check
@@ -1107,6 +1108,60 @@ impl VmaManager {
 
         None
     }
+
+    /// Whether the mapping `vma` may grow down to `new_start`, by the
+    /// rules the reference applies in `expand_downwards`: the new start
+    /// is not below `min_addr` (the lowest address a mapping may have),
+    /// the grown mapping is at most `max_size` long (RLIMIT_STACK;
+    /// `acct_stack_growth`), and it leaves `STACK_GUARD_GAP` to the
+    /// mapping below unless that one grows down too or cannot be
+    /// accessed. The tree may change after this answer; `expand_downwards`
+    /// repeats the overlap test under the write lock.
+    pub fn stack_growth_refusal(
+        &self,
+        vma: &Vma,
+        new_start: usize,
+        min_addr: usize,
+        max_size: u64,
+    ) -> Option<StackGrowthRefusal> {
+        if new_start < min_addr {
+            return Some(StackGrowthRefusal::BelowMinAddr);
+        }
+        if (vma.end().as_usize() - new_start) as u64 > max_size {
+            return Some(StackGrowthRefusal::TooLong);
+        }
+        if let Some((_, prev)) = self.vmas.range(..vma.start()).next_back() {
+            let prev_flags = prev.flags();
+            let accessible =
+                prev_flags.is_readable() || prev_flags.is_writable() || prev_flags.is_executable();
+            let prev_end = prev.end().as_usize();
+            // A new start inside that mapping (the lookup hands the stack
+            // out for a fault in its neighbor) is a gap of none.
+            if !prev_flags.contains(VmaFlags::GROWSDOWN)
+                && accessible
+                && (new_start < prev_end || new_start - prev_end < STACK_GUARD_GAP)
+            {
+                return Some(StackGrowthRefusal::GuardGap);
+            }
+        }
+        None
+    }
+}
+
+/// The room a mapping that grows down keeps to the mapping below it
+/// (`stack_guard_gap` of the reference: 256 pages).
+pub const STACK_GUARD_GAP: usize = 256 * PAGE_SIZE;
+
+/// Why a mapping may not grow down (`VmaManager::stack_growth_refusal`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StackGrowthRefusal {
+    /// The new start is below the lowest address a mapping may have.
+    BelowMinAddr,
+    /// The grown mapping would be longer than RLIMIT_STACK.
+    TooLong,
+    /// The grown mapping would come closer than the guard gap to the
+    /// mapping below.
+    GuardGap,
 }
 
 /// INV-VMA-5 bookkeeping: `v` stops existing — run its record's `close`.

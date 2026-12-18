@@ -109,6 +109,13 @@ pub fn current_task() -> Option<&'static mut Task> {
     crate::sched::current()
 }
 
+/// RLIMIT_STACK of the current task: the longest a mapping that grows down
+/// may become (the stack limit test of the reference's `acct_stack_growth`).
+/// 0 without a current task, which refuses every growth.
+pub fn current_stack_rlimit() -> u64 {
+    current_task().map_or(0, |t| t.rlimit(task::rlimit_res::STACK).0)
+}
+
 /// Find task by PID
 ///
 /// Uses the PID hash table for O(log N) lookup.

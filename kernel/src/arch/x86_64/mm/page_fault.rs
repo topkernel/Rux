@@ -163,7 +163,8 @@ pub(crate) fn pte_counts_as_mapped(bits: u64, va: u64) -> bool {
 /// - `flags`: Fault type flags (FaultFlags)
 /// L7 defect-A instrument: WHICH early-refusal arm returned Segfault
 /// (set at each site; printed once per boot by the trap Segfault arm).
-/// 1=stack_limit 2=no_stack_vma 3=not_below_start 4=below_stack_limit
+/// 1=below the lowest mappable address 2=no_stack_vma 3=not_below_start
+/// 4=over RLIMIT_STACK or inside the guard gap
 /// 5=expand_failed 6=perm(is_read&&!readable via Segfault) 9=entry_perm
 pub(crate) static FILL_REFUSAL_SITE: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(0);

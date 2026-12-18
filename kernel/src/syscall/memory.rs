@@ -415,6 +415,9 @@ fn sys_mmap_inner(args: [u64; 6]) -> i64 {
         return mmap_error::EINVAL;
     }
 
+    // MAP_GROWSDOWN (asm-generic value): a mapping that grows down.
+    const MAP_GROWSDOWN: u32 = 0x0100;
+
     // Reject unknown mapping flags (Linux do_mmap rejects unmapped bits).
     // Honored set: type bits plus the asm-generic flags we recognize.
     // MAP_32BIT (x86_64) is accepted as a placement hint — OH's musl
@@ -432,7 +435,7 @@ fn sys_mmap_inner(args: [u64; 6]) -> i64 {
         | map::MAP_NORESERVE
         | map::MAP_POPULATE
         | map::MAP_NODUMP
-        | 0x0100   // MAP_GROWSDOWN
+        | MAP_GROWSDOWN
         | 0x0800   // MAP_DENYWRITE
         | 0x1000   // MAP_EXECUTABLE
         | 0x10000  // MAP_NONBLOCK
@@ -809,7 +812,10 @@ fn sys_mmap_inner(args: [u64; 6]) -> i64 {
                     if prot_flags & prot::PROT_EXEC != 0 {
                         vma_flags.insert(VmaFlags::EXEC);
                     }
-                    if map_flags & map::MAP_STACK != 0 {
+                    // A mapping made with MAP_GROWSDOWN or MAP_STACK grows
+                    // down (VM_GROWSDOWN; the reference's VM_STACK is a
+                    // GROWSDOWN mapping).
+                    if map_flags & (map::MAP_STACK | MAP_GROWSDOWN) != 0 {
                         vma_flags.insert(VmaFlags::GROWSDOWN);
                     }
                     // MAP_LOCKED: the VMA is born locked (Linux VM_LOCKED on

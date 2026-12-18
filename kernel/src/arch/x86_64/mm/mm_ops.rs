@@ -3829,7 +3829,6 @@ impl MmStruct {
                     new_space.set_start_data(self.start_data());
                     new_space.set_end_data(self.end_data());
                     new_space.set_start_stack(self.start_stack());
-                    new_space.set_stack_limit(self.stack_limit());
                     new_space.set_arg_start(self.arg_start());
                     new_space.set_arg_end(self.arg_end());
                     new_space.set_env_start(self.env_start());

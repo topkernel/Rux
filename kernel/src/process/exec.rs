@@ -355,9 +355,6 @@ pub(crate) fn do_execve_elf(
         None => return Err(crate::errno::Errno::InvalidArgument.as_neg_i32()),
     };
 
-    // Maximum stack size (8MB)
-    const STACK_MAX_SIZE: u64 = 8 * 1024 * 1024;
-
     // Image size only. The stack is mapped separately near the top of the
     // user address space — Linux-style. The old layout placed the stack
     // directly above the image (virt_end + 128KB); for small PIEs the brk
@@ -1082,23 +1079,10 @@ pub(crate) fn do_execve_elf(
     // NT_AUXV without depending on the (clobberable) user stack.
     new_addr_space.set_saved_auxv(&auxv_words);
 
-    // Set up stack VMA with GROWSDOWN flag and stack limit.
-    // stack_bottom here is the mapped bottom of the high stack (see the
-    // stack mapping above); the GROWSDOWN VMA lets it extend further down.
-    // RLIMIT_STACK: the stack growth bound is the exec'ing task's soft
-    // limit, capped at the architectural 8MB default. setrlimit/prlimit64
-    // keep mm.stack_limit in sync afterwards (sync_stack_limit in
-    // syscall/process.rs uses the same formula).
-    let stack_size_limit = {
-        let rlim_cur = crate::sched::current()
-            .map(|t| t.rlimit(crate::process::task::rlimit_res::STACK).0)
-            .unwrap_or(STACK_MAX_SIZE);
-        rlim_cur.min(STACK_MAX_SIZE)
-    };
-    let stack_limit = stack_top.saturating_sub(stack_size_limit) + PAGE_SIZE;
-    new_addr_space.set_stack_limit(stack_limit as usize);
-
-    // Add stack VMA with GROWSDOWN flag
+    // Add stack VMA with GROWSDOWN flag. stack_bottom here is the mapped
+    // bottom of the high stack (see the stack mapping above); the VMA
+    // extends further down by the growth rules of the page fault path
+    // (RLIMIT_STACK among them).
     {
         use crate::mm::vma::{Vma, VmaFlags, VmaOrigin, VmaType};
         // The end of the stack VMA covers the whole mapped stack, the top
