@@ -2180,6 +2180,27 @@ fn ext4_file_write_src(
                 if inode.has_extent() {
                     // SIGNED metadata delta (a rebuild can free more tree
                     // blocks than it adds) — applied with saturation below.
+                    // An allocated but unwritten block turns "written" in
+                    // the tree below, and from that moment readers take
+                    // its disk content for the file's. Its buffer is made
+                    // dirty FIRST: a reader that finds the block written
+                    // then finds its buffer dirty and serves the cached
+                    // bytes, never what the block held before it was
+                    // allocated (the order the hole path below keeps too).
+                    match crate::fs::ext4::extent::ext4_ext_get_block_ex(
+                        fs,
+                        inode.ino,
+                        &inode.block,
+                        block_index,
+                    ) {
+                        Ok((phys, true)) if phys != 0 => {
+                            if bio::getblk_zero(fs.device, phys).is_none() {
+                                partial_or_err!('block_loop, errno::Errno::IOError.as_neg_i32());
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(e) => partial_or_err!('block_loop, e),
+                    }
                     let mut ext_meta: i64 = 0;
                     match crate::fs::ext4::extent::ext4_ext_materialize_block(
                         fs,
@@ -2223,6 +2244,14 @@ fn ext4_file_write_src(
                                 Ok(b) => b,
                                 Err(e) => partial_or_err!('block_loop, e),
                             };
+                            // TOGGLE7: the buffer first, the mapping after
+                            {
+                                if let Some(bh) = bio::getblk_zero(fs.device, new_block) {
+                                    bio::brelse(bh);
+                                } else {
+                                    partial_or_err!('block_loop, errno::Errno::IOError.as_neg_i32());
+                                }
+                            }
                             {
                                 // SIGNED delta: a shrinking rebuild returns
                                 // hm < 0. The old u64 fold turned that into
@@ -2247,16 +2276,6 @@ fn ext4_file_write_src(
                                         inode.blocks = apply_meta_delta(inode.blocks, hm);
                                     }
                                     Err(e) => partial_or_err!('block_loop, e),
-                                }
-                            }
-                            // SAFETY: freshly allocated block; getblk_zero
-                            // fabricates the zeroed dirty buffer without a
-                            // disk read (full-block overwrite follows).
-                            {
-                                if let Some(bh) = bio::getblk_zero(fs.device, new_block) {
-                                    bio::brelse(bh);
-                                } else {
-                                    partial_or_err!('block_loop, errno::Errno::IOError.as_neg_i32());
                                 }
                             }
                             inode.blocks += sectors_per_block;
