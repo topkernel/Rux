@@ -1576,8 +1576,16 @@ fn kmsg_file_read(file: &crate::fs::file::File, buf: &mut [u8]) -> isize {
                 0
             };
 
-            // If requested position is too old, skip to oldest
-            let seq = if pos < oldest { oldest } else { pos };
+            // A reader whose record is gone (the ring overwrote it) is
+            // set to the first record still in the ring and fails with
+            // EPIPE (the reference sets user->seq to that record and
+            // answers -EPIPE); its next read gets that record.
+            if pos < oldest {
+                file.set_pos(oldest);
+                drop(rb);
+                return -(crate::errno::constants::EPIPE) as isize;
+            }
+            let seq = pos;
 
             let idx = (seq % RING_BUFFER_CAPACITY as u64) as usize;
             let record = ring_rec(idx as u64);
@@ -1620,12 +1628,17 @@ fn kmsg_file_read(file: &crate::fs::file::File, buf: &mut [u8]) -> isize {
             }
 
             let data = &line_buf[..lpos];
-            let copy_len = data.len().min(buf.len());
-            if copy_len == 0 {
+            // The device works with whole records only: a buffer that
+            // cannot hold the record gets EINVAL, and the record is
+            // consumed all the same (the reference advances the reader
+            // before it compares the lengths). Until 2026-12-17 a short
+            // read returned the head of the record instead.
+            if data.len() > buf.len() {
+                file.set_pos(seq + 1);
                 drop(rb);
-                return 0;
+                return -crate::errno::constants::EINVAL as isize;
             }
-            buf[..copy_len].copy_from_slice(&data[..copy_len]);
+            buf[..data.len()].copy_from_slice(data);
 
             // Advance position to next record
             file.set_pos(seq + 1);
@@ -1634,7 +1647,7 @@ fn kmsg_file_read(file: &crate::fs::file::File, buf: &mut [u8]) -> isize {
             // Drop lock before returning
             drop(rb);
 
-            return copy_len as isize;
+            return data.len() as isize;
         }
     }
 }
@@ -1819,37 +1832,53 @@ fn kmsg_file_poll(file: &crate::fs::file::File, events: u16) -> u16 {
     ready
 }
 
-/// lseek handler for /dev/kmsg.
+/// The first record the ring still holds (the reference's
+/// prb_first_valid_seq).
+fn kmsg_first_seq() -> u64 {
+    let next_seq = RING_NEXT_SEQ.load(Ordering::Relaxed);
+    next_seq.saturating_sub(RING_BUFFER_CAPACITY as u64)
+}
+
+/// The reference's devkmsg_open: a new reader starts at the first record
+/// the ring still holds, so it gets neither EPIPE on its first read nor a
+/// gap where the overwritten records were.
+fn kmsg_file_open(file: &crate::fs::file::File) -> i32 {
+    file.set_pos(kmsg_first_seq());
+    0
+}
+
+/// lseek handler for /dev/kmsg: the reference's devkmsg_llseek. The
+/// device works with whole records, so an offset is ESPIPE and every
+/// supported seek answers 0. SEEK_SET is the first record the ring still
+/// holds; SEEK_DATA the first record after the last clear of the log (a
+/// clear starts the numbering of the ring over here, so it is the first
+/// record); SEEK_END the record after the last one. Anything else is
+/// EINVAL. Until 2026-12-17 the seeks answered with a record number,
+/// SEEK_DATA was EINVAL and an offset was taken.
 fn kmsg_file_lseek(file: &crate::fs::file::File, offset: isize, whence: i32) -> isize {
+    if offset != 0 {
+        return -crate::errno::constants::ESPIPE as isize;
+    }
     match whence {
-        0 => {
-            // SEEK_SET
-            file.set_pos(offset as u64);
-            offset
-        }
-        1 => {
-            // SEEK_CUR — checked_add: overflow answers EINVAL, not a panic.
-            let new_pos = match (file.get_pos() as i64).checked_add(offset as i64) {
-                Some(v) => v,
-                None => return -crate::errno::constants::EINVAL as isize,
-            };
-            file.set_pos(new_pos as u64);
-            new_pos as isize
-        }
+        // SEEK_SET
+        0 => file.set_pos(kmsg_first_seq()),
+        // SEEK_DATA
+        3 => file.set_pos(0),
+        // SEEK_END
         2 => {
-            // SEEK_END: set to next_seq (to read future messages)
             let rb = RING_BUFFER.lock_irqsave();
             let next_seq = RING_NEXT_SEQ.load(Ordering::Relaxed);
             drop(rb);
             file.set_pos(next_seq);
-            next_seq as isize
         }
-        _ => -crate::errno::constants::EINVAL as isize,
+        _ => return -crate::errno::constants::EINVAL as isize,
     }
+    0
 }
 
 /// FileOps for /dev/kmsg
 pub static KMSG_OPS: crate::fs::file::FileOps = crate::fs::file::FileOps::builder()
+    .open(kmsg_file_open)
     .read(kmsg_file_read)
     .write(kmsg_file_write)
     .lseek(kmsg_file_lseek)

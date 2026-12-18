@@ -331,6 +331,12 @@ pub fn test_fileops_caps() {
         &crate::printk::KMSG_OPS,
         Expect { read: true, write: true, lseek: true, close: false, poll: true, read_at: false },
     );
+    // The reader's start is set at open (the reference's devkmsg_open).
+    if crate::printk::KMSG_OPS.open.is_some() {
+        test_pass("kmsg open hook");
+    } else {
+        test_fail("kmsg open hook", "a new reader's first record is not set at open");
+    }
     check(
         "proc-kmsg caps",
         &crate::printk::PROC_KMSG_OPS,
