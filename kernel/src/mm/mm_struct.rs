@@ -363,6 +363,62 @@ pub struct MmStruct {
     cpu_mask: AtomicU64,
 }
 
+/// The file a new mapping maps. It is installed with the mapping's
+/// record in the step that makes the record visible, as the reference
+/// sets `vm_file` and `vm_pgoff` before it links a VMA.
+///
+/// A record patched after its insertion is, until then, a file mapping
+/// without a file. Every file arm of the page fault handler keys on the
+/// descriptor number, so a fault of another thread of the process in
+/// that window found none of them and mapped a writable zero page in
+/// place of the file's page; the next store of either thread landed
+/// there and never reached the file (LTP mmap1, 2026-12-18).
+#[derive(Clone)]
+pub struct VmaFile {
+    /// The descriptor the mapping was made through; -1 for none.
+    pub fd: i32,
+    /// The file's size when the mapping was made.
+    pub size: u64,
+    /// The file offset of the mapping's first byte.
+    pub offset: usize,
+    /// The file, kept for the life of the mapping.
+    pub file: Option<alloc::sync::Arc<crate::fs::file::File>>,
+}
+
+impl VmaFile {
+    /// No file: an anonymous or device mapping.
+    pub const NONE: VmaFile = VmaFile {
+        fd: -1,
+        size: 0,
+        offset: 0,
+        file: None,
+    };
+
+    /// True when the mapping names a file.
+    pub fn is_some(&self) -> bool {
+        self.fd >= 0
+    }
+
+    /// Put the file's attributes on a record that is not visible yet.
+    pub(crate) fn set_on(&self, vma: &mut Vma) {
+        if self.fd < 0 {
+            return;
+        }
+        vma.set_file_fd(self.fd);
+        vma.set_file_size(self.size);
+        vma.set_offset(self.offset);
+        vma.set_file_id(self.file_id());
+    }
+
+    /// The identity of the open file for `Vma::can_merge`: the address
+    /// of the kept file, 0 when none is kept.
+    pub(crate) fn file_id(&self) -> usize {
+        self.file
+            .as_ref()
+            .map_or(0, |f| alloc::sync::Arc::as_ptr(f) as usize)
+    }
+}
+
 /// MmStruct flags
 pub struct MmFlags;
 impl MmFlags {
@@ -1183,6 +1239,30 @@ impl MmStruct {
     ) -> Option<alloc::sync::Arc<crate::fs::file::File>> {
         let m = self.vma_files.try_read()?;
         m.get(&vma_start).cloned()
+    }
+
+    /// Pin the file of a mapping for the record that now covers `addr`,
+    /// after the record's insertion and under the write hold that
+    /// inserted it. The pin is keyed by that record's start: an insertion
+    /// that merged into its predecessor made the record an earlier one,
+    /// and a merge needs the same open file, so a pin there is this
+    /// file's already (a pin keyed by any other address would never be
+    /// found or dropped).
+    pub(crate) fn pin_installed_file(
+        &self,
+        vma_mgr: &VmaManager,
+        addr: usize,
+        file: &VmaFile,
+    ) {
+        let Some(f) = file.file.as_ref() else {
+            return;
+        };
+        if let Some(v) = vma_mgr.find(VirtAddr::new(addr)) {
+            let start = v.start().as_usize();
+            if self.get_vma_file(start).is_none() {
+                self.pin_vma_file(start, f.clone());
+            }
+        }
     }
 
     /// Acquire VMA write lock. SLEEPABLE (rwsem, the mmap_write_lock

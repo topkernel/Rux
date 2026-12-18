@@ -689,6 +689,7 @@ pub fn ashmem_mmap(
             },
             crate::mm::pagemap::Perm::ReadWrite,
             0,
+            &crate::mm::mm_struct::VmaFile::NONE,
         )
         .map_err(|_| -ENOMEM)?
         .as_usize();

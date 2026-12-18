@@ -900,6 +900,7 @@ fn sys_mmap_inner(args: [u64; 6]) -> i64 {
                                 crate::mm::vma::VmaType::Device,
                                 perm,
                                 map_flags & map::MAP_FIXED,
+                                &crate::mm::mm_struct::VmaFile::NONE,
                             ) {
                                 Ok(v) => v.as_usize(),
                                 Err(_) => return mmap_error::ENOMEM,
@@ -978,6 +979,7 @@ fn sys_mmap_inner(args: [u64; 6]) -> i64 {
                                     crate::mm::vma::VmaType::Device,
                                     perm,
                                     map_flags & map::MAP_FIXED,
+                                    &crate::mm::mm_struct::VmaFile::NONE,
                                 ) {
                                     Ok(v) => v.as_usize(),
                                     // oh-svc T1: this ENOMEM was SILENT — the
@@ -1164,6 +1166,32 @@ fn sys_mmap_inner(args: [u64; 6]) -> i64 {
                         }
                     }
 
+                    // The mapped file, decided before the record exists.
+                    // Its attributes and its pin go on the record inside
+                    // the write hold that inserts it (MmStruct::mmap): a
+                    // record patched after its insertion was, until then, a
+                    // file mapping without a file for every other thread
+                    // of the process. The pin keeps the file for the life
+                    // of the mapping: faults after the caller closes the
+                    // descriptor still read the mapped file.
+                    let mapped_file = if map_flags & map::MAP_ANONYMOUS == 0 && fd >= 0 {
+                        let file = crate::fs::get_file_fd(fd as usize);
+                        // File size from the inode: fd is a valid file
+                        // descriptor; the File Arc keeps the write-once
+                        // inode alive.
+                        let file_sz = file
+                            .as_ref()
+                            .and_then(|file| file.get_inode().map(|inode| inode.get_size()))
+                            .unwrap_or(0);
+                        crate::mm::mm_struct::VmaFile {
+                            fd,
+                            size: file_sz,
+                            offset: offset as usize,
+                            file,
+                        }
+                    } else {
+                        crate::mm::mm_struct::VmaFile::NONE
+                    };
                     // Call AddressSpace::mmap
                     let result = address_space.mmap(
                         VirtAddr::new(addr),
@@ -1172,32 +1200,10 @@ fn sys_mmap_inner(args: [u64; 6]) -> i64 {
                         vma_type,
                         perm,
                         map_flags,
+                        &mapped_file,
                     );
                     match result {
                         Ok(mapped_addr) => {
-// For file-backed mappings, store fd and file size in VMA for demand paging
-                            if map_flags & map::MAP_ANONYMOUS == 0 && fd >= 0 {
-                                // Get file size from stat: fd is a valid
-                                // file descriptor; the File Arc keeps the
-                                // write-once inode alive.
-                                let file_sz = crate::fs::get_file_fd(fd as usize)
-                                    .and_then(|file| file.get_inode().map(|inode| inode.get_size()))
-                                    .unwrap_or(0);
-
-                                if let Some(vma) = address_space.vma_write().find_mut(mapped_addr) {
-                                    vma.set_file_fd(fd);
-                                    vma.set_file_size(file_sz);
-                                    vma.set_offset(offset as usize);
-                                }
-
-                                // Pin the file itself (Linux vm_file): demand
-                                // faults after the caller closes the fd must
-                                // still read the mapped file, not zero-fill.
-                                if let Some(file) = crate::fs::get_file_fd(fd as usize) {
-                                    address_space.pin_vma_file(mapped_addr.as_usize(), file);
-                                }
-                            }
-
                             // MAP_SHARED /dev/zero: pin the ORIGINAL device
                             // file description (captured before fd was
                             // masked out). mprotect's shared-file PROT_WRITE
@@ -2570,41 +2576,6 @@ fn moved_page_bookkeeping(mm: &crate::mm::AddressSpace, new_phys: usize, new_vir
     }
 }
 
-/// Re-apply a remapped mapping's original file identity onto the VMA at
-/// `piece_start`. The remap paths in `sys_mremap_inner` reinstall the
-/// mapping through `AddressSpace::mmap`, whose fresh VMA carries the old
-/// TYPE but default fd (-1)/offset 0 — without this, a moved or grown
-/// FILE mapping loses its vm_file bookkeeping (offset shown as 0, no
-/// path in /proc/<pid>/maps, forensics unable to map a rip to a file
-/// position). fd intentionally stays -1: the identity lives on the pin
-/// (the original fd number may have been closed or reused since mmap).
-/// No-op when no VMA starts exactly at `piece_start` (an in-place
-/// anonymous extension merged into its predecessor).
-fn mremap_carry_file_attrs(
-    address_space: &crate::mm::mm_struct::MmStruct,
-    piece_start: usize,
-    piece_offset: usize,
-    fd: i32,
-    file_size: u64,
-    pinned: Option<&alloc::sync::Arc<crate::fs::file::File>>,
-) {
-    let found = {
-        let mut mgr = address_space.vma_write();
-        mgr.get_mut(crate::mm::page::VirtAddr::new(piece_start))
-            .map(|vma| {
-                vma.set_file_fd(fd);
-                vma.set_file_size(file_size);
-                vma.set_offset(piece_offset);
-            })
-            .is_some()
-    };
-    if found {
-        if let Some(f) = pinned {
-            address_space.pin_vma_file(piece_start, f.clone());
-        }
-    }
-}
-
 /// sys_mremap - Remap memory
 ///
 ///
@@ -2747,9 +2718,8 @@ fn sys_mremap_inner(args: [u64; 6]) -> i64 {
     };
 
     // 1. Find VMA covering old_addr (full attributes: the remap paths
-    // below reinstall the mapping through AddressSpace::mmap, which
-    // builds a fresh VMA carrying only range/flags/type — fd, file size
-    // and offset must be re-applied or a moved FILE mapping silently
+    // below reinstall the mapping through AddressSpace::mmap with these
+    // attributes and the pinned file, or a moved FILE mapping silently
     // loses its vm_file bookkeeping, exactly like the exec-time segment
     // flattening did).
     let vma_info = {
@@ -2888,6 +2858,9 @@ fn sys_mremap_inner(args: [u64; 6]) -> i64 {
         if can_expand {
             // Expand in place: map extra pages
             let perm = vma_flags.to_page_perm();
+            // The extension carries the file identity with a
+            // continuation offset (the reference's vma_merge call). A file
+            // mapping that continues the incumbent merges with it.
             match address_space.mmap(
                 VirtAddr::new(vma_end.as_usize()),
                 extra_size,
@@ -2895,24 +2868,14 @@ fn sys_mremap_inner(args: [u64; 6]) -> i64 {
                 vma_type,
                 perm,
                 map::MAP_FIXED,  // Force at this address
+                &crate::mm::mm_struct::VmaFile {
+                    fd: vma_fd,
+                    size: vma_fsz,
+                    offset: vma_off + (vma_end.as_usize() - vma_start.as_usize()),
+                    file: vma_pin.clone(),
+                },
             ) {
-                Ok(_) => {
-                    // The extension piece is a fresh VMA at vma_end when
-                    // it did not merge (file VMAs never merge here:
-                    // fd=-1 vs the incumbent's real fd); carry the file
-                    // identity onto it with a continuation offset. For a
-                    // merged (anonymous) extension there is no VMA at
-                    // vma_end and nothing to fix.
-                    mremap_carry_file_attrs(
-                        address_space,
-                        vma_end.as_usize(),
-                        vma_off + (vma_end.as_usize() - vma_start.as_usize()),
-                        vma_fd,
-                        vma_fsz,
-                        vma_pin.as_ref(),
-                    );
-                    old_addr as i64
-                }
+                Ok(_) => old_addr as i64,
                 Err(_) => mmap_error::ENOMEM,
             }
         } else if (flags & MREMAP_MAYMOVE) != 0 {
@@ -2925,19 +2888,18 @@ fn sys_mremap_inner(args: [u64; 6]) -> i64 {
                 vma_type,
                 perm,
                 0,  // Don't force address
+                // The moved mapping keeps the file identity (the reference
+                // copies vm_file and vm_pgoff); see the MREMAP_FIXED twin
+                // (MmStruct::mremap_move).
+                &crate::mm::mm_struct::VmaFile {
+                    fd: vma_fd,
+                    size: vma_fsz,
+                    offset: vma_off + (old_addr - vma_start.as_usize()),
+                    file: vma_pin.clone(),
+                },
             ) {
                 Ok(new_mapping_addr) => {
                     let new_addr_val = new_mapping_addr.as_usize();
-                    // Carry file identity onto the moved mapping (see the
-                    // MREMAP_FIXED twin above).
-                    mremap_carry_file_attrs(
-                        address_space,
-                        new_addr_val,
-                        vma_off + (old_addr - vma_start.as_usize()),
-                        vma_fd,
-                        vma_fsz,
-                        vma_pin.as_ref(),
-                    );
                     // Copy pages from old mapping to new mapping before unmapping
                     let copy_size = old_size_aligned.min(new_size_aligned);
                     // The pages of the old range reappear at the new one.

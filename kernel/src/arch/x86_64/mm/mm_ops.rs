@@ -299,6 +299,11 @@ impl MmStruct {
     }
 
     /// mmap system call implementation
+    ///
+    /// `file` is the mapped file (none for an anonymous or device
+    /// mapping). Its attributes and its pin go on the record inside the
+    /// write hold that inserts the record: the record is never visible
+    /// without them.
     pub fn mmap(
         &self,
         addr: PageVirtAddr,
@@ -307,6 +312,7 @@ impl MmStruct {
         vma_type: VmaType,
         perm: Perm,
         map_flags: u32,
+        file: &crate::mm::mm_struct::VmaFile,
     ) -> Result<PageVirtAddr, MapError> {
         use super::memory_layout::map;
 
@@ -421,9 +427,11 @@ impl MmStruct {
             let mut vma = Vma::new(chosen, vend, flags);
             vma.set_type(vma_type);
             vma.set_origin(VmaOrigin::from_bits(VmaOrigin::MMAP));
+            file.set_on(&mut vma);
             vma_mgr
                 .add(vma)
                 .map_err(|_| MapError::Invalid)?;
+            self.pin_installed_file(&vma_mgr, chosen.as_usize(), file);
             drop(vma_mgr);
             self.add_total_vm((aligned_size / PAGE_SIZE_USIZE) as u64);
             self.update_highest_vm_end(chosen.as_usize() + aligned_size);
@@ -497,9 +505,11 @@ impl MmStruct {
             let mut vma = Vma::new(chosen, vend, flags);
             vma.set_type(vma_type);
             vma.set_origin(VmaOrigin::from_bits(VmaOrigin::MMAP));
+            file.set_on(&mut vma);
             vma_mgr
                 .add(vma)
                 .map_err(|_| MapError::Invalid)?;
+            self.pin_installed_file(&vma_mgr, chosen.as_usize(), file);
             drop(vma_mgr);
             self.add_total_vm((aligned_size / PAGE_SIZE_USIZE) as u64);
             self.update_highest_vm_end(chosen.as_usize() + aligned_size);
@@ -545,7 +555,9 @@ impl MmStruct {
                 let mut vma = Vma::new(start, end, flags);
                 vma.set_type(vma_type);
                 vma.set_origin(VmaOrigin::from_bits(VmaOrigin::MMAP));
+                file.set_on(&mut vma);
                 vma_mgr.add(vma).map_err(|_| MapError::Invalid)?;
+                self.pin_installed_file(&vma_mgr, start.as_usize(), file);
             }
             self.flush_unmapped_ranges(&[(start.as_usize(), end.as_usize())]);
             self.add_total_vm((aligned_size / PAGE_SIZE_USIZE) as u64);
@@ -563,7 +575,10 @@ impl MmStruct {
             let mut vma = Vma::new(start, end, flags);
             vma.set_type(vma_type);
             vma.set_origin(VmaOrigin::from_bits(VmaOrigin::MMAP));
+            file.set_on(&mut vma);
             self.map_vma(vma, perm)?;
+            let vma_mgr = self.vma_read();
+            self.pin_installed_file(&vma_mgr, start.as_usize(), file);
         }
         Ok(start)
     }
@@ -1047,13 +1062,15 @@ impl MmStruct {
             vma.set_origin(VmaOrigin::from_bits(VmaOrigin::MMAP));
             // The file identity follows the mapping (the reference's
             // vm_file and vm_pgoff); the fd number stays as recorded.
-            vma.set_file_fd(file_fd);
-            vma.set_file_size(file_size);
-            vma.set_offset(offset);
+            let file = crate::mm::mm_struct::VmaFile {
+                fd: file_fd,
+                size: file_size,
+                offset,
+                file: pinned.cloned(),
+            };
+            file.set_on(&mut vma);
             vma_mgr.add(vma).map_err(|_| MapError::Invalid)?;
-            if let Some(f) = pinned {
-                self.pin_vma_file(new_addr, f.clone());
-            }
+            self.pin_installed_file(&vma_mgr, new_addr, &file);
             self.add_total_vm((size / PAGE_SIZE_USIZE) as u64);
             map(self, prepared);
             self.unmap_pieces_locked(&mut vma_mgr, old_addr, old_end)
