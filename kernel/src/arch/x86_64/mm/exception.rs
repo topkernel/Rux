@@ -105,8 +105,9 @@ pub(crate) fn bad_area(regs: &mut PtRegs, _access_type: u32, fault_addr: VirtAdd
         // line naming task, fault address, ip, sp and the error code.
         // Without it a dying userspace process leaves NO trace (the
         // oom01 rc=139 conviction ran on a silent delivery). Rate limit
-        // 1/s like the reference's printk_ratelimit'd path.
-        {
+        // 1/s like the reference's printk_ratelimit'd path. Handled
+        // faults print nothing (unhandled_signal's first rule).
+        if crate::arch::x86_64::trap::sigsegv_unhandled() {
             static LAST_PRINT_J: core::sync::atomic::AtomicU64 =
                 core::sync::atomic::AtomicU64::new(0);
             let now = crate::drivers::timer::get_jiffies();

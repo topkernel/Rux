@@ -3982,6 +3982,26 @@ pub extern "C" fn check_and_deliver_signals(regs: *mut crate::arch::pt_regs::PtR
 /// ```no_run
 /// # use rux::signal;
 /// Fatal-signal check (the reference's `fatal_signal_pending` shape):
+/// kernel/signal.c `unhandled_signal()`: whether a synchronous signal
+/// will take its default action, as far as the kernel can tell here.
+/// The global init is always taken as unhandled; a handler means
+/// handled; a dying task takes its new signals as ignored; a traced
+/// task's tracer decides. The caller passes whether the disposition
+/// is a handler (neither default nor ignore), whether a fatal signal
+/// is pending, and whether the task is traced.
+pub fn unhandled_signal(is_global_init: bool, has_handler: bool, fatal_pending: bool, traced: bool) -> bool {
+    if is_global_init {
+        return true;
+    }
+    if has_handler {
+        return false;
+    }
+    if fatal_pending {
+        return false;
+    }
+    !traced
+}
+
 /// SIGKILL pending and unblocked. SIGKILL is unblockable in the
 /// reference; the mask term keeps parity with blocked-kill corner
 /// cases. Killable sleeps (the mutex_lock_killable family, exec's

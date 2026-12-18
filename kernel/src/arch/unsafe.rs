@@ -13097,7 +13097,14 @@ pub mod x86_64 {
                         // demand-maps the faulting page (FFRT arenas, GC guards)
                         // installs the WRONG page and the instruction re-faults
                         // forever (the 0x7ff1 OH fault-loop family).
-                        user_segv_forensics(regs, fault_addr);
+                        // The report is for unhandled faults only
+                        // (show_signal_msg's unhandled_signal gate): one
+                        // printed per HANDLED fault is a console line per
+                        // trap for every fault-driven workload (mmap1's
+                        // reader, garbage collectors' guard pages).
+                        if sigsegv_unhandled() {
+                            user_segv_forensics(regs, fault_addr);
+                        }
                         let pid = crate::process::current_pid();
                         let info = crate::signal::SigInfo::fault(
                             crate::signal::Signal::SIGSEGV as i32,
@@ -13143,22 +13150,27 @@ pub mod x86_64 {
                     }
                 }
                 MmFaultResult::PermissionDenied => {
-                    // HOTPATH-PRINT: budget-gated (8/boot) — W^X/probing workloads hit
-            // this per store; the SIGSEGV delivery (not this line) is the
-            // observable event.
-            static PDENY_N: core::sync::atomic::AtomicU32 =
-                core::sync::atomic::AtomicU32::new(0);
-            if PDENY_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
-            crate::pr_err!("pagefault: Permission denied at {:#x}, rip={:#x}, pid={}",
-                        fault_addr, regs.rip, crate::sched::get_current_pid());
-            }
+                    // Printed for a fault no handler takes only (the rule
+                    // of the segfault arm), and budget-gated (8/boot). A
+                    // kernel-mode fault gets the Oops report below.
+                    static PDENY_N: core::sync::atomic::AtomicU32 =
+                        core::sync::atomic::AtomicU32::new(0);
+                    if regs.user_mode()
+                        && sigsegv_unhandled()
+                        && PDENY_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8
+                    {
+                        crate::pr_err!("pagefault: Permission denied at {:#x}, rip={:#x}, pid={}",
+                            fault_addr, regs.rip, crate::sched::get_current_pid());
+                    }
                     if regs.user_mode() {
                         // Handler-first routing like Segfault (PROT_NONE access);
                         // likewise force-default a blocked SIGSEGV. si_code is
                         // SEGV_ACCERR (permission denied, the PROT_NONE class)
                         // with si_addr = cr2 — FFRT's arena handler maps exactly
                         // this page (arena-mmap lane 2026-11-14).
-                        user_segv_forensics(regs, fault_addr);
+                        if sigsegv_unhandled() {
+                            user_segv_forensics(regs, fault_addr);
+                        }
                         let pid = crate::process::current_pid();
                         let info = crate::signal::SigInfo::fault(
                             crate::signal::Signal::SIGSEGV as i32,

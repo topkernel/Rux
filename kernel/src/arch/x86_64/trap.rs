@@ -1522,6 +1522,26 @@ pub(crate) fn sigsegv_has_handler() -> bool {
         .unwrap_or(false)
 }
 
+/// kernel/signal.c `unhandled_signal()` for the CURRENT task's SIGSEGV:
+/// whether the reference's `show_signal_msg` prints (only a fault that
+/// takes the default action is reported).
+pub(crate) fn sigsegv_unhandled() -> bool {
+    let Some(t) = crate::sched::current() else {
+        return false;
+    };
+    let has_handler = (*t)
+        .signal
+        .as_ref()
+        .and_then(|s| s.get_action(11))
+        .is_some_and(|a| a.has_handler());
+    crate::signal::unhandled_signal(
+        (*t).tgid() == 1,
+        has_handler,
+        crate::signal::fatal_signal_pending(),
+        (*t).tracer_pid() != 0,
+    )
+}
+
 /// True when the CURRENT task blocks SIGSEGV (bit 10) — the thread is
 /// inside a SIGSEGV handler (delivery blocks the signal unless
 /// SA_NODEFER) or blocked it via sigprocmask. Linux force_sig_info

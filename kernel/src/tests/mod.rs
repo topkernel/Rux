@@ -236,6 +236,8 @@ pub mod segv_forensics_lock;
 #[cfg(feature = "unit-test")]
 pub mod report_lock;
 #[cfg(feature = "unit-test")]
+pub mod unhandled_signal;
+#[cfg(feature = "unit-test")]
 pub mod pipe_signal_edges;
 #[cfg(feature = "unit-test")]
 pub mod page_cache_sched;
@@ -1231,6 +1233,7 @@ pub fn run_all_tests() {
     segv_forensics_lock::test_segv_forensics_lock_released();
 
     report_lock::test_report_lock_holder_not_preemptible();
+    unhandled_signal::test_unhandled_signal_rule();
 
     // Dispatch sweep part 3 (tests/dispatch_probe3.rs): file.rs wrapper
     // validation arms through the real entry.
