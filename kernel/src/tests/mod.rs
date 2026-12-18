@@ -241,6 +241,8 @@ pub mod unhandled_signal;
 pub mod pipe_signal_edges;
 #[cfg(feature = "unit-test")]
 pub mod page_cache_sched;
+#[cfg(feature = "unit-test")]
+pub mod page_cache_writeback;
 #[cfg(all(feature = "unit-test", feature = "x86_64"))]
 pub mod pt_regs;
 #[cfg(feature = "unit-test")]
@@ -1137,6 +1139,9 @@ pub fn run_all_tests() {
     // Page-cache residency lifecycle + CFS entity math
     // (kernel/src/tests/page_cache_sched.rs).
     page_cache_sched::test_page_cache_sched();
+
+    // The write-back dirty-bit rules (kernel/src/tests/page_cache_writeback.rs).
+    page_cache_writeback::test_page_cache_writeback();
 
     // ===== VFS create-mode rules (creat09) =====
     test_group_start("sgid_mode");
