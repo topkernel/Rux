@@ -165,7 +165,7 @@ block-scoped to the two counter updates.
 | INV-LOCK-10 | The inode cache lock (ICACHE, fs/inode.rs) nests before the page cache's per-inode lock, and only as the read-only dirty probe of the eviction rule (`icache_entry_has_dirty_pages`); the page cache never takes ICACHE | kernel/src/fs/inode.rs; see "Inode cache" below |
 | INV-LOCK-11 | The lock of the attributes map of an inode (`Inode.xattrs`) nests before the lock of its parsed access list (`Inode.acl_access`); the reader that has to parse the list from the map releases the lock of the list first, so the map is never taken under the list | kernel/src/fs/xattr.rs; see "Attributes of an inode" below |
 | INV-LOCK-12 | The process tree lock (task.rs `PROCESS_TREE_LOCK`) is taken in task context only, never from a hardirq or a softirq; the threads parked in wait4/waitid sit on one queue of the thread group (`SignalStruct::wait_chldexit`), so waking them walks no ring and takes no tree lock | kernel/src/process/exit.rs `wake_group_chldexit`; the suite test `the child-exit wait queue of a thread group`; see "Process tree lock" below |
-| INV-LOCK-14 | No task waits for a write-back to end (`PageCache::wait_writeback_idle`) with a spinlock held, with preemption disabled, or with EXT4_BIG_LOCK held: the flush it waits for takes the big lock for its write | fs/page_cache.rs (`writeback_wait_possible`); fs/ext4/file.rs `ext4_write_and_wait_range`, `ext4_setattr`, `ext4_fallocate_on`; see "Waiting for write-back" below |
+| INV-LOCK-14 | No task waits for a write-back to end (`PageCache::wait_writeback_idle`, `wait_all_writeback_idle`) with a spinlock held, with preemption disabled, or with EXT4_BIG_LOCK held: the flush it waits for takes the big lock for its write | fs/page_cache.rs (`writeback_wait_possible`); fs/ext4/file.rs `ext4_write_and_wait_range`, `ext4_setattr`, `ext4_fallocate_on`; see "Waiting for write-back" below |
 
 ## Typed lock keys (the hierarchy as types, 2026-10)
 
@@ -458,12 +458,13 @@ A flush takes a page's dirty bit when it collects the page, so a page
 another flush carries is not dirty any more and a later flush does not
 collect it. Callers that must see the file's bytes on the device (a
 truncate, a punch hole, fsync, msync(MS_SYNC), sync_file_range's wait,
-a direct read's pre-flush) wait for the flushes in flight
-(`PageCache::wait_writeback_idle`). The
+a direct read's pre-flush, sync(2)) wait for the flushes in flight
+(`PageCache::wait_writeback_idle`, `wait_all_writeback_idle`). The
 flush waited for takes EXT4_BIG_LOCK for its write, so the wait is
 taken before the caller has that lock: `ext4_setattr` and
 `ext4_fallocate_on` wait, then lock; `ext4_write_and_wait_range` is
-called before `ext4_sync_file` locks. A caller that holds a spinlock
+called before `ext4_sync_file` locks; sync(2) waits between two passes
+of `flush_all_dirty`, holding nothing. A caller that holds a spinlock
 or has preemption disabled gets no wait (`writeback_wait_possible`).
 
 **Document Version**: v1.5

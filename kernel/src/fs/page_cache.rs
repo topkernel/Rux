@@ -551,10 +551,15 @@ impl InodePageCache {
 }
 
 /// Where a truncate, a punch or a write-and-wait caller sleeps until the
-/// write-backs it has to see end (`PageCache::wait_writeback_idle`);
-/// `flush_done` wakes it.
+/// write-backs it has to see end (`PageCache::wait_writeback_idle`,
+/// `PageCache::wait_all_writeback_idle`); `flush_done` wakes it.
 static WRITEBACK_WAIT: crate::process::wait::WaitQueueHead =
     crate::process::wait::WaitQueueHead::new();
+
+/// Frames a flush holds system-wide: the sum of every entry's
+/// `writeback` count. sync(2) waits on it: a frame another flush carries
+/// is not dirty, so a scan for dirty inodes does not find its file.
+static WRITEBACK_FRAMES: AtomicUsize = AtomicUsize::new(0);
 
 /// Can the current context sleep on `WRITEBACK_WAIT`? The test the
 /// sleeping mutexes make (`SleepMutex::lock_inner`): a task that holds a
@@ -1992,6 +1997,7 @@ impl PageCache {
                     dirty_account_transition(page, false);
                     page.writeback.store(true, Ordering::Release);
                     entry.writeback.fetch_add(1, Ordering::Release);
+                    WRITEBACK_FRAMES.fetch_add(1, Ordering::Release);
                     FL_CLEARED.fetch_add(1, Ordering::Relaxed);
                 } else {
                     FL_KEPT_PIN.fetch_add(1, Ordering::Relaxed);
@@ -2037,6 +2043,22 @@ impl PageCache {
             return false;
         }
         crate::wait_event!(&WRITEBACK_WAIT, !self.writeback_in_flight(fs_id, ino));
+        true
+    }
+
+    /// Does any flush hold a frame, of any file?
+    pub fn writeback_in_flight_any(&self) -> bool {
+        WRITEBACK_FRAMES.load(Ordering::Acquire) != 0
+    }
+
+    /// Wait until no flush holds a frame of any file (sync(2): every
+    /// frame a flush carries holds bytes that are nowhere else). Same
+    /// return contract as `wait_writeback_idle`.
+    pub fn wait_all_writeback_idle(&self) -> bool {
+        if !writeback_wait_possible() {
+            return false;
+        }
+        crate::wait_event!(&WRITEBACK_WAIT, !self.writeback_in_flight_any());
         true
     }
 
@@ -2156,9 +2178,27 @@ impl PageCache {
     /// the caller persists their data blocks first and their inode-table
     /// blocks afterwards (the ordered-data discipline: data first,
     /// metadata last).
+    ///
+    /// A frame another flush carries is not dirty (the dirty bit went to
+    /// that flush at its collection), so the scan below does not find the
+    /// file: its bytes are in the flush's staged copy only. When any flush
+    /// is in flight the drain waits for all of them (the reference's
+    /// sync_filesystem runs its write-back WB_SYNC_ALL, which waits for
+    /// the pages in flight) and makes ONE more pass for the frames a
+    /// completed flush failed to write: they are dirty again.
     pub fn flush_all_dirty(&self) -> alloc::vec::Vec<(u64, u64)> {
-        const PASS: usize = 32;
         let mut flushed_targets: alloc::vec::Vec<(u64, u64)> = alloc::vec::Vec::new();
+        self.flush_dirty_pass(&mut flushed_targets);
+        if self.writeback_in_flight_any() && self.wait_all_writeback_idle() {
+            self.flush_dirty_pass(&mut flushed_targets);
+        }
+        flushed_targets
+    }
+
+    /// One scan of the slot table, flushing every file that has a dirty
+    /// frame (see `flush_all_dirty`).
+    fn flush_dirty_pass(&self, flushed_targets: &mut alloc::vec::Vec<(u64, u64)>) {
+        const PASS: usize = 32;
         let mut work: [(u64, u64); PASS] = [(0, 0); PASS];
         let mut resume: usize = 0;
         loop {
@@ -2205,7 +2245,9 @@ impl PageCache {
                 if let Some(inode) = crate::fs::ext4::resolve_writeback_inode(fs_id, ino) {
                     let flushed =
                         crate::fs::ext4::file::ext4_flush_dirty_inode(&inode, 0, u64::MAX);
-                    if flushed > 0 {
+                    // A second pass may flush a file the first pass
+                    // listed already: the caller syncs each target once.
+                    if flushed > 0 && !flushed_targets.contains(&(fs_id, ino)) {
                         flushed_targets.push((fs_id, ino));
                     }
                 }
@@ -2222,7 +2264,6 @@ impl PageCache {
                 break; // table exhausted
             }
         }
-        flushed_targets
     }
 
     /// Complete a flush cycle for entries collected by `collect_dirty_range`:
@@ -2263,6 +2304,7 @@ impl PageCache {
                     if page.writeback.swap(false, Ordering::AcqRel) {
                         // This flush owned the dirty bit it took.
                         entry.writeback.fetch_sub(1, Ordering::Release);
+                        WRITEBACK_FRAMES.fetch_sub(1, Ordering::Release);
                         if !page.invalidated && !write_ok {
                             dirty_account_transition(page, true);
                         }
@@ -2295,7 +2337,8 @@ impl PageCache {
         }
         drop(entry);
         // A truncate, a punch or a write-and-wait caller waiting for
-        // write-backs (wait_writeback_idle) re-checks on the wake.
+        // write-backs (wait_writeback_idle, wait_all_writeback_idle)
+        // re-checks on the wake.
         WRITEBACK_WAIT.wake_up_all();
     }
 
