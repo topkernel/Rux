@@ -522,20 +522,37 @@ impl BlockCache {
     /// both the hash chain and LRU list, then syncs to disk **after**
     /// releasing all locks. Does not hold any bucket lock during I/O.
     fn evict_one(&self) -> bool {
-        // R7-C1 restructuring (supersedes the VFS-H13 two-phase fix, which
-        // still raced: a get() landing between the LRU unlink and the
-        // bucket lock re-inserted/pinned the victim and Phase 2 then freed
-        // a buffer the caller held — or, with the re-insert guard, freed an
-        // entry still linked in the LRU). New order:
-        //   Phase 1 (LRU lock): PICK a victim (count==0, not already
-        //     evicting) but do not unlink anything.
-        //   Phase 2 (bucket lock): re-verify count==0, set `evicting`,
-        //     unlink from the hash chain. Once the flag is set under this
-        //     lock, get() (which takes the same lock) can no longer pin
-        //     the entry; with count==0 there are no existing holders.
-        //   Phase 3 (LRU lock): unlink from the LRU.
-        //   Phase 4 (no locks): sync if dirty, free.
-        let victim = {
+        // The order of the steps is what keeps a reader of the victim's
+        // block from seeing the bytes from before its write:
+        //   Phase 1 (LRU lock): PICK a victim (count == 0, not already
+        //     evicting) and read its key. Nothing is unlinked, and an
+        //     entry on the LRU list is alive (every free path unlinks it
+        //     from the list first).
+        //   Phase 2 (bucket lock): the victim is still in its chain, has
+        //     no pin and is not evicting: PIN it for this eviction
+        //     (count 0 -> 1). From here to the pin's release no other
+        //     path can free the entry or pick it again: every free path
+        //     and Phase 2 itself needs count == 0.
+        //   Phase 3 (no locks): a dirty victim is written HERE, while it
+        //     is still in the hash. A reader of the block that comes
+        //     meanwhile finds the buffer and reads the bytes the write
+        //     is carrying. The reference keeps a buffer under writeback
+        //     in the hash as well (__bread_gfp finds it and waits on
+        //     it). Unhashed first, as this used to be done, every lookup
+        //     of the key missed until the write landed: a reader took the
+        //     block from the disk, with the bytes from BEFORE the write,
+        //     and a bread cached them as the block's. LTP dio_read (a
+        //     direct read of a file under write-back, on a buffer cache
+        //     at its limit) read the file's previous contents that way;
+        //     the diostale probe reproduces it.
+        //   Phase 4 (bucket lock): with the eviction's pin the only one,
+        //     unhash the victim and mark it evicting (no new pin can
+        //     arrive after). A pin that arrived during the write keeps
+        //     the buffer: the eviction gives its own pin back and fails.
+        //   Phase 5 (LRU lock): unlink from the LRU.
+        //   Phase 6 (no locks): the eviction's pin goes, the entry is
+        //     freed.
+        let (victim, victim_key) = {
             let mut lru = self.lru.lock_irqsave();
             let mut current = lru.tail;
             let mut found = None;
@@ -545,82 +562,111 @@ impl BlockCache {
                 if !entry.evicting
                     && entry.bh().is_some_and(|bh| bh.count() == 0)
                 {
-                    found = Some(entry_ptr);
+                    found = Some((entry_ptr, entry.key));
                     break;
                 }
                 current = entry.lru_prev;
             }
             match found {
-                Some(entry_ptr) => entry_ptr,
+                Some(found) => found,
                 None => return false, // all buffers in use (or mid-eviction)
             }
         };
-        // lru lock released; victim still fully linked — pinnable ONLY
-        // until Phase 2 takes the bucket lock, and the count recheck there
-        // aborts the eviction if a pin arrived in this window.
-
-        let victim_key = entry_ref(victim).key;
+        // lru lock released; the victim is still fully linked and another
+        // eviction may have taken it since: nothing of it is touched
+        // before Phase 2 finds it in its chain.
         let bucket_idx = self.hash_index(victim_key.0, victim_key.1, victim_key.2);
 
-        {
+        let victim_bh = {
             let mut bucket = self.buckets[bucket_idx].lock();
             // R11-1 (S2 root cause): PRESENCE IS AUTHORITATIVE. Every free
             // path unlinks from the hash under this same bucket lock, so
-            // "found in chain" is the proof the victim is still alive. The
-            // previous order read count/evicting FIRST — a CPU delayed past
-            // another CPU's full eviction (unhash + free + heap reuse)
-            // then checked flags on freed memory, fell through the walk
-            // that no longer found the victim (no abort!), wrote
-            // remove_from_lru into the reused block, CAS'd b_state on
-            // NULL+0x30 (the observed kernel panic) and double-freed.
-            let mut prev: Option<*mut CacheEntry> = None;
+            // "found in chain" is the proof the victim is still alive. A
+            // flag read before that proof may read freed memory: a CPU
+            // delayed past another CPU's full eviction (unhash + free +
+            // heap reuse) then checked flags on the reused block, fell
+            // through a walk that no longer found the victim (no
+            // abort!), wrote remove_from_lru into the reused block, CAS'd
+            // b_state on NULL+0x30 (the observed kernel panic) and
+            // double-freed.
             let mut current = bucket.head;
             let mut present = false;
             while let Some(cp) = current {
                 if cp == victim {
-                    // SAFETY: bucket lock held; cp/prev chain-linked
-                    // (INV-BIO-ENTRY) — the unhash relink writes.
-                    {
-                        if let Some(pp) = prev {
-                            entry_ref_mut(pp).hash_next = entry_ref(cp).hash_next;
-                        } else {
-                            bucket.head = entry_ref(cp).hash_next;
-                        }
-                    }
                     present = true;
+                    break;
+                }
+                current = entry_ref(cp).hash_next;
+            }
+            if !present {
+                // Another eviction took this victim and finished it.
+                return false;
+            }
+            // Alive (presence under the lock): its fields are valid reads.
+            let ve = entry_ref(victim);
+            let Some(bh) = ve.bh() else {
+                return false;
+            };
+            if ve.evicting || bh.count() != 0 {
+                // Pinned, or another eviction holds it: leave it.
+                return false;
+            }
+            bh.get();
+            bh
+        };
+        // bucket lock released; the eviction holds the victim's only pin.
+
+        // Ordered-publication guard: if this block is a pending
+        // entry/post block, writing it here (before its prereqs) would
+        // reopen the ghost-empty-file crash window. Satisfy THIS block's
+        // ordering obligations first (per-block constraint flush; the
+        // world-drain version made every eviction pay the whole
+        // publication backlog): the flush persists the constrained
+        // block's prerequisites, so the sync below usually becomes a
+        // no-op.
+        if victim_bh.is_dirty() {
+            if publication_constrained(victim_key.0, victim_key.1, victim_key.2) {
+                let _ = flush_publication_constraints(victim_key.0, victim_key.1, victim_key.2);
+            }
+            let _ = victim_bh.sync();
+            crate::debug::fsw::note_evict(true);
+        } else {
+            crate::debug::fsw::note_evict(false);
+        }
+
+        {
+            let mut bucket = self.buckets[bucket_idx].lock();
+            // Present by the pin (every unhash needs count == 0); the walk
+            // keeps the predecessor for the unlink.
+            let mut prev: Option<*mut CacheEntry> = None;
+            let mut current = bucket.head;
+            while let Some(cp) = current {
+                if cp == victim {
                     break;
                 }
                 prev = Some(cp);
                 current = entry_ref(cp).hash_next;
             }
-            if !present {
-                // Another CPU already evicted (and possibly freed) this
-                // victim — do not touch it again.
+            let Some(cp) = current else {
+                return false;
+            };
+            // INV-BIO-ENTRY: bucket lock held; cp/prev chain-linked.
+            if victim_bh.count() != 1 {
+                // A reader pinned the buffer during the write: it stays
+                // cached, clean, and this eviction gives its pin back.
+                victim_bh.put();
                 return false;
             }
-            // Alive (presence under the lock): now the pin/flag rechecks
-            // are reads of valid memory.
-            let ve = entry_ref(victim);
-            if ve.bh().map_or(true, |bh| bh.count() != 0) {
-                // Pinned between Phase 1 and Phase 2 — but we already
-                // unlinked it! Re-link at the head and abort.
-                // SAFETY: bucket lock held relink write (INV-BIO-ENTRY).
-                entry_ref_mut(victim).hash_next = bucket.head;
-                bucket.head = Some(victim);
-                return false;
+            {
+                if let Some(pp) = prev {
+                    entry_ref_mut(pp).hash_next = entry_ref(cp).hash_next;
+                } else {
+                    bucket.head = entry_ref(cp).hash_next;
+                }
             }
-            // bucket lock held; victim present in chain.
             entry_ref_mut(victim).evicting = true;
         }
-        // bucket lock released; entry is unpinnable and unhashed
-
-        // The victim has left the hash: until its Phase-4 sync lands,
-        // every lookup of this key misses. v_dirty feeds the ordered-
-        // publication flush + sync below.
-        let ve = entry_ref(victim);
-        let vkey = ve.key;
-        let v_dirty = ve.bh().is_some_and(|bh| bh.is_dirty());
-        drop(ve);
+        // bucket lock released; the entry is unpinnable and unhashed.
 
         {
             let mut lru = self.lru.lock_irqsave();
@@ -628,36 +674,11 @@ impl BlockCache {
             Self::remove_from_lru(&mut lru, victim);
         }
 
-        // Phase 4: Sync if dirty (NO locks held — I/O is safe)
-        // victim is unhashed, unlinked and unpinnable; its bh field
-        // points to a valid BufferHead owned by this entry.
-        {
-            let victim_bh = entry_ref(victim).bh();
-            if v_dirty {
-                // Ordered-publication guard: if this block is a pending
-                // entry/post block, writing it here (before its prereqs)
-                // would reopen the ghost-empty-file crash window. Satisfy
-                // THIS block's ordering obligations first (per-block
-                // constraint flush — the world-drain version made every
-                // eviction pay the whole publication backlog); the flush
-                // persists the constrained block's prerequisites, so the
-                // sync below usually becomes a no-op.
-                if publication_constrained(vkey.0, vkey.1, vkey.2) {
-                    let _ = flush_publication_constraints(vkey.0, vkey.1, vkey.2);
-                }
-                let sync_rc = match victim_bh.map(|bh| bh.sync()) {
-                    Some(Ok(())) => 0,
-                    Some(Err(e)) => e,
-                    None => -5,
-                };
-                crate::debug::fsw::note_evict(true);
-            } else {
-                crate::debug::fsw::note_evict(false);
-            }
-            // SAFETY: victim is unhashed + unlinked + unpinnable; the
-            // Box::into_raw from insertion is reclaimed exactly once.
-            let _ = crate::fs::edges::box_take(victim);
-        }
+        // The eviction's pin is the last: the Box::into_raw from
+        // insertion is reclaimed exactly once.
+        victim_bh.put();
+        // SAFETY: unhashed + evicting-marked + LRU-unlinked + unpinned.
+        let _ = crate::fs::edges::box_take(victim);
         self.count.fetch_sub(1, Ordering::Release);
         true
     }
