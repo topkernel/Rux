@@ -1019,9 +1019,17 @@ pub fn generate_stat(pid: u64) -> Vec<u8> {
             let sigmask = t.sigmask;
             let ec = t.exit_code();
             use core::sync::atomic::Ordering::Relaxed;
+            // A thread group's entry reports the group's time (the live
+            // members and what the departed ones left with the leader); a
+            // thread's entry, that thread's own.
+            let (utime_ticks, stime_ticks) = if t.is_thread_group_leader() {
+                t.thread_group_ticks()
+            } else {
+                (t.utime_ticks.load(Relaxed), t.stime_ticks.load(Relaxed))
+            };
             let ticks = (
-                t.utime_ticks.load(Relaxed),
-                t.stime_ticks.load(Relaxed),
+                utime_ticks,
+                stime_ticks,
                 t.cutime_ticks.load(Relaxed),
                 t.cstime_ticks.load(Relaxed),
             );

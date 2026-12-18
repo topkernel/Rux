@@ -3647,14 +3647,16 @@ pub fn sys_times(args: SyscallArgs) -> i64 {
             return -(errno::EFAULT as i64);
         }
         // struct tms: tms_utime, tms_stime, tms_cutime, tms_cstime (clock_t = i64)
-        // Self ticks from the timer-IRQ CPU accounting; child ticks are
-        // folded into this task at each child's exit (see do_exit).
+        // The self ticks are the thread group's (timer-IRQ accounting of
+        // every member); child ticks are folded into this task at each
+        // child's exit (see do_exit).
         let (utime, stime, cutime, cstime) = match crate::sched::current() {
             Some(t) => {
                 use core::sync::atomic::Ordering::Relaxed;
+                let (utime, stime) = t.thread_group_ticks();
                 (
-                    t.utime_ticks.load(Relaxed) as i64,
-                    t.stime_ticks.load(Relaxed) as i64,
+                    utime as i64,
+                    stime as i64,
                     t.cutime_ticks.load(Relaxed) as i64,
                     t.cstime_ticks.load(Relaxed) as i64,
                 )
@@ -5358,14 +5360,13 @@ pub fn sys_getrusage(args: SyscallArgs) -> i64 {
                     t.cutime_ticks.load(Relaxed),
                     t.cstime_ticks.load(Relaxed),
                 )
+            } else if who == RUSAGE_THREAD {
+                // The calling thread alone (threads are Tasks here).
+                (t.utime_ticks.load(Relaxed), t.stime_ticks.load(Relaxed))
             } else {
-                // SELF and THREAD both report the calling task's own time
-                // (threads are Tasks here; thread-group totals live on the
-                // leader after the folding in do_exit).
-                (
-                    t.utime_ticks.load(Relaxed),
-                    t.stime_ticks.load(Relaxed),
-                )
+                // RUSAGE_SELF: the thread group, the live members and
+                // what the departed ones left with the leader.
+                t.thread_group_ticks()
             }
         },
         None => (0, 0),

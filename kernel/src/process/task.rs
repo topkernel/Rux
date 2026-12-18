@@ -3234,6 +3234,36 @@ impl Task {
         l.is_null() || l as *const Task == self as *const Task
     }
 
+    /// The user and system ticks of the thread group this task belongs
+    /// to: the leader's, which hold what the members that left deposited,
+    /// and every live member's. RUSAGE_SELF, times() and the leader's
+    /// `/proc/<pid>/stat` report this (the reference's
+    /// `thread_group_cputime_adjusted`). The ring is walked under
+    /// PROCESS_TREE_LOCK: members join and leave under it.
+    pub fn thread_group_ticks(&self) -> (u64, u64) {
+        use core::sync::atomic::Ordering::Relaxed;
+        let _lock = PROCESS_TREE_LOCK.lock();
+        let leader = self.group_leader_ptr();
+        let mut utime = 0u64;
+        let mut stime = 0u64;
+        // The leader, then the members on its ring; the walk is the one
+        // of `for_each_group_member`, bounded the same way. Ring members
+        // stay linked under PROCESS_TREE_LOCK.
+        let l = crate::process::edges::borrow_task(leader);
+        utime += l.utime_ticks.load(Relaxed);
+        stime += l.stime_ticks.load(Relaxed);
+        let mut member = l.next_thread;
+        let mut guard = 0u32;
+        while !member.is_null() && member != leader && guard < 65536 {
+            let m = crate::process::edges::borrow_task(member);
+            utime += m.utime_ticks.load(Relaxed);
+            stime += m.stime_ticks.load(Relaxed);
+            member = m.next_thread;
+            guard += 1;
+        }
+        (utime, stime)
+    }
+
     /// The queue the threads of this task's group park on in wait4/waitid
     /// and the exit paths wake when a child of any of them exits or
     /// stops. It lives in the signal structure, which CLONE_SIGHAND

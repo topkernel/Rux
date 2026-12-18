@@ -1772,6 +1772,12 @@ pub fn do_exit(exit_code: i32) -> ! {
                 let leader_ref = crate::process::edges::borrow_task(leader);
                 leader_ref.utime_ticks.fetch_add(u, Relaxed);
                 leader_ref.stime_ticks.fetch_add(s, Relaxed);
+                // The group's total (`thread_group_ticks`) sums the ring,
+                // and we stay on it until thread_group_leave below: with
+                // our counters left in place the time would count twice
+                // until then.
+                cur.utime_ticks.store(0, Relaxed);
+                cur.stime_ticks.store(0, Relaxed);
             }
         }
 
