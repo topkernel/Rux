@@ -41,7 +41,7 @@ use super::unsafe_edges::PtTable;
 use super::pagetable::*;
 use crate::mm::page::{PAGE_SIZE as PAGE_SIZE_USIZE, VirtAddr as PageVirtAddr};
 use crate::mm::pagemap::{MapError, Perm, PageTableType};
-use crate::mm::vma::{Vma, VmaFlags, VmaOrigin, VmaType};
+use crate::mm::vma::{vma_start_gap, Vma, VmaFlags, VmaOrigin, VmaType};
 use crate::mm::{MmStruct, alloc_pages, GfpFlags};
 
 // Re-export AddressSpace for backward compatibility
@@ -271,13 +271,12 @@ impl MmStruct {
                     && !hint_heap_conflict;
                 let mut use_hint = false;
                 if hint_ok {
-                    let test_vma = Vma::new(
-                        PageVirtAddr::new(hint),
-                        PageVirtAddr::new(hint + aligned_size),
-                        flags,
-                    );
-                    let has_vma_conflict =
-                        vma_mgr.iter().any(|v| v.overlaps(&test_vma));
+                    // The guard gap below a mapping that grows down counts
+                    // as taken as well (vm_start_gap of the reference).
+                    let hint_end = hint + aligned_size;
+                    let has_vma_conflict = vma_mgr.iter().any(|v| {
+                        hint < v.end().as_usize() && vma_start_gap(v) < hint_end
+                    });
                     use_hint = !has_vma_conflict;
                 }
                 if use_hint {
@@ -372,8 +371,11 @@ impl MmStruct {
         let mut search_start = MMAP_START;
         let search_end = MMAP_END.min(USER_END - aligned_size);
 
+        // The guard gap below a mapping that grows down is not free
+        // (vm_start_gap of the reference): a kernel-chosen placement never
+        // lands within it.
         for vma in vma_mgr.iter() {
-            let vma_start = vma.start().as_usize();
+            let vma_start = vma_start_gap(vma);
 
             if vma_start > search_start {
                 let gap_size = vma_start - search_start;

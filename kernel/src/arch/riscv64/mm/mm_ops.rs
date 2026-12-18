@@ -46,7 +46,7 @@ use super::mmu_init::*;
 use super::pagetable::*;
 use crate::mm::page::{PAGE_SIZE as PAGE_SIZE_USIZE, VirtAddr as PageVirtAddr};
 use crate::mm::pagemap::{MapError, Perm, PageTableType};
-use crate::mm::vma::{Vma, VmaFlags, VmaOrigin, VmaType};
+use crate::mm::vma::{vma_start_gap, Vma, VmaFlags, VmaOrigin, VmaType};
 use crate::mm::{MmStruct, alloc_pages, GfpFlags};
 
 // Re-export AddressSpace for backward compatibility
@@ -185,10 +185,7 @@ impl MmStruct {
             // mirror-only before the first growth), or ends past
             // USER_END (the syscall layer pre-checked the raw length;
             // rounding the length UP can still push the last page over).
-            // Residual divergence, documented: no stack-guard-gap
-            // reservation below GROWSDOWN VMAs (Linux vm_start_gap
-            // reserves 1MB) — this VMA has no guard-gap model. The
-            // round-down also closes a kernel panic vector: an unaligned
+            // The round-down also closes a kernel panic vector: an unaligned
             // hint used to reach Vma::new and trip its page-alignment
             // assert.
             let mut vma_mgr = self.vma_write();
@@ -203,19 +200,12 @@ impl MmStruct {
                 let mut use_hint = false;
                 if hint_ok {
                     // Stack guard gap (reference vm_start_gap): the same
-                    // 1 MiB effective-start extension as find_free_area —
-                    // a hinted placement may not land within the gap below
-                    // a GROWSDOWN stack VMA either.
-                    const HINT_STACK_GUARD_GAP: usize = 0x10_0000;
+                    // extension of the start as find_free_area, so a
+                    // hinted placement may not land within the gap below a
+                    // GROWSDOWN stack VMA either.
                     let hint_end = hint + aligned_size;
                     let has_vma_conflict = vma_mgr.iter().any(|v| {
-                        let v_start = if v.flags().contains(VmaFlags::GROWSDOWN) {
-                            v.start().as_usize().saturating_sub(HINT_STACK_GUARD_GAP)
-                        } else {
-                            v.start().as_usize()
-                        };
-                        let v_end = v.end().as_usize();
-                        hint < v_end && v_start < hint_end
+                        hint < v.end().as_usize() && vma_start_gap(v) < hint_end
                     });
                     use_hint = !has_vma_conflict;
                 }
@@ -319,21 +309,14 @@ impl MmStruct {
         let search_end = MMAP_END.min(USER_END - aligned_size);
 
         // Stack guard gap (reference vm_start_gap): a GROWSDOWN stack VMA's
-        // EFFECTIVE start extends 1 MiB below its mapped start, so kernel-
-        // chosen placements (mmap without a hint, mremap moves) never land
-        // within the gap below the stack. The documented "no guard-gap
-        // model" divergence above is closed here — the mremap MAYMOVE
-        // corruption of the caller's stack (kselftest boot 2026-11-30:
-        // main's saved s0 zeroed, user-mode segfault at the next CHECK
-        // print) was exactly a placement inside that gap.
-        const STACK_GUARD_GAP: usize = 0x10_0000; // 1 MiB, reference gap value
-
+        // EFFECTIVE start extends 256 pages below its mapped start, so
+        // kernel-chosen placements (mmap without a hint, mremap moves)
+        // never land within the gap below the stack. Without it the mremap
+        // MAYMOVE move corrupted the caller's stack (kselftest boot
+        // 2026-11-30: main's saved s0 zeroed, user-mode segfault at the
+        // next CHECK print): the placement was inside that gap.
         for vma in vma_mgr.iter() {
-            let vma_start = if vma.flags().contains(VmaFlags::GROWSDOWN) {
-                vma.start().as_usize().saturating_sub(STACK_GUARD_GAP)
-            } else {
-                vma.start().as_usize()
-            };
+            let vma_start = vma_start_gap(vma);
 
             if vma_start > search_start {
                 let gap_size = vma_start - search_start;

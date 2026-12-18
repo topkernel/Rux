@@ -42,7 +42,7 @@ use super::pagetable::*;
 use super::unsafe_edges::PtTable;
 use crate::mm::page::{PAGE_SIZE as PAGE_SIZE_USIZE, VirtAddr as PageVirtAddr};
 use crate::mm::pagemap::{MapError, Perm, PageTableType};
-use crate::mm::vma::{Vma, VmaFlags, VmaOrigin, VmaType};
+use crate::mm::vma::{vma_start_gap, Vma, VmaFlags, VmaOrigin, VmaType};
 use crate::mm::{MmStruct, alloc_pages, GfpFlags};
 
 // Re-export AddressSpace for backward compatibility
@@ -456,10 +456,8 @@ impl MmStruct {
             // growth, so the same span check as the fixed path applies),
             // or ends past USER_END (the syscall layer pre-checked the
             // raw length; rounding the length UP can still push the
-            // last page over). Residual divergence, documented: no
-            // stack-guard-gap reservation below GROWSDOWN VMAs (Linux
-            // vm_start_gap reserves 1MB) — this VMA has no guard-gap
-            // model. The round-down also closes a kernel panic vector:
+            // last page over). The round-down also closes a kernel panic
+            // vector:
             // an unaligned hint used to reach Vma::new and trip its
             // page-alignment assert (Vma::new asserts; Linux masks the
             // hint instead).
@@ -480,13 +478,12 @@ impl MmStruct {
                     && !hint_heap_conflict;
                 let mut use_hint = false;
                 if hint_ok {
-                    let test_vma = Vma::new(
-                        PageVirtAddr::new(hint),
-                        PageVirtAddr::new(hint + aligned_size),
-                        flags,
-                    );
-                    let has_vma_conflict =
-                        vma_mgr.iter().any(|v| v.overlaps(&test_vma));
+                    // The guard gap below a mapping that grows down counts
+                    // as taken as well (vm_start_gap of the reference).
+                    let hint_end = hint + aligned_size;
+                    let has_vma_conflict = vma_mgr.iter().any(|v| {
+                        hint < v.end().as_usize() && vma_start_gap(v) < hint_end
+                    });
                     use_hint = !has_vma_conflict;
                 }
                 if use_hint {
@@ -657,8 +654,11 @@ impl MmStruct {
         let mut search_start = MMAP_START;
         let search_end = MMAP_END.min(USER_END.saturating_sub(aligned_size));
 
+        // The guard gap below a mapping that grows down is not free
+        // (vm_start_gap of the reference): a kernel-chosen placement never
+        // lands within it.
         for vma in vma_mgr.iter() {
-            let vma_start = vma.start().as_usize();
+            let vma_start = vma_start_gap(vma);
 
             if vma_start > search_start {
                 let gap_size = vma_start - search_start;

@@ -1152,6 +1152,17 @@ impl VmaManager {
 /// (`stack_guard_gap` of the reference: 256 pages).
 pub const STACK_GUARD_GAP: usize = 256 * PAGE_SIZE;
 
+/// The address a new mapping has to stay below `vma` for: the start of
+/// `vma`, less the guard gap when `vma` grows down (`vm_start_gap` of the
+/// reference). A placement inside the gap would be grown into.
+pub fn vma_start_gap(vma: &Vma) -> usize {
+    if vma.flags().contains(VmaFlags::GROWSDOWN) {
+        vma.start().as_usize().saturating_sub(STACK_GUARD_GAP)
+    } else {
+        vma.start().as_usize()
+    }
+}
+
 /// Why a mapping may not grow down (`VmaManager::stack_growth_refusal`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StackGrowthRefusal {
