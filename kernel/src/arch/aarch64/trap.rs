@@ -290,6 +290,13 @@ fn handle_timer_interrupt(regs: &mut PtRegs, cpu: usize) {
                                                          let tick_jiffies =
                                                              crate::fs::procfs::stat::charge_tick(regs.user_mode());
 
+                                                         // At most one jiffy per interrupt goes to the task (the
+                                                         // reference's account_process_tick charges TICK_NSEC); the
+                                                         // jiffies a late dispatch carries besides go to the CPU's line
+                                                         // only. Charged to the task, they made its time jump by two
+                                                         // jiffies between two reads (LTP getrusage04).
+                                                         let task_jiffies = tick_jiffies.min(1);
+
                                                          // 0b. CPU-time accounting: user or system time by the mode the
                                                          // timer hit; idle accounting for kthreads.
                                                          if let Some(task) = crate::sched::current() {
@@ -299,11 +306,11 @@ fn handle_timer_interrupt(regs: &mut PtRegs, cpu: usize) {
                                                                  if (*task).address_space().is_some() {
                                                                      use core::sync::atomic::Ordering::Relaxed;
                                                                      if regs.user_mode() {
-                                                                         (*task).utime_ticks.fetch_add(tick_jiffies, Relaxed);
+                                                                         (*task).utime_ticks.fetch_add(task_jiffies, Relaxed);
                                                                          crate::debug::syscost::tick_user();
                                                                          crate::perf::note_tick(regs.pc, crate::perf::MODE_USER, (*task).pid());
                                                                      } else {
-                                                                         (*task).stime_ticks.fetch_add(tick_jiffies, Relaxed);
+                                                                         (*task).stime_ticks.fetch_add(task_jiffies, Relaxed);
                                                                          crate::debug::syscost::tick_kern(regs.pc);
                                                                          crate::perf::note_tick(regs.pc, crate::perf::MODE_KERNEL, (*task).pid());
                                                                      }

@@ -117,9 +117,8 @@ static FORKS: AtomicU64 = AtomicU64::new(0);
 /// system time.
 ///
 /// Returns the number of jiffies the dispatch carried (wall-clock
-/// scaled — see `accrue_jiffies`), so the caller can charge the SAME
-/// amount to the interrupted task's utime/stime and stay on the same
-/// scale.
+/// scaled — see `accrue_jiffies`). The CPU's line takes all of them;
+/// the caller charges the interrupted task at most one.
 pub fn charge_tick(user_mode: bool) -> u64 {
     let cpu = crate::arch::cpu_id() as usize;
     if cpu >= crate::config::MAX_CPUS {
