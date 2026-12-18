@@ -521,9 +521,9 @@ fn stack_cache_free(stack_bottom: *mut u8) {
     // held by this cpu's own interrupted fork/reclaim is the silent
     // self-deadlock class (OH 12-04 captures: DEADLOCK ra=Zone::free_pages,
     // leaked SOFTIRQ_OFFSET on cpu words, frozen grace periods).  The
-    // queue itself is the zombie delay (a dying task can still execute its
-    // final exit-path bytes on the stack — the reference defers vfree the
-    // same way), bounded by ARENA_EVICT_CAP with leak-on-overflow.
+    // zombie delay is an RCU grace period (a dying task can still execute
+    // its final exit-path bytes on the stack; the reference's
+    // free_thread_stack defers vfree the same way); nothing is dropped.
     #[cfg(target_arch = "x86_64")]
     if crate::mm::vmap_stack::is_arena_stack(stack_bottom as usize) {
         crate::mm::vmap_stack::defer_release(stack_bottom);

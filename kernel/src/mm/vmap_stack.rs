@@ -98,23 +98,31 @@ pub fn alloc_stack() -> *mut u8 {
     core::ptr::null_mut()
 }
 
-/// Queue one arena stack for release.  Called from the exit path's task
-/// work — timer SOFTIRQ context, IF=0.
+/// Queue one arena stack for release. Called when the dead task is
+/// released (`release_task`), which the waiter does in process context
+/// and the exit path's task work in timer SOFTIRQ context, IF=0.
 ///
 /// The reference's CONFIG_VMAP_STACK delays the release behind an RCU
-/// grace period (free_thread_stack → call_rcu): a dying task can still
-/// be executing its final exit-path bytes on the stack, and readers on
-/// OTHER cpus may hold references to it until their next quiescent
-/// state. Rux mirrors that: the release is queued through call_rcu, and
-/// the grace-period callback hands the bottom to the reaper's FIFO —
-/// the release itself (PTE section + page release + broadcast flush)
-/// still runs in the reaper's PROCESS context: spinning for the PTE or
-/// ZONE lock from the softirq window is the silent self-deadlock shape
-/// (this cpu's own interrupted fork/reclaim holds them; observed OH
-/// 12-04: DEADLOCK ra=Zone::free_pages, cpu words leaking SOFTIRQ_OFFSET,
-/// grace periods frozen).  Bounded: past ARENA_EVICT_CAP entries the
-/// OLDEST is dropped — leaked, never freed (the file family's leak-beats-
-/// wedge policy); the storm-rate reaper drains far below that cap.
+/// grace period (free_thread_stack, thread_stack_delayed_free,
+/// call_rcu): a dying task can still be executing its final exit-path
+/// bytes on the stack, and readers on OTHER cpus may hold references to
+/// it until their next quiescent state. Rux does the same: the release
+/// is queued through `call_rcu`, and the grace-period callback hands the
+/// bottom to the reaper's queue. The release itself (PTE section + page
+/// release + broadcast flush) still runs in the reaper's PROCESS
+/// context: spinning for the PTE or ZONE lock from the softirq window is
+/// the silent self-deadlock shape (this cpu's own interrupted
+/// fork/reclaim holds them; observed OH 12-04: DEADLOCK
+/// ra=Zone::free_pages, cpu words leaking SOFTIRQ_OFFSET, grace periods
+/// frozen).
+///
+/// Nothing is dropped. Until 2026-12-19 the delay was a HZ/2 time box on
+/// a queue capped at 1024 entries, and the entry dropped at the cap was
+/// leaked with its stack: a storm of 17,000 task exits per second filled
+/// the queue in 60 ms and leaked the whole arena, 43,691 stacks and
+/// 854 MB, in under three seconds (LTP fork13; the guest then ran every
+/// later test with 13 MB free). The grace period bounds the queue by the
+/// exit rate alone, and the reaper has no age test left to wait for.
 #[cfg(target_arch = "x86_64")]
 pub fn defer_release(bottom: *mut u8) {
     imp::defer_release(bottom)
@@ -489,120 +497,82 @@ mod imp {
         true
     }
 
-    // ==================== Release FIFO + reaper kthread ====================
+    // ==================== Release queue + reaper kthread ====================
 
-    /// Cap on queued releases: past this the OLDEST is dropped (leaked —
-    /// VA + pages never released; the wedge-free failure mode).
-    pub const ARENA_EVICT_CAP: usize = 1024;
-
-    static ARENA_EVICT_FIFO: Spinlock<alloc::collections::VecDeque<RcuPtr>> =
-        Spinlock::new(alloc::collections::VecDeque::new());
-    static REAPER_WAKE: AtomicBool = AtomicBool::new(false);
-    /// The reaper sleeps behind a timer armed for the due jiffy of the
-    /// oldest queued entry. A release queued meanwhile is younger than
-    /// that entry, so it needs no wake: the drain that the timer starts
-    /// re-arms for the next entry.
-    static REAPER_TIMED: AtomicBool = AtomicBool::new(false);
-    static REAPER_TASK: crate::safety::slot::OnceSlot<usize> =
-        crate::safety::slot::OnceSlot::new();
-
-    /// One pending release: the stack bottom plus its enqueue jiffies.
-    /// The zombie delay is a time box (HZ/2 of queue age) instead of
-    /// the reference's RCU grace period: the call_rcu hop (the
-    /// reference's free_thread_stack shape) interacted with the RCU
-    /// softirq under this release rate as a garbage-callback GPF
-    /// (rcu_softirq_handler invoking a func field holding
-    /// reused-memory text — OH "alinput.", ubx "crypttest"). The RCU
-    /// line owns that investigation; this time box is the interim
-    /// release shape until it lands.
+    /// One pending release: the stack bottom and the `rcu_head` its grace
+    /// period ends on (the reference's `struct vm_stack`). The box is
+    /// owned by the RCU callback list from `call_rcu` until the callback,
+    /// by the release queue from the callback until the reaper has
+    /// released the stack.
     #[repr(C)]
     struct KstackRcu {
+        rcu: crate::sync::RcuHead,
         bottom: usize,
-        stamp: u64,
     }
 
-    /// *mut KstackRcu with Send (the box is owned by the FIFO alone;
-    /// ownership transfers enqueue -> reaper -> drop).
+    /// *mut KstackRcu with Send (the box is owned by the queue alone;
+    /// ownership transfers callback -> reaper -> drop).
     struct RcuPtr(*mut KstackRcu);
     unsafe impl Send for RcuPtr {}
 
-    /// Queue one stack bottom for release (SOFTIRQ context): stamp it
-    /// and wake the reaper; the reaper frees entries older than HZ/2.
-    ///
-    /// Overflow = LEAK, exactly as the cap comment documents. The
-    /// evicted box must be forgotten, NOT dropped: dropping heap-frees
-    /// it under this FIFO lock with IF=0 in the timer softirq, and that
-    /// heap free takes the buddy/heap lock — which the interrupted
-    /// kstack-reap (free_stack mid-release, the buddy lock held) waits
-    /// on: the 12-04 silent self-deadlock class, reproduced on the
-    /// 12-10 full-storm boots (CPU1 wedge, IF=0 on the IRQ stack,
-    /// slow_i-style I/O timeouts at j=7083). Leaking the 16-byte box
-    /// (and the stack pages it stood for) is the documented wedge-free
-    /// failure mode.
-    pub fn defer_release(bottom: *mut u8) {
-        let rc = alloc::boxed::Box::new(KstackRcu {
-            bottom: bottom as usize,
-            stamp: crate::drivers::timer::get_jiffies(),
-        });
-        let evicted;
-        {
-            let mut fifo = ARENA_EVICT_FIFO.lock_irqsave();
-            if fifo.len() >= ARENA_EVICT_CAP {
-                evicted = fifo.pop_front();
-            } else {
-                evicted = None;
-            }
-            fifo.push_back(RcuPtr(alloc::boxed::Box::into_raw(rc)));
-        }
-        if let Some(ptr) = evicted {
-            // Leak the box on purpose (see above). NOT a drop: a heap
-            // free here, under the FIFO lock with IF=0, self-deadlocks
-            // against the interrupted reaper's own page/buddy locks.
-            core::mem::forget(ptr);
-        }
-        wake_reaper();
+    /// Releases whose grace period is over and that wait for the reaper.
+    /// No cap: an entry leaves only by a completed release.
+    static RELEASE_QUEUE: Spinlock<alloc::collections::VecDeque<RcuPtr>> =
+        Spinlock::new(alloc::collections::VecDeque::new());
+    /// The reaper sleeps here between callbacks.
+    static RELEASE_WQ: crate::process::wait::WaitQueueHead =
+        crate::process::wait::WaitQueueHead::new();
+
+    fn release_pending() -> bool {
+        RELEASE_QUEUE.lock_irqsave().front().is_some()
     }
 
-    fn wake_reaper() {
-        if REAPER_WAKE.swap(true, Ordering::AcqRel) {
-            return; // already flagged
+    /// free_thread_stack's delayed arm: the stack waits for a grace
+    /// period, then the reaper thread releases it. A queue node that
+    /// cannot be allocated leaks this one stack; the alternative is the
+    /// allocator's panic from the exit path.
+    pub fn defer_release(bottom: *mut u8) {
+        let layout = core::alloc::Layout::new::<KstackRcu>();
+        // SAFETY: the layout is that of KstackRcu, a plain heap object.
+        let node = unsafe { alloc::alloc::alloc(layout) } as *mut KstackRcu;
+        if node.is_null() {
+            return;
         }
-        if REAPER_TIMED.load(Ordering::Acquire) {
-            return; // the armed timer runs the drain
+        // SAFETY: node is a fresh allocation of size and alignment of
+        // KstackRcu and is owned here alone until call_rcu takes it.
+        unsafe {
+            node.write(KstackRcu {
+                rcu: crate::sync::RcuHead::new(),
+                bottom: bottom as usize,
+            });
+            crate::sync::rcu::call_rcu(
+                core::ptr::addr_of!((*node).rcu),
+                grace_period_over,
+            );
         }
-        if let Some(&addr) = REAPER_TASK.get() {
-            crate::process::task::Task::wake_up(addr as *mut crate::process::task::Task);
-        }
+    }
+
+    /// thread_stack_free_rcu: every read-side section that could still
+    /// see the dead task has ended. Runs in softirq context on the cpu
+    /// that queued the callback; the queue push and the wake are all it
+    /// does.
+    fn grace_period_over(head: *mut crate::sync::RcuHead) {
+        let rc = (head as usize - core::mem::offset_of!(KstackRcu, rcu)) as *mut KstackRcu;
+        RELEASE_QUEUE.lock_irqsave().push_back(RcuPtr(rc));
+        RELEASE_WQ.wake_up_all();
     }
 
     /// The release worker: unmap + page release + TLB broadcast in
-    /// PROCESS context (blocking PTE/zone waits are safe here).
+    /// PROCESS context (blocking PTE/zone waits are safe here). Every
+    /// entry it finds has waited out its grace period already, so it
+    /// drains the queue and sleeps until the next callback wakes it.
     extern "C" fn reap_fn(_arg: *mut core::ffi::c_void) -> i32 {
         loop {
             if crate::process::kthread::kthread_should_stop() {
                 break;
             }
-            REAPER_WAKE.store(false, Ordering::Release);
-
             loop {
-                // Entries queue with a jiffies stamp and the drain frees
-                // them after HZ/2 of queue age (the interim time-boxed
-                // zombie delay; see KstackRcu).
-                let next: Option<*mut KstackRcu> = {
-                    let mut fifo = ARENA_EVICT_FIFO.lock_irqsave();
-                    let now = crate::drivers::timer::get_jiffies();
-                    let aged = fifo
-                        .front()
-                        .is_some_and(|p| {
-                            now.wrapping_sub(unsafe { (*p.0).stamp })
-                                >= (crate::config::KERNEL_HZ as u64) / 2
-                        });
-                    if aged {
-                        fifo.pop_front().map(|p| p.0)
-                    } else {
-                        None
-                    }
-                };
+                let next = RELEASE_QUEUE.lock_irqsave().pop_front().map(|p| p.0);
                 let Some(rc) = next else { break };
                 let bottom = unsafe { (*rc).bottom };
                 if !free_stack(bottom as *mut u8) {
@@ -610,9 +580,8 @@ mod imp {
                     // (still OWNED — it is dropped only after a successful
                     // release below) at the front and YIELD — process
                     // context, so the schedule is safe and lets the holder
-                    // finish; the wake flag path or the next pick re-runs
-                    // the drain.  Dropping the box before this check and
-                    // re-pushing its pointer (the 12-05 bug) left the FIFO
+                    // finish.  Dropping the box before this check and
+                    // re-pushing its pointer (the 12-05 bug) left the queue
                     // holding a freed chunk: the retry read the box's
                     // fields out of reused memory — name/path text became
                     // `bottom`, and free_stack walked page tables with it,
@@ -621,72 +590,32 @@ mod imp {
                     // second owner — file content appeared inside kernel
                     // objects: the rcu callback func, Task fields, the
                     // memset-dest GPFs with "get_reso"/"nt/san").
-                    ARENA_EVICT_FIFO.lock_irqsave().push_front(RcuPtr(rc));
+                    RELEASE_QUEUE.lock_irqsave().push_front(RcuPtr(rc));
                     crate::sched::schedule();
-                    break;
+                    continue;
                 }
                 drop(unsafe { alloc::boxed::Box::from_raw(rc) });
             }
 
-            // Sleep unless an entry is due (the ksoftirqd pattern: set
-            // INTERRUPTIBLE, re-check, schedule). Entries that are queued
-            // but not old enough get a timer for the due jiffy of the
-            // oldest one, and the thread sleeps until then. It used to
-            // `continue` on any non-empty queue, which spun on the FIFO
-            // lock until the entries aged: one CPU for as long as threads
-            // kept exiting (most of an OH boot, measured 0.5-1 CPU).
-            let age = (crate::config::KERNEL_HZ as u64) / 2;
-            let front_due = {
-                let fifo = ARENA_EVICT_FIFO.lock_irqsave();
-                fifo.front().map(|p| {
-                    let due = unsafe { (*p.0).stamp }.wrapping_add(age);
-                    (due, crate::drivers::timer::get_jiffies().wrapping_sub(due) < (1 << 63))
-                })
+            // Sleep until a callback queues an entry. Interruptible: the
+            // idle reaper must not sit in UNINTERRUPTIBLE state, which the
+            // hung-task detector reports as a hang. The entry joins the
+            // queue under the wait-queue lock, so a wake between the state
+            // store and the sleep is never lost.
+            let Some(current) = crate::sched::current() else {
+                continue;
             };
-            let mut timer = 0u64; // 0 = not armed
-            match front_due {
-                // Reached through the PTE-busy requeue above: retry.
-                Some((_, true)) => continue,
-                Some((due, false)) => {
-                    timer = crate::timer::add_timer_wakeup(due, crate::sched::get_current_pid());
-                    if timer == 0 {
-                        continue; // no timer available: keep polling
-                    }
-                    REAPER_TIMED.store(true, Ordering::Release);
-                }
-                None => {}
-            }
-            if let Some(current) = crate::sched::current() {
-                current.set_state(crate::process::task::TaskState::new(
-                    crate::process::task::TaskState::INTERRUPTIBLE,
-                ));
-            }
-            let due_now = {
-                let fifo = ARENA_EVICT_FIFO.lock_irqsave();
-                fifo.front().is_some_and(|p| {
-                    crate::drivers::timer::get_jiffies()
-                        .wrapping_sub(unsafe { (*p.0).stamp }.wrapping_add(age))
-                        < (1 << 63)
-                })
-            };
-            if due_now {
-                if timer != 0 {
-                    REAPER_TIMED.store(false, Ordering::Release);
-                    crate::timer::del_timer(timer);
-                }
-                if let Some(current) = crate::sched::current() {
-                    current.set_state(crate::process::task::TaskState::new(
-                        crate::process::task::TaskState::RUNNING,
-                    ));
-                    crate::sched::dequeue_task(&*current);
-                }
+            let task = core::ptr::from_mut(current);
+            RELEASE_WQ.prepare_to_wait(task, false, true);
+            if release_pending() {
+                RELEASE_WQ.finish_wait(task);
+                // A wake that raced the state store left the thread
+                // enqueued while it never slept (R8-5): take it back off.
+                crate::sched::dequeue_task(&*current);
                 continue;
             }
             crate::sched::schedule();
-            if timer != 0 {
-                REAPER_TIMED.store(false, Ordering::Release);
-                crate::timer::del_timer(timer);
-            }
+            RELEASE_WQ.finish_wait(task);
         }
         0
     }
@@ -698,9 +627,7 @@ mod imp {
             core::ptr::null_mut(),
             "kstack-reap",
         );
-        if let Some(t) = task {
-            REAPER_TASK.publish(t as *mut _ as usize);
-        } else {
+        if task.is_none() {
             // Spawn failed (pre-OOM): fall back to leaking — frees stay
             // queued, nothing is ever released (the wedge-free failure
             // mode); the next boot re-runs spawn on first alloc.
