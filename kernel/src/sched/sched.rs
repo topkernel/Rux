@@ -1786,14 +1786,19 @@ fn pick_gen_supersede(cpu: usize, task: *mut Task) {
 /// (0 = no pending notification).
 static DEFERRED_EXIT_NOTIFY: [core::sync::atomic::AtomicI64; MAX_CPUS] = [const { const { core::sync::atomic::AtomicI64::new(0) } }; MAX_CPUS];
 
+/// Slot flag, the top bit of the child half (a pid is below 2^31): the
+/// parent is woken and sent nothing. Set for a child that was released
+/// at its exit, whose parent ignores SIGCHLD (`process::exit::release_unwaited`).
+pub(crate) const NOTIFY_NO_SIGNAL: i64 = 1 << 31;
+
 #[inline]
-fn pack_notify(parent_pid: u32, child_pid: u32) -> i64 {
+pub(crate) fn pack_notify(parent_pid: u32, child_pid: u32) -> i64 {
     ((parent_pid as i64) << 32) | (child_pid as i64 & 0xFFFF_FFFF)
 }
 
 #[inline]
-fn unpack_notify(v: i64) -> (u32, u32) {
-    (((v >> 32) as u32) & 0xFFFF_FFFF, (v & 0xFFFF_FFFF) as u32)
+pub(crate) fn unpack_notify(v: i64) -> (u32, u32) {
+    (((v >> 32) as u32) & 0xFFFF_FFFF, (v & 0x7FFF_FFFF) as u32)
 }
 
 /// Defer sending SIGCHLD to `parent_pid` until after the next context switch.
@@ -1804,6 +1809,18 @@ fn unpack_notify(v: i64) -> (u32, u32) {
 /// exit status (SA_SIGINFO handlers — toybox timeout, glib, systemd —
 /// decode the outcome from si_code/si_status).
 pub fn defer_exit_notify(parent_pid: u32, child_pid: u32) {
+    store_deferred_notify(pack_notify(parent_pid, child_pid));
+}
+
+/// Defer the wake of `parent_pid` until after the next context switch,
+/// with no signal: the child was released at its exit and its parent
+/// ignores SIGCHLD. The reference's `do_notify_parent` still does
+/// `__wake_up_parent` then, so a blocked wait answers `ECHILD`.
+pub fn defer_exit_wake(parent_pid: u32) {
+    store_deferred_notify(pack_notify(parent_pid, 0) | NOTIFY_NO_SIGNAL);
+}
+
+fn store_deferred_notify(new: i64) {
     // INV-PCPU-1 (form 1): the slot is this CPU's mailbox into
     // __schedule's post-switch delivery — a notify written onto another
     // CPU's slot is a SIGCHLD the parent never sees (the R11-4 mrsh
@@ -1817,12 +1834,11 @@ pub fn defer_exit_notify(parent_pid: u32, child_pid: u32) {
     // (send_signal takes locks — INV-PCPU-3 keeps it out of the window).
     let old = {
         let p = crate::percpu::pin();
-        let new = pack_notify(parent_pid, child_pid);
         let old = p.elem(&DEFERRED_EXIT_NOTIFY).swap(new, core::sync::atomic::Ordering::Relaxed);
         drop(p);
         old
     };
-    if old != 0 && old != pack_notify(parent_pid, child_pid) {
+    if old != 0 && old != new {
         process_deferred_exit_pid(old);
     }
 }
@@ -1868,7 +1884,8 @@ fn build_sigchld_info(child_pid: u32) -> Option<(crate::signal::SigInfo, u8)> {
 
 /// Deliver one deferred exit notification: the child's clone exit_signal
 /// (SIGCHLD unless the clone asked otherwise) with the exit siginfo to the
-/// parent, plus the group-wide wait_chldexit wake.
+/// parent, plus the group-wide wait_chldexit wake. With `NOTIFY_NO_SIGNAL`
+/// the wake is all there is.
 fn process_deferred_exit_pid(packed: i64) {
     use crate::signal::Signal;
     // forkprof (cmdline forkprof=1): the notify+wake cost that runs in
@@ -1901,21 +1918,23 @@ fn process_deferred_exit_pid(packed: i64) {
             );
         }
     }
-    match build_sigchld_info(child_pid) {
-        Some((mut info, exit_sig)) => {
-            // Rewrite si_signo: the siginfo builder hardcodes SIGCHLD,
-            // do_notify_parent delivers p->exit_signal (0 = no signal).
-            if exit_sig != 0 && exit_sig != Signal::SIGCHLD as u8 {
-                info.si_signo = exit_sig as i32;
+    if packed & NOTIFY_NO_SIGNAL == 0 {
+        match build_sigchld_info(child_pid) {
+            Some((mut info, exit_sig)) => {
+                // Rewrite si_signo: the siginfo builder hardcodes SIGCHLD,
+                // do_notify_parent delivers p->exit_signal (0 = no signal).
+                if exit_sig != 0 && exit_sig != Signal::SIGCHLD as u8 {
+                    info.si_signo = exit_sig as i32;
+                }
+                if exit_sig != 0 {
+                    let _ = crate::signal::send_signal_with_info(parent_pid, info);
+                }
             }
-            if exit_sig != 0 {
-                let _ = crate::signal::send_signal_with_info(parent_pid, info);
+            None => {
+                // Child already reaped — the bare wake still unblocks a
+                // racing wait4 (it re-checks its children).
+                let _ = crate::signal::send_signal(parent_pid, Signal::SIGCHLD as i32);
             }
-        }
-        None => {
-            // Child already reaped — the bare wake still unblocks a
-            // racing wait4 (it re-checks its children).
-            let _ = crate::signal::send_signal(parent_pid, Signal::SIGCHLD as i32);
         }
     }
     let parent = crate::process::pid_hash::pid_hash_lookup_pinned(parent_pid);

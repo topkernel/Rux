@@ -408,6 +408,8 @@ pub mod shm_remap_pages;
 #[cfg(feature = "unit-test")]
 pub mod ext4_instance_registry;
 #[cfg(feature = "unit-test")]
+pub mod exit_autoreap;
+#[cfg(feature = "unit-test")]
 pub mod ext4_truncate_size;
 #[cfg(feature = "unit-test")]
 pub mod pty_packet;
@@ -909,6 +911,7 @@ pub fn run_all_tests() {
     shm_attach_pair::test_shm_attach_pair();
     shm_remap_pages::test_shm_remap_pages();
     ext4_instance_registry::test_ext4_instance_registry();
+    exit_autoreap::test_exit_autoreap();
     ext4_truncate_size::test_ext4_truncate_size();
     test_group_start("pty_packet");
     pty_packet::test_pty_packet_mode();

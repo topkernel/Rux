@@ -216,6 +216,12 @@ pub fn defer_reap_storage(task: *mut Task) -> bool {
     true
 }
 
+/// Whether the drainer's list can take one more entry now (a snapshot:
+/// `defer_reap_storage` decides again when it takes it).
+pub fn reap_has_room() -> bool {
+    PENDING.try_lock().map(|p| p.len() < PENDING_CAP).unwrap_or(false)
+}
+
 /// The conjunction that makes freeing sound, re-verified at free time
 /// (the L6 lesson): DEAD, off-CPU, no in-flight marker, and EITHER the
 /// positive terminal marker or the R85 physical truth (no slot names

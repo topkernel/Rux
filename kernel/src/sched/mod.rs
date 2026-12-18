@@ -79,6 +79,7 @@ pub use sched::{
     for_each_task,
     for_each_task_try,
     defer_exit_notify,
+    defer_exit_wake,
     deferred_exit_notify_slots,
     // Preemptive scheduling support
     need_resched,

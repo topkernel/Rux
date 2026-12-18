@@ -823,7 +823,8 @@ fn drain_dead_members(t: &mut Task) -> bool {
 /// Only the reap calls this: release_task runs in the REAPING parent's
 /// wait context (do_wait/do_waitid, including init reaping orphans), and
 /// the child's own parent pointer is already None here (the E8-REPAR
-/// claim), so the fold targets the caller.
+/// claim), so the fold targets the caller. A child released at its exit
+/// (`release_unwaited`) is not waited for and its times go nowhere.
 fn fold_rusage_children(t: &Task) {
     // ===== RUSAGE_CHILDREN fold at reap (reference wait_task_zombie) =====
     // The reaped child's own tick totals PLUS the totals it accumulated
@@ -933,6 +934,145 @@ fn finish_release(t: &mut Task, deferred: bool) {
         if let Some(c) = crate::sched::reapdrain::ReapClaim::mint(t as *mut Task) {
             release_task_storage(c);
         }
+    }
+}
+
+/// exit_notify's question for a thread-group leader that is about to
+/// stop: is there anybody to wait for it?
+///
+/// The reference's `do_notify_parent` answers `autoreap` when the task
+/// is not traced, its exit signal is SIGCHLD, and the parent's
+/// disposition of SIGCHLD is `SIG_IGN` or carries `SA_NOCLDWAIT`: nobody
+/// will wait, so `exit_notify` releases the task instead of leaving a
+/// zombie. `None`: the task stays a zombie. `Some(no_signal)`: the task
+/// is released at its exit; `no_signal` is set when the parent ignores
+/// SIGCHLD outright (the reference sends nothing then and still wakes
+/// the parent, so a blocked wait answers `ECHILD`).
+pub(crate) fn autoreap_decision(
+    exit_signal: u8,
+    traced: bool,
+    parent_sigchld: Option<crate::signal::SigAction>,
+) -> Option<bool> {
+    use crate::signal::{SigActionKind, SigFlags, Signal};
+    if traced || exit_signal != Signal::SIGCHLD as u8 {
+        return None;
+    }
+    let action = parent_sigchld?;
+    let ignored = action.action() == SigActionKind::Ignore;
+    let no_wait = action.sa_flags.bits() & SigFlags::SA_NOCLDWAIT != 0;
+    if ignored || no_wait {
+        Some(ignored)
+    } else {
+        None
+    }
+}
+
+/// What the tail of do_exit still owes a task released at its exit.
+struct Unwaited {
+    /// The parent, woken after the final switch.
+    parent_pid: u32,
+    /// Members stayed parked past the drain budget: the storage is not
+    /// handed to the drainer (see `drain_dead_members`).
+    deferred: bool,
+    /// The drainer had no room before the budget ran out: the task is
+    /// parked on init's dead list instead, where the exit of any later
+    /// thread finds it (the orphan thread's path).
+    adopted: bool,
+}
+
+/// How long a release at exit waits for room in the drainer's list.
+const UNWAITED_ROOM_JIFFIES: u64 = 300;
+
+/// exit_notify's release of a task nobody waits for, run by the dying
+/// task while it can still sleep, in the reference's order:
+/// `do_notify_parent` (the signal here, the wake after the final switch)
+/// and then `release_task`, without the fold of `wait_task_zombie`, which
+/// an unwaited child never reaches. Returns `None` when the task stays a
+/// zombie.
+///
+/// The signal goes out before this task's final switch. That is safe
+/// here and only here: once the task is claimed no `wait` finds it, and
+/// after the release no pid names it, so nothing the woken parent does
+/// can release this task; its storage stays this task's until the tail
+/// hands it to the drainer.
+fn release_unwaited(cur: &mut Task) -> Option<Unwaited> {
+    // thread_group_empty. The parent's disposition is read without the
+    // tree lock; the claim below repeats the parent check under it (a
+    // parent that died in between had this task moved to its reaper,
+    // which waits, or does not, by its own disposition).
+    if cur.nr_threads() != 1 {
+        return None;
+    }
+    let parent = cur.parent_ptr()?;
+    if !Task::is_plausible_task_ptr(parent) {
+        return None;
+    }
+    let (parent_pid, action) = {
+        let p = crate::process::edges::borrow_task(parent as *mut Task);
+        let action = p
+            .signal
+            .as_ref()
+            .and_then(|s| s.get_action(crate::signal::Signal::SIGCHLD as i32));
+        (p.pid(), action)
+    };
+    let no_signal = autoreap_decision(cur.get_exit_signal(), cur.tracer_pid() != 0, action)?;
+    let cur_ptr = cur as *mut Task;
+    let claimed = {
+        let _lock = crate::process::task::PROCESS_TREE_LOCK.lock();
+        cur.parent_ptr() == Some(parent) && Task::claim_child_locked(cur_ptr)
+    };
+    if !claimed {
+        return None;
+    }
+    let deferred = drain_dead_members(cur);
+
+    // do_notify_parent: SIGCHLD with the exit siginfo (the exit signal is
+    // SIGCHLD by the decision above), or nothing when the parent ignores it.
+    if !no_signal {
+        let info = crate::signal::SigInfo::child_exit(
+            cur.pid(),
+            cur.cred().uid,
+            cur.exit_code(),
+            cur.core_dumped(),
+        );
+        let _ = crate::signal::send_signal_with_info(parent_pid, info);
+    }
+
+    // The drainer's list is bounded. Room is waited for here, while this
+    // task can still sleep and its pid still names it; past the budget
+    // the storage is parked on init's dead list.
+    let mut adopted = false;
+    if !deferred {
+        let deadline = crate::drivers::timer::get_jiffies() + UNWAITED_ROOM_JIFFIES;
+        while !crate::sched::reapdrain::reap_has_room() {
+            if crate::drivers::timer::get_jiffies() >= deadline {
+                adopted = park_on_init(cur_ptr);
+                break;
+            }
+            crate::arch::cpu::restore_irq(true);
+            crate::sched::schedule();
+        }
+    }
+
+    release_semantics(cur);
+    Some(Unwaited {
+        parent_pid,
+        deferred,
+        adopted,
+    })
+}
+
+/// Park a dead task's storage on init's dead list: every later thread
+/// exit sweeps that list and frees what has finished its final switch.
+/// False when there is no init (early boot): the storage then stays
+/// leaked, as before.
+fn park_on_init(task: *mut Task) -> bool {
+    match crate::process::find_task_by_pid(1) {
+        Some(init_ref) => {
+            init_ref.dead_threads.lock().push(task);
+            true
+        }
+        None => false,
     }
 }
 
@@ -1958,6 +2098,16 @@ pub fn do_exit(exit_code: i32) -> ! {
             crate::process::reboot::init_exited_fallback_cascade();
         }
 
+        // ===== exit_notify: a child nobody waits for is released here =====
+        // The parent ignores SIGCHLD or asked SA_NOCLDWAIT (and the task
+        // is not traced and its exit signal is SIGCHLD): the reference
+        // leaves no zombie for it. The release runs here, while this task
+        // can still sleep; only the storage hand-off and the parent's
+        // wake come after the state is terminal. The task is off its
+        // parent's children list from here on, so a wait finds nothing to
+        // claim and release while this task still runs.
+        let unwaited = release_unwaited(cur);
+
         // R9-3: close the preempt window between ZOMBIE and the deferred
         // notify — a timer IRQ landing here would schedule() us out with
         // state != RUNNING, and lines below (the notify arm) would never
@@ -1969,6 +2119,29 @@ pub fn do_exit(exit_code: i32) -> ! {
 
         // Dequeue from global run queue
         crate::sched::dequeue_task(cur);
+
+        // The storage of a task released at its exit goes to the drainer
+        // with the state already terminal: the drainer's first look after
+        // the final switch finds the switch done. The drainer cannot take
+        // it (its list filled since the room was waited for): the storage
+        // stays leaked, named here as the over-cap reaper's is.
+        if let Some(u) = &unwaited {
+            if !u.deferred
+                && !u.adopted
+                && !crate::sched::reapdrain::defer_reap_storage(cur as *mut Task)
+            {
+                static UNWAITED_LEAK_N: core::sync::atomic::AtomicU32 =
+                    core::sync::atomic::AtomicU32::new(0);
+                let n = UNWAITED_LEAK_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                if n < 64 {
+                    crate::pr_warn!(
+                        "RELEASE-UNWAITED #{} pid={} storage leaked: the drainer's list is full",
+                        n,
+                        current_pid
+                    );
+                }
+            }
+        }
 
         // pidfd exit notification: every pidfd poller targeting this
         // thread group must observe EPOLLIN now (the reference wakes the
@@ -2003,15 +2176,23 @@ pub fn do_exit(exit_code: i32) -> ! {
         // reaper already claimed us (it is inside release_task; the
         // notify would be noise) — skip; Some(p) = notify p (whether or
         // not it differs from the captured pid — same pid is the
-        // identity case).
-        let notify_parent: u32 = match cur.parent_ptr() {
-            Some(pp) if Task::is_plausible_task_ptr(pp) => {
-                crate::process::edges::borrow_task(pp as *mut Task).pid()
-            }
-            _ => 0,
+        // identity case). A task released at its exit has no parent
+        // pointer any more: its parent was told before, and is only
+        // woken here, without a signal.
+        let notify_parent: u32 = match &unwaited {
+            Some(u) => u.parent_pid,
+            None => match cur.parent_ptr() {
+                Some(pp) if Task::is_plausible_task_ptr(pp) => {
+                    crate::process::edges::borrow_task(pp as *mut Task).pid()
+                }
+                _ => 0,
+            },
         };
         if notify_parent != 0 {
-            crate::sched::defer_exit_notify(notify_parent, current_pid);
+            match &unwaited {
+                Some(_) => crate::sched::defer_exit_wake(notify_parent),
+                None => crate::sched::defer_exit_notify(notify_parent, current_pid),
+            }
         }
         crate::interrupt::preempt::preempt_count_sub(1);
         if fp {
