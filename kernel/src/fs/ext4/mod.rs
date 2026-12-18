@@ -1978,6 +1978,11 @@ pub fn ext4_fallocate_on(
         }
         drop(guard);
     };
+    // The tree this path edits (a punch rebuilds it, a collapse or an
+    // insert range moves it) is read without the lock until the new root
+    // is published at the end: the whole edit is one section
+    // (extent::TREE_STATE).
+    let _tree = crate::fs::ext4::extent::TreeWrite::new();
 
     let mut ext4_inode = fs.read_inode(ino)?;
     if !ext4_inode.is_reg() {
@@ -2675,6 +2680,10 @@ fn ext4_setattr(inode: &Inode, attr: u32, arg1: u64, arg2: u64) -> i32 {
         // lock to finish, so step aside and come back.
         drop(guard);
     };
+    // A size change cuts the tree and publishes what survives of it; the
+    // two are one tree-changing section (extent::TREE_STATE).
+    let _tree = (attr == setattr_attr::ATTR_SIZE)
+        .then(crate::fs::ext4::extent::TreeWrite::new);
 
     // Every setattr flavor mutates on-disk state; a read-only mount
     // answers EROFS (Linux notify_change/mnt_want_write; sc21). atime
@@ -3321,6 +3330,10 @@ fn refresh_inode_cache(inode: &Inode, fs: &Ext4FileSystem) {
                     }
                 }
             }
+            // The copy replaces the root every lock-free walker reads: it
+            // is one tree-changing section (extent::TREE_STATE), which
+            // starts here and takes no lock.
+            let _tree = crate::fs::ext4::extent::TreeWrite::new();
             *cached = updated;
         }
     }

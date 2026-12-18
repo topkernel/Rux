@@ -2518,6 +2518,7 @@ pub fn allocate_blocks_for_file(
     needed_blocks: u64,
     from_block: u64,
 ) -> Result<(), i32> {
+    let _tree = crate::fs::ext4::extent::TreeWrite::new();
     let allocator = crate::fs::ext4::allocator::BlockAllocator::new(fs);
     let block_size = fs.block_size as u64;
     let current_blocks = (inode.get_size() + block_size - 1) / block_size;
@@ -5268,6 +5269,11 @@ fn refresh_cached_vfs_inode(
     } else {
         fresh_size
     };
+    // The root copied below is what every lock-free walker reads: the
+    // copy is one tree-changing section (extent::TREE_STATE). The
+    // section starts here, after the page-cache probe above: it holds
+    // no lock.
+    let _tree = crate::fs::ext4::extent::TreeWrite::new();
     // Update cached copy in inode.sb
     if let Some(ptr) = vi.sb {
         // sb is the Box<Ext4Inode> this VFS inode owns (leaked

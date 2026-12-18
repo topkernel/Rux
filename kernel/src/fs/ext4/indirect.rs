@@ -72,6 +72,16 @@ pub fn ext4_get_block(
     block_array: &[u32; 15],
     block_index: u64,
 ) -> Result<u64, i32> {
+    // Validated against concurrent change like an extent walk
+    // (extent::tree_read).
+    crate::fs::ext4::extent::tree_read(|| ext4_get_block_impl(fs, block_array, block_index))
+}
+
+fn ext4_get_block_impl(
+    fs: &crate::fs::ext4::Ext4FileSystem,
+    block_array: &[u32; 15],
+    block_index: u64,
+) -> Result<u64, i32> {
     let block_size = fs.block_size as u64;
 
     // Direct blocks (0-11)
@@ -192,6 +202,7 @@ pub fn clear_indirect_entry(
     block_array: &[u32; 15],
     block_index: u64,
 ) -> Result<(), i32> {
+    let _tree = crate::fs::ext4::extent::TreeWrite::new();
     if block_index < 12 {
         return Ok(()); // direct slot: owned by the inode itself
     }
@@ -234,6 +245,7 @@ pub fn write_indirect_block(
     index: usize,
     block_num: u32,
 ) -> Result<(), i32> {
+    let _tree = crate::fs::ext4::extent::TreeWrite::new();
     let bh = bio::bread(fs.device, indirect_block)
         .ok_or(errno::Errno::IOError.as_neg_i32())?;
     {

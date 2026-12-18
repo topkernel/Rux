@@ -127,6 +127,124 @@ pub fn get_extent_header(i_block: &[u32; 15]) -> &Ext4ExtentHeader {
 /// creates these (Linux semantics); the first write converts them.
 pub const EXT4_EXT_UNWRITTEN: u16 = 0x8000;
 
+/// The extent trees against the readers that walk them without the ext4
+/// big lock: direct reads, the probes of an indexed directory, the
+/// kernel's readers of a file by path (a cached read takes the lock on
+/// a miss). The reference serializes these with the inode's i_data_sem
+/// (every ext4_map_blocks caller holds it for read or for write), so a
+/// walk never sees a tree in the middle of a change. Rux's walkers take
+/// no lock; they validate the walk instead, the reference's seqcount
+/// discipline (i_size_seqlock, the dentry d_seq): the result of a walk
+/// is used only when no tree changed while it ran.
+///
+/// One word. The low 32 bits count the tree-changing sections in
+/// progress, the high 32 bits advance by one each time a section ends.
+/// A reader loads the word, walks, loads it again, and keeps what it
+/// read only when the word is the same and no section was in progress
+/// at the start: a section that ran entirely inside the walk moved the
+/// high half, one that was running shows in the low half.
+///
+/// What a reader would otherwise see: a root copied into the cached
+/// inode one word at a time (an index entry read with another entry's
+/// block number, an extent count of the new tree over the old tree's
+/// entries), or a leaf block changed in place under its buffer. Both
+/// end in a lookup error or in a block that is not the file's, and a
+/// direct read of a file under write-back returned either (LTP dio_read;
+/// the diostale probe).
+static TREE_STATE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Walk attempts a reader makes before it waits on the big lock for a
+/// writer that stays active (an allocation, a truncate, a punch, a
+/// rebuild). A section of an editor ends in microseconds. One that
+/// reads metadata takes as long as the read does, and the reader would
+/// spend the rest of its attempts for nothing: the section's task holds
+/// the big lock until its change is complete, so the reader sleeps
+/// there.
+const TREE_READ_RETRIES: u32 = 2_000;
+
+/// The attempts of a caller that cannot sleep. It may hold a spinlock
+/// that the writer takes inside its section, so it must not wait the
+/// writer out: past this it walks without the validation, as every walk
+/// ran before there was one.
+const TREE_READ_NOSLEEP_RETRIES: u32 = 200;
+
+/// A tree-changing section: created by the code that changes an extent
+/// tree (the extent engine's editors, the indirect-block engine's, the
+/// publication of a root into its cached copy, the paths that hold a
+/// tree between two edits of theirs), dropped when the change is
+/// complete. The caller holds the ext4 big lock, and sections nest.
+pub struct TreeWrite {
+    /// The guard brackets a section of the creating task's work.
+    _not_send: core::marker::PhantomData<*mut ()>,
+}
+
+impl TreeWrite {
+    pub fn new() -> Self {
+        TREE_STATE.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+        TreeWrite {
+            _not_send: core::marker::PhantomData,
+        }
+    }
+}
+
+impl Drop for TreeWrite {
+    fn drop(&mut self) {
+        // One section fewer and one generation further, in one step.
+        TREE_STATE.fetch_add((1u64 << 32) - 1, core::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Can this context wait on the big lock? A caller that holds a
+/// spinlock, or runs with no task at all, must not sleep.
+fn tree_read_can_wait() -> bool {
+    crate::sched::current().is_some() && crate::interrupt::preempt::preempt_count() == 0
+}
+
+/// Run one tree walk and return its result only when no tree changed
+/// from its start to its end.
+///
+/// A reader that may sleep ends on the big lock, so it holds nothing
+/// that is taken under the big lock: a caller comes here with no lock,
+/// with the mutation lock, or with the lock of the file description it
+/// reads (the order the cached read keeps when it takes the big lock
+/// on a miss). A caller that holds a spinlock, or runs with preemption
+/// disabled, never waits for the writer (INV-LOCK-15).
+pub fn tree_read<T>(walk: impl Fn() -> T) -> T {
+    let can_wait = tree_read_can_wait();
+    let budget = if can_wait {
+        TREE_READ_RETRIES
+    } else {
+        TREE_READ_NOSLEEP_RETRIES
+    };
+    let mut retries = 0u32;
+    loop {
+        let before = TREE_STATE.load(core::sync::atomic::Ordering::SeqCst);
+        if before as u32 == 0 {
+            let out = walk();
+            if TREE_STATE.load(core::sync::atomic::Ordering::SeqCst) == before {
+                return out;
+            }
+        }
+        // The caller holds the big lock: no other task can change a
+        // tree now, and a section of its own is nothing to wait for.
+        if super::EXT4_BIG_LOCK.is_held_by(crate::sched::get_current_pid()) {
+            return walk();
+        }
+        retries += 1;
+        if retries < budget {
+            core::hint::spin_loop();
+            continue;
+        }
+        if !can_wait {
+            return walk();
+        }
+        // The writer is long or comes in waves. Every tree change runs
+        // under the big lock; taken here, the walk runs on a quiet tree.
+        let _quiet = super::EXT4_BIG_LOCK.lock();
+        return walk();
+    }
+}
+
 /// Map a logical block to (physical block, unwritten flag).
 ///
 /// Returns `Ok((0, false))` for a hole (nothing allocated). Unwritten
@@ -153,7 +271,7 @@ pub fn ext4_ext_get_block_ex(
             0,
         );
     }
-    let r = ext4_ext_get_block_ex_inner(fs, i_block, logical_block);
+    let r = tree_read(|| ext4_ext_get_block_ex_inner(fs, i_block, logical_block));
     // ext4:ext4_ext_map_blocks_exit — the verdict: pblk/mflags/ret in
     // the reference's ext4_map_blocks return shape (1 mapped / 0 hole /
     // negative errno; unwritten extents map M|U with the real pblk).
@@ -197,7 +315,7 @@ pub fn ext4_ext_get_run(
     i_block: &[u32; 15],
     logical_block: u64,
 ) -> Result<(u64, u64, bool), i32> {
-    ext4_ext_get_run_impl(fs, ino, i_block, logical_block, false)
+    tree_read(|| ext4_ext_get_run_impl(fs, ino, i_block, logical_block, false))
 }
 
 /// WRITE-side run resolver (fio-delalloc lane, 2026-11-18): identical walk
@@ -213,7 +331,7 @@ pub fn ext4_ext_get_run_write(
     i_block: &[u32; 15],
     logical_block: u64,
 ) -> Result<(u64, u64, bool), i32> {
-    ext4_ext_get_run_impl(fs, ino, i_block, logical_block, true)
+    tree_read(|| ext4_ext_get_run_impl(fs, ino, i_block, logical_block, true))
 }
 
 fn ext4_ext_get_run_impl(
@@ -549,8 +667,7 @@ pub fn ext4_ext_get_block(
         return Err(errno::Errno::IOError.as_neg_i32());
     }
 
-    let r = find_block_in_extent_tree(fs, i_block, logical_block);
-    r
+    tree_read(|| find_block_in_extent_tree(fs, i_block, logical_block))
 }
 
 
@@ -1213,6 +1330,7 @@ pub fn ext4_ext_append(
     meta_sectors: &mut u64,
     csum_seed: u32,
 ) -> Result<(), i32> {
+    let _tree = crate::fs::ext4::extent::TreeWrite::new();
     // Work on a byte image of the 60-byte root.
     let mut root = alloc::vec![0u8; 60];
     root.copy_from_slice(crate::fs::edges::struct_bytes(i_block));
@@ -1370,6 +1488,7 @@ pub fn ext4_ext_free_index_blocks(
     i_block: &[u32; 15],
     freed_sectors: &mut u64,
 ) -> Result<(), i32> {
+    let _tree = crate::fs::ext4::extent::TreeWrite::new();
     let root = i_block_bytes(i_block);
     let h = node_header(root);
     if h.eh_magic != EXT4_EXT_MAGIC || h.eh_depth == 0 {
@@ -1417,6 +1536,7 @@ pub fn ext4_ext_rebuild(
     exts: &[RawExtent],
     csum_seed: u32,
 ) -> Result<i64, i32> {
+    let _tree = crate::fs::ext4::extent::TreeWrite::new();
     let mut freed: u64 = 0;
     ext4_ext_free_index_blocks(fs, i_block, &mut freed)?;
     init_node_header(
@@ -1450,6 +1570,7 @@ pub fn ext4_ext_rebuild_deferred(
     deferred_meta: &mut alloc::vec::Vec<u64>,
     csum_seed: u32,
 ) -> Result<i64, i32> {
+    let _tree = crate::fs::ext4::extent::TreeWrite::new();
     let mut freed: u64 = 0;
     ext4_ext_collect_index_blocks(fs, i_block, deferred_meta)?;
     // Count the deferred blocks as freed for the i_blocks delta (the
@@ -1648,6 +1769,7 @@ pub fn ext4_ext_convert_unwritten(
     meta_delta: &mut i64,
     csum_seed: u32,
 ) -> Result<(), i32> {
+    let _tree = crate::fs::ext4::extent::TreeWrite::new();
     if len == 0 {
         return Ok(());
     }
@@ -1773,6 +1895,7 @@ pub fn ext4_ext_materialize_block(
     meta_delta: &mut i64,
     csum_seed: u32,
 ) -> Result<Option<u64>, i32> {
+    let _tree = crate::fs::ext4::extent::TreeWrite::new();
     // Resolve the covering node: the inline root (depth 0) or the
     // external leaf reached through the index walk.
     let root = i_block_bytes(i_block);
@@ -1893,6 +2016,7 @@ pub fn ext4_ext_insert_written(
     meta_delta: &mut i64,
     csum_seed: u32,
 ) -> Result<(), i32> {
+    let _tree = crate::fs::ext4::extent::TreeWrite::new();
     {
         let root = i_block_bytes(i_block);
         let h = node_header(root);

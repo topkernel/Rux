@@ -2798,6 +2798,9 @@ pub(crate) fn free_inode_blocks(
     ino: u32,
     inode: &Ext4InodeOnDisk,
 ) -> Result<(), i32> {
+    // The tree goes away here block by block: one tree-changing section
+    // (extent::TREE_STATE).
+    let _tree = crate::fs::ext4::extent::TreeWrite::new();
     let allocator = BlockAllocator::new(fs);
 
     // Delalloc reservations (fio-delalloc lane): the inode is going away
