@@ -4,6 +4,36 @@ This document records important changes and fixes to the Rux kernel.
 
 ## [Unreleased]
 
+### 2026-12-18: /dev/kmsg handed out cut records without a facility and its blocking read ignored a signal, and a print of a dying task could silence the console
+
+Five commits, `759132c6f`, `b491d46ea`, `80c239de4`, `e93b271a3` and
+`0d312e2bd`. Report:
+`docs/test/2026-12-18-kmsg-blocking-read-and-records.md`.
+
+- A blocking read of `/dev/kmsg` did not end when a signal was
+  pending: the wait was interruptible, but the loop went straight back
+  to sleep. The reference answers `-ERESTARTSYS`. LTP kmsg01 kills a
+  child blocked in that read with SIGTERM and was killed by its
+  watchdog at 30 s in every scan (`printk.rs`).
+- A line written to `/dev/kmsg` by user space read back with facility
+  0; the reference gives it `LOG_USER`. A new reader started at record
+  0 instead of the first record the ring still holds, a reader whose
+  record was overwritten was moved on without `EPIPE`, a buffer too
+  small got the head of the record instead of `EINVAL`, and `lseek`
+  took an offset. All follow the reference now; kmsg01 passes 11 of 11
+  (`printk.rs`, `fs/file.rs`, `fs/vfs.rs`).
+- The diagnostic prints of the scheduler's last deschedule loop ran
+  with preemption enabled in a task whose state was already terminal.
+  A preemption inside one left this CPU's printk re-entrancy guard and
+  the console emit lock taken for the rest of the boot: two of 15 short
+  boots of the Tier 1 image lost the kernel console that way. The
+  prints run with preemption off (`sched/sched.rs`).
+- The full LTP list: 1130 passed, 180 failed, 26 killed by a signal, 3
+  scan timeouts, 449 not configured, on both trees the last two
+  commits built, against the last accepted run's 1129, 181, 26, 3 and
+  449. kmsg01 is better in both; getrusage04 and select02, which are
+  intermittent, moved once each.
+
 ### 2026-12-17: remap_file_pages kept a removed shared memory segment alive, and the ext4 instance registry stopped at eight filesystems
 
 Two commits, `7caa125db` and `fc60e236d`. Report:

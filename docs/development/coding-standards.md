@@ -649,6 +649,14 @@ Rules:
     fits the rule and the three versions. Change a field through a
     reference that is dropped before the next call, and read it back
     through a reference taken afterwards.
+19. An interruptible wait looks at the pending signals after every
+    sleep, before it sleeps again; the reference's
+    `wait_event_interruptible` returns `-ERESTARTSYS` the moment a
+    signal is pending. Incident (2026-12-18, `printk.rs`, the blocking
+    read of `/dev/kmsg`): the wait was interruptible, the loop went
+    straight back to sleep, and LTP kmsg01, which kills a child blocked
+    in that read with SIGTERM, was killed by its watchdog at 30 s in
+    every scan. LTP kmsg01 is the test.
 
 Review for:
 - [ ] New lock nesting documented in lock-ordering.md?
@@ -750,6 +758,8 @@ Review for:
       on another CPU, and its next reader sees the new owner's data.
       Take the frames first (the move of `mremap`), or flush before
       they can be handed out again.
+- [ ] Any interruptible wait: after the sleep, does it return on a
+      pending signal before it tests its condition again (rule 19)?
 
 ## 4. Scheduler and task lifecycle
 
@@ -848,6 +858,15 @@ Rules:
     (`NSLPARK-DEAD-TIMER`: a 20 µs nanosleep loop, and two service
     starts of 2026-12-06). A wake refused while its target is still
     sleeping panics where it happens (`W2-ENQ-REFUSED-SLEEPING`).
+10. A task in terminal state prints with preemption off. Once the
+    terminal state is stored the task is not run again after a switch
+    out, so whatever it holds at that moment is never released.
+    Incident (2026-12-18, `sched/sched.rs`
+    `schedule_dead_never_returns`): a preemption inside one of the
+    loop's diagnostic prints left this CPU's printk re-entrancy guard
+    and the console emit lock taken, and two of 15 short boots of the
+    Tier 1 image lost the kernel console for the rest of the boot. The
+    four prints run with preemption off.
 
 Review for:
 - [ ] Any path that re-links a task, rewrites a current slot or
@@ -865,6 +884,8 @@ Review for:
 - [ ] Any mm install whose slot swap and root switch are not inside one
       irq-off section, or whose old mm is dropped before the root
       switch?
+- [ ] Any print, or other taker of a guard, in a task whose state is
+      already terminal: taken with preemption off (rule 10)?
 
 ## 5. Syscall and ABI conformance
 
@@ -1618,7 +1639,19 @@ Rules:
     shmctl05, which repeats the call until it fails, was killed by its
     watchdog in every scan. LTP shmctl05 and the suite test `ipc shm
     remap file pages` are the tests.
+52. A record interface's edge inputs follow the reference's rules for
+    them, each one read in the reference's source: where a new reader
+    starts, what a reader whose record was overwritten gets, a buffer
+    too small for a record, and every seek. Incident (2026-12-18,
+    `printk.rs`, `/dev/kmsg`): a new reader started at record 0, an
+    overwritten reader was moved on without `EPIPE`, a short buffer got
+    the head of the record instead of `EINVAL`, and `lseek` took an
+    offset; LTP kmsg01 failed three of its checks on them. LTP kmsg01
+    is the test.
 
+- [ ] Any record interface (a log, a ring of records): where a new
+      reader starts, an overwritten record, a short buffer and every
+      seek decided as the reference's source decides them (rule 52)?
 - [ ] Reference implementation consulted (diff cites the function)?
 - [ ] A lookup of an object through a table keyed by its address:
       does it compare the object's identity, and does the entry leave

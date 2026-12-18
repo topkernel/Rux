@@ -7023,3 +7023,60 @@ in a call no hot path makes.
 aarch64; the riscv64 boot check; the unit suite on x86_64 (3348 passed),
 riscv64 (3460 passed) and aarch64 (3198 passed, 3 failed: the three
 `kprobe` argument capture tests of the round before).
+
+## kmsg and terminal print round (2026-12-18): a blocking read of
+## /dev/kmsg ignored a pending signal, records came out without their
+## facility and cut short, and a print of a dying task could silence the
+## console (ltp-hangs lane)
+
+Evidence: LTP on x86_64 with KVM, the test alone before and after; the
+full LTP list on the scan kernel of the fixed trees against the last
+accepted run; the serial logs of the Tier 1 boots; the gate.
+
+1. **A blocking read of `/dev/kmsg` ends when a signal is pending**
+   (`759132c6f`), as the reference's `wait_event_interruptible` does.
+   LTP kmsg01 alone, before: killed by its watchdog at 30 s, in every
+   scan.
+2. **A record keeps its facility, and the edge inputs of the interface
+   are the reference's** (`b491d46ea`, `80c239de4`, `e93b271a3`): a new
+   reader starts at the first record the ring still holds, an
+   overwritten reader gets `EPIPE`, a short buffer `EINVAL`, and
+   `lseek` follows `devkmsg_llseek`. With the four commits kmsg01
+   passes 11 of 11.
+3. **The prints of the terminal deschedule loop run with preemption
+   off** (`0d312e2bd`). Before, in 2 of 15 short boots of the Tier 1
+   image the kernel console fell silent for the rest of the boot: the
+   printk re-entrancy guard of one CPU and the console emit lock were
+   left taken by a task that was switched out inside the print and, its
+   state being terminal already, never ran again. The two Tier 1 boots
+   of this round after the change kept their console (census 8 and 0 in
+   both).
+4. **The full LTP list**: 1130 passed, 180 failed, 26 killed by a
+   signal, 3 scan timeouts, 449 not configured, on both fixed trees,
+   against the last accepted run's 1129, 181, 26, 3 and 449. kmsg01 is
+   better in both; getrusage04 and select02, which are intermittent,
+   moved once each (select02 alone afterwards: 2 of 2 with the host
+   otherwise idle).
+
+**Performance.** Tier 1 on the release image, host otherwise idle, the
+landing tree and main of the time seven minutes apart: 26 of 26 rows in
+band on both. This kernel: system calls 8266 per second, `fork_per_s`
+0.07, null call 70 ns, `clock_gettime` 86 ns, read 388 ns, write 70 ns,
+`nanosleep` of 1 ms p99 1.074 ms, tick 100 per second on both CPUs,
+census 8 and 0. Main: 8319, 0.07, 68 ns, 82 ns, 383 ns, 71 ns, p99
+1.052 ms, tick 100, census 8 and 0. Three earlier runs of this round's
+kernels, each next to other load on the host, had different rows out of
+band (`fork_per_s` 0.03 twice and 0.05 once, `op_write` 83 ns twice,
+`syscalls_per_s` 5534 and 5313, `op_clock_gettime` 109 ns). Tier 2:
+three pairs of boards against main, each with equal `p1_null` and
+`p1_clock` rows. The first pair's only row past 20 percent is
+`p6_write_fsync` (6945 against 5730 us); the second pair's is
+`p6_unlink` (11.69 against 9.39 us), which ran the other way in the
+first pair (10.70 against 12.15 us) while `p6_write_fsync` was at 13
+percent (6324 against 5587 us); the third pair, the landing tree
+against main, has no row past 20 percent.
+
+**The gate.** Builds of x86_64 (debug and release), riscv64 and
+aarch64; the riscv64 boot check; the unit suite on x86_64 (3349
+passed), riscv64 (3461 passed) and aarch64 (3199 passed, 3 failed: the
+three `kprobe` argument capture tests of the round before).
