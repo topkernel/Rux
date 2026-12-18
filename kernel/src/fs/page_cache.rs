@@ -377,11 +377,13 @@ struct CachedPage {
     /// msync/fsync flush. Dirty entries skip eviction — their content
     /// exists nowhere else but the frame.
     dirty: core::sync::atomic::AtomicBool,
-    /// A flush staged this frame's bytes and has not finished writing
-    /// them (the reference's PG_writeback). The frame stays pinned for
-    /// the length of the flush; a truncate or a punch waits for that to
-    /// end before it frees blocks and retires pages. Set only for a
-    /// frame no mapping pins (see `collect_dirty_range`).
+    /// A flush took this frame's bytes and its dirty bit, and has not
+    /// finished the write-back (the reference's PG_writeback). The frame
+    /// is clean and pinned while the staged copy is in flight; a write
+    /// that lands in it meanwhile sets the dirty bit again and the next
+    /// flush writes the frame a second time. Set only for a frame no
+    /// mapping pins: a mapped frame keeps its dirty bit (see
+    /// `collect_dirty_range`).
     writeback: core::sync::atomic::AtomicBool,
 }
 
@@ -415,6 +417,12 @@ impl CachedPage {
     #[inline]
     fn count_locked(&self) -> u32 {
         self.ref_count.load(Ordering::Relaxed)
+    }
+    /// Bytes of this frame that have not reached the file: dirty, or
+    /// taken by a flush whose write-back is still in flight.
+    #[inline]
+    fn unwritten(&self) -> bool {
+        self.dirty.load(Ordering::Acquire) || self.writeback.load(Ordering::Acquire)
     }
     /// R14-17 one-shot latch, locked form: true = this caller releases.
     #[inline]
@@ -1893,20 +1901,32 @@ impl PageCache {
     /// with (page_index, pfn) pairs; returns the count collected. Callers
     /// MUST balance every collected entry with `flush_done`.
     ///
-    /// A frame no mapping pins is marked `writeback` for the length of
-    /// the flush: its bytes are now the flush's to write, and a truncate
-    /// or a punch waits for that to end (`wait_writeback_idle`) before
-    /// it frees blocks and retires pages.
+    /// DIRTY BIT AT COLLECTION (the reference's clear_page_dirty_for_io):
+    /// a frame no mapping pins hands its dirty bit to the flush here, when
+    /// the write-back STARTS, and `writeback` is set in its place. The old
+    /// rule cleared the bit when the flush ENDED (flush_done at pin count
+    /// zero) whatever had happened to the frame meanwhile: a write(2) that
+    /// landed in the page during the flush (in the ftest01 shape: the same
+    /// page, the second half of a 4 KiB block) found the bit already set,
+    /// set it again to no effect, and the flush's completion cleared
+    /// it. The bytes stayed in the frame, were never written back, and the
+    /// inode-table size stopped one chunk behind the file (LTP ftest01,
+    /// ftest05, ftest07: the size fstat reported fell back after a
+    /// sync(2) of another process). In the reference a write during
+    /// write-back sets the dirty bit again and the page is written a
+    /// second time; a write into a frame collected here does the same,
+    /// because the bit is already clear.
     ///
-    /// PROGRESS RULE (session 26): a collected-and-flushed page whose
-    /// mapping is still up STAYS dirty (flush_done clears the bit only at
-    /// pin count zero), so a caller looping "collect until empty" would
-    /// re-collect the same leading pages forever — the first msync of any
-    /// file with >out.len() live-mapped dirty pages hung in an unbounded
-    /// write loop. Callers therefore resume from the LAST COLLECTED index:
-    /// pass `first_index = last_collected + 1` on the next call within one
-    /// flush operation (the entries collected but not yet flushed keep
-    /// their pins, and are skipped naturally by the advanced range).
+    /// PROGRESS RULE (session 26): a collected page whose mapping is
+    /// still up KEEPS its dirty bit (no hardware dirty tracking: the
+    /// mapper may store again), so a caller looping "collect until empty"
+    /// would re-collect the same leading pages forever: the first msync
+    /// of any file with >out.len() live-mapped dirty pages hung in an
+    /// unbounded write loop. Callers therefore resume from the LAST
+    /// COLLECTED index: pass `first_index = last_collected + 1` on the
+    /// next call within one flush operation (the entries collected but
+    /// not yet flushed keep their pins, and are skipped naturally by the
+    /// advanced range).
     pub fn collect_dirty_range(
         &self,
         fs_id: u64,
@@ -1933,8 +1953,12 @@ impl PageCache {
                     continue;
                 }
                 if page.count_locked() == 0 {
+                    dirty_account_transition(page, false);
                     page.writeback.store(true, Ordering::Release);
                     entry.writeback.fetch_add(1, Ordering::Release);
+                    FL_CLEARED.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    FL_KEPT_PIN.fetch_add(1, Ordering::Relaxed);
                 }
                 page.pin_locked();
                 out[n] = (idx, page.pfn as u64);
@@ -1958,11 +1982,16 @@ impl PageCache {
     ///
     /// The reference's truncate waits for the write-back of the pages it
     /// removes before it frees a block (filemap_write_and_wait_range,
-    /// and truncate_inode_pages locking each page in turn): the flush's
-    /// copy of a page must land while the page's block is still the
-    /// file's. Uninterruptible, like the reference's wait_on_page_writeback:
-    /// a flush that never ends is a hang the deadlock watchdog reports,
-    /// not a condition to paper over.
+    /// and truncate_inode_pages locking each page in turn). A flush that
+    /// staged a page holds bytes that exist nowhere else (it took the
+    /// frame's dirty bit), so a truncate that went on regardless would
+    /// either retire the page and drop them (the write it acknowledged
+    /// was lost: LTP ftest01's written chunks read back as zeros), or
+    /// free the blocks under the staged page and have the flush write
+    /// them into a block the allocator has handed out again. Uninterruptible,
+    /// like the reference's wait_on_page_writeback: a flush that never
+    /// ends is a hang the deadlock watchdog reports, not a condition to
+    /// paper over.
     pub fn wait_writeback_idle(&self, fs_id: u64, ino: u64) {
         crate::wait_event!(&WRITEBACK_WAIT, !self.writeback_in_flight(fs_id, ino));
     }
@@ -1990,6 +2019,8 @@ impl PageCache {
 
     /// Highest byte offset covered by a DIRTY entry of this (fs, inode):
     /// `(max dirty page index + 1) * PAGE_SIZE`. None when no dirty pages.
+    /// A frame a flush took and has not finished writing counts as dirty
+    /// here: its bytes are still only in the cache.
     ///
     /// Buffered-write revival guard (delayed allocation, 2026-11): a VFS
     /// inode re-instantiated from disk (icache evicted it between a
@@ -2007,7 +2038,7 @@ impl PageCache {
             let g = entry.lock.lock();
             // BTreeMap iterates in key order: the LAST dirty entry has the
             // highest index.
-            let last = g.iter().rev().find(|(_, p)| !p.invalidated && p.dirty.load(Ordering::Acquire))?;
+            let last = g.iter().rev().find(|(_, p)| !p.invalidated && p.unwritten())?;
             Some((last.0 + 1) * PAGE_SIZE as u64)
         };
         drop(entry);
@@ -2025,7 +2056,7 @@ impl PageCache {
         let entry = self.lookup_claimed(key)?;
         let out = {
             let g = entry.lock.lock();
-            let last = g.iter().rev().find(|(_, p)| !p.invalidated && p.dirty.load(Ordering::Acquire))?;
+            let last = g.iter().rev().find(|(_, p)| !p.invalidated && p.unwritten())?;
             let extent = (last.0 + 1) * PAGE_SIZE as u64;
             Some(core::cmp::min(
                 entry.dirty_eof.load(Ordering::Acquire),
@@ -2151,21 +2182,23 @@ impl PageCache {
     }
 
     /// Complete a flush cycle for entries collected by `collect_dirty_range`:
-    /// drop the flush pin and clear the dirty bit ONLY when the count reached
-    /// zero AND the flush's write verifiably reached the file (`ok`) — no live
-    /// mapping remains that could store into the frame again (every mapping
-    /// holds a pin). Concurrent mapper stores racing the flush are
-    /// last-writer-wins (POSIX accepted for unsynchronized msync); while a
-    /// mapping is up the bit stays set and the next sync rewrites the
-    /// page — the conservative v1 substitute for hardware dirty tracking.
-    /// An entry invalidated meanwhile (truncate/unlink raced the flush) has
-    /// its data discarded instead.
+    /// drop the flush pin, and end the write-back the collection started.
+    /// The dirty bit is NOT touched here: it went to the flush at
+    /// collection (see there) and comes back only when the flush's write
+    /// did not verifiably reach the file (`ok` false), as in the
+    /// reference's redirty_page_for_writepage. A frame no flush took the
+    /// bit from (a mapping pins it) stays dirty throughout, so the next
+    /// sync rewrites the page whatever a mapper stored meanwhile: the
+    /// conservative v1 substitute for hardware dirty tracking. Concurrent
+    /// mapper stores racing the flush are last-writer-wins (POSIX
+    /// accepted for unsynchronized msync). An entry invalidated meanwhile
+    /// (truncate or unlink raced the flush) is discarded: its frame is
+    /// released here when this was its last pin.
     ///
     /// `entries`: (page_index, pfn, write_ok) — a FAILED or short write
-    /// keeps the page dirty for the next sync even at pin count 0: the
-    /// frame may be the only surviving copy (mapping already unmapped),
-    /// and marking it clean would make it evictable and its data silently
-    /// losable.
+    /// keeps the page dirty for the next sync: the frame may be the only
+    /// surviving copy, and marking it clean would make it evictable and
+    /// its data silently losable.
     pub fn flush_done(&self, fs_id: u64, ino: u64, entries: &[(u64, u64, bool)]) {
         if entries.is_empty() {
             return;
@@ -2178,32 +2211,20 @@ impl PageCache {
             let mut g = entry.lock.lock();
             for &(page_index, _pfn, write_ok) in entries {
                 if let Some(page) = g.get_mut(&page_index) {
-                    // Clear dirty ONLY when the flush put brought the pin
-                    // count to zero — i.e. NO live mapping remains (every
-                    // PCACHE mapping holds a pin) — AND the write succeeded.
-                    // While any mapping is up, the page MAY receive new stores
-                    // the flush did not see; keeping the dirty bit makes the
-                    // next sync rewrite it (the conservative v1 substitute for
-                    // hardware dirty tracking). The same rule keeps the
-                    // entry dirty after the LAST unmap of an unsynced page:
-                    // bounded, unevictable until the next sync on the file,
-                    // and coherent for every reader through the frame (POSIX
-                    // deferred-writeback latitude).
-                    let mut clear_dirty = false;
+                    // The flush pinned this frame at collection; while it
+                    // holds that pin nothing removes or replaces the
+                    // entry (reap and eviction both need a zero count),
+                    // so the frame found by index is the collected one.
                     let decremented = page.unpin_locked();
                     if page.writeback.swap(false, Ordering::AcqRel) {
+                        // This flush owned the dirty bit it took.
                         entry.writeback.fetch_sub(1, Ordering::Release);
+                        if !page.invalidated && !write_ok {
+                            dirty_account_transition(page, true);
+                        }
                     }
-                    if decremented {
-                        clear_dirty = page.count_locked() == 0 && !page.invalidated && write_ok;
-                    }
-                    if clear_dirty {
-                        dirty_account_transition(page, false);
-                        FL_CLEARED.fetch_add(1, Ordering::Relaxed);
-                    } else if !write_ok {
+                    if !write_ok {
                         FL_KEPT_FAIL.fetch_add(1, Ordering::Relaxed);
-                    } else {
-                        FL_KEPT_PIN.fetch_add(1, Ordering::Relaxed);
                     }
                     if decremented
                         && page.count_locked() == 0
