@@ -206,6 +206,20 @@ fn dirty_account_removed(page: &CachedPage) {
     }
 }
 
+/// A write-through path copied new bytes into `page`. A flush that took
+/// the frame's dirty bit (see `CachedPage::writeback`) is writing an
+/// OLDER copy of the page to the file; when that write lands after this
+/// one, only a second write-back of the frame puts these bytes back on
+/// disk, so the frame is dirty again (the reference's set_page_dirty on
+/// every write into a page under write-back). Without it the frame
+/// stayed clean with the new bytes while the file held the stale copy.
+#[inline]
+fn redirty_if_in_writeback(page: &CachedPage) {
+    if page.writeback.load(Ordering::Acquire) {
+        dirty_account_transition(page, true);
+    }
+}
+
 /// Current dirty-frame count (the dirty-balloon watermark signal).
 pub fn dirty_pages() -> usize {
     DIRTY_PAGES.load(Ordering::Relaxed)
@@ -423,6 +437,16 @@ impl CachedPage {
     #[inline]
     fn unwritten(&self) -> bool {
         self.dirty.load(Ordering::Acquire) || self.writeback.load(Ordering::Acquire)
+    }
+    /// Retired by an invalidate, and not in a flush's hands. A retired
+    /// frame whose staged copy a flush is still writing back
+    /// (`writeback`) stays retired until the flush is done with it: the
+    /// flush's copy holds bytes of the file range the invalidate removed,
+    /// and reviving the frame under it would let that write land in a
+    /// live page (the stale write-back the ftest01 truncate shape saw).
+    #[inline]
+    fn retired_revivable(&self) -> bool {
+        self.invalidated && !self.writeback.load(Ordering::Acquire)
     }
     /// R14-17 one-shot latch, locked form: true = this caller releases.
     #[inline]
@@ -1738,6 +1762,7 @@ impl PageCache {
                     true
                 });
                 debug_assert_eq!(done, n, "gup writeback crossed a pin hole");
+                redirty_if_in_writeback(page);
             }
         }
         drop(entry);
@@ -1811,6 +1836,7 @@ impl PageCache {
                     data[src_skip..src_skip + n].as_ptr(),
                     n,
                 );
+                redirty_if_in_writeback(page);
             }
         }
         drop(entry);
@@ -2540,7 +2566,7 @@ impl PageCache {
                         release_page_frame(stale.pfn);
                         self.total_pages.fetch_sub(1, Ordering::Relaxed);
                         // fall through: the fresh frame installs below
-                    } else if g.get(&page_index).expect("contains_key").invalidated {
+                    } else if g.get(&page_index).expect("contains_key").retired_revivable() {
                         // REVIVE-IN-PLACE with the pre-filled frame's
                         // bytes (insert_ext's twin; the data hop is
                         // frame→frame, kernel memory only).
@@ -2552,9 +2578,10 @@ impl PageCache {
                         dirty_account_transition(stale, true);
                         fresh_unused = true; // data landed; frame freed below
                     } else {
-                        // Duplicate fresh entry — the caller re-loops
-                        // through pin-and-copy (same contract as
-                        // insert_dirty returning false).
+                        // A fresh duplicate, or a retired frame a flush is
+                        // still writing back: the caller re-loops through
+                        // pin-and-copy (same contract as insert_dirty
+                        // returning false).
                         outcome = DirtyUserOutcome::Contention;
                         fresh_unused = true;
                     }
@@ -2717,7 +2744,7 @@ impl PageCache {
                         release_page_frame(stale.pfn);
                         self.total_pages.fetch_sub(1, Ordering::Relaxed);
                         // fall through: the fresh frame installs below
-                    } else if g.get(&page_index).expect("contains_key").invalidated {
+                    } else if g.get(&page_index).expect("contains_key").retired_revivable() {
                         // REVIVE-IN-PLACE (fsx-linux ext4 face, the
                         // d37643abb KNOWN LIMIT): the squatter is
                         // retired-but-LIVE (pinned or still mapped — Rux
@@ -2742,7 +2769,11 @@ impl PageCache {
                         // untouched: their owners put exactly as before,
                         // into an entry that is a full citizen again.
                         // The pre-allocated frame is unused — freed
-                        // below like a duplicate's.
+                        // below like a duplicate's. A frame a flush is
+                        // still writing back is NOT revived
+                        // (retired_revivable): the insert reports a
+                        // duplicate, and the page stays retired until
+                        // the flush's completion releases it.
                         let stale = g.get_mut(&page_index).expect("contains_key");
                         stale.invalidated = false;
                         let pfn = stale.pfn;
@@ -3085,6 +3116,9 @@ impl PageCache {
             let mut fresh = Some(Arc::new(InodePageCache::new(key, fs_id, ino)));
             let mut parked: PcParkBatch = [const { None }; PC_PARK_BATCH];
             let mut appended: u32 = 0;
+            // A page of this chunk no insert can serve (a retired frame
+            // a flush is still writing back): the batch stops before it.
+            let mut stop_at: Option<usize> = None;
 
             {
                 let w = self.wlock.lock();
@@ -3260,6 +3294,17 @@ impl PageCache {
                                     appended += 1;
                                     continue;
                                 }
+                                if !e.get().retired_revivable() {
+                                    // Retired while a flush still writes
+                                    // the frame's staged copy back: not
+                                    // revivable under it (see
+                                    // insert_ext). The batch stops here;
+                                    // the caller's per-page path serves
+                                    // this page and the tail.
+                                    stop_at = Some(k);
+                                    discard_prepared_frame(phys);
+                                    break;
+                                }
                                 // REVIVE-IN-PLACE (see insert_ext's twin):
                                 // a retired-but-live squatter (pinned or
                                 // still mapped) is revived WITH THIS
@@ -3296,6 +3341,15 @@ impl PageCache {
                 }
             }
             self.flush_parked(&mut parked);
+            if let Some(k) = stop_at {
+                // The chunk's tail after the unservable page was filled
+                // and described but never installed: release it and
+                // report the installed prefix.
+                for j in k + 1..got {
+                    discard_prepared_frame(phys_buf[j]);
+                }
+                return (done + k, false);
+            }
             done += n_install;
             if faulted_at.is_some() {
                 // USER FAULT: discard the faulted page and the unfilled
