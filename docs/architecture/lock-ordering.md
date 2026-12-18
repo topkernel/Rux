@@ -165,6 +165,7 @@ block-scoped to the two counter updates.
 | INV-LOCK-10 | The inode cache lock (ICACHE, fs/inode.rs) nests before the page cache's per-inode lock, and only as the read-only dirty probe of the eviction rule (`icache_entry_has_dirty_pages`); the page cache never takes ICACHE | kernel/src/fs/inode.rs; see "Inode cache" below |
 | INV-LOCK-11 | The lock of the attributes map of an inode (`Inode.xattrs`) nests before the lock of its parsed access list (`Inode.acl_access`); the reader that has to parse the list from the map releases the lock of the list first, so the map is never taken under the list | kernel/src/fs/xattr.rs; see "Attributes of an inode" below |
 | INV-LOCK-12 | The process tree lock (task.rs `PROCESS_TREE_LOCK`) is taken in task context only, never from a hardirq or a softirq; the threads parked in wait4/waitid sit on one queue of the thread group (`SignalStruct::wait_chldexit`), so waking them walks no ring and takes no tree lock | kernel/src/process/exit.rs `wake_group_chldexit`; the suite test `the child-exit wait queue of a thread group`; see "Process tree lock" below |
+| INV-LOCK-13 | The loop device's binding lock (`LoopDev.file`, a spinlock) guards the binding alone; the three management ioctls run under EXT4_BIG_LOCK and nothing that can block (the reuse-row drop, the buffer-cache invalidate, the release of the backing file) runs with the binding lock held | kernel/src/drivers/loop_dev.rs `loop_set_fd`, `loop_clr_fd`, `loop_change_fd`; see "Loop device management" below |
 | INV-LOCK-14 | No task waits for a write-back to end (`PageCache::wait_writeback_idle`, `wait_all_writeback_idle`) with a spinlock held, with preemption disabled, or with EXT4_BIG_LOCK held: the flush it waits for takes the big lock for its write | fs/page_cache.rs (`writeback_wait_possible`); fs/ext4/file.rs `ext4_write_and_wait_range`, `ext4_setattr`, `ext4_fallocate_on`; see "Waiting for write-back" below |
 
 ## Typed lock keys (the hierarchy as types, 2026-10)
@@ -451,6 +452,35 @@ the reverse.
 
 Both are leaf locks. Nothing is taken under them but the allocation of
 a map entry, and nothing sleeps under them.
+
+### Loop device management (2026-12-17, INV-LOCK-13)
+
+A loop device keeps its backing file behind a spinlock
+(`LoopDev.file`), and the request path takes the device's I/O mutex
+(`io_lock`, a SleepMutex) and then that spinlock for the moment it
+clones the file. The management ioctls change the binding: LOOP_SET_FD,
+LOOP_CLR_FD and LOOP_CHANGE_FD. Two of them also drop the reuse row of
+the device's ext4 instance (`ext4::loop_instance_invalidate`), and
+LOOP_CLR_FD drops the device's cached buffers and releases the backing
+file.
+
+The order is EXT4_BIG_LOCK -> (io_lock) -> binding lock. The three
+management ioctls take the big lock for the whole call and the binding
+lock for the change of the binding alone. The backing file is released
+after both locks are gone: its close may sleep.
+
+The violation it closes: LOOP_SET_FD and LOOP_CLR_FD called
+`loop_instance_invalidate` with the binding lock held, and that call
+took the big lock, a sleeping mutex acquired under a spinlock
+(INV-LOCK-8 rule 1). The waiter cannot sleep there: `SleepMutex::
+lock_inner` spins while the preempt count is non-zero. The flush of a
+file on the stacked filesystem holds the big lock and issues the
+device's request, which takes the binding lock for its clone; a detach
+that ran meanwhile held the binding lock and spun for the big lock.
+Neither ended. On the LTP device tests: `DEADLOCK: spinlock stuck` on
+`LOOPS[0].file` with the lock word naming the other CPU, that CPU's
+task reported as the monopolist in `SleepMutex::lock_inner`, and every
+later request of the device behind them.
 
 ### Waiting for write-back (2026-12-17, INV-LOCK-14)
 

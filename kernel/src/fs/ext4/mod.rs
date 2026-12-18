@@ -3953,15 +3953,11 @@ fn loop_instance_publish(disk: &'static crate::drivers::blkdev::GenDisk, fs_ptr:
     // unaffected (a fresh mount then reads the device, like pre-reuse).
 }
 
-/// Drop the reuse row for a device. The loop driver's re-bind path calls
-/// this (takes EXT4_BIG_LOCK); the mount-failure path uses the _locked
-/// variant (already under the lock — SleepMutex is not reentrant).
+/// Drop the reuse row for a device. The caller holds EXT4_BIG_LOCK: the
+/// loop driver's bind and detach paths (`loop_set_fd`, `loop_clr_fd`) and
+/// the mount paths below all run under it, and the mount's reuse block
+/// reads a row under the same lock.
 pub fn loop_instance_invalidate(disk: &crate::drivers::blkdev::GenDisk) {
-    let _ext4_guard = EXT4_BIG_LOCK.lock();
-    loop_instance_invalidate_locked(disk);
-}
-
-fn loop_instance_invalidate_locked(disk: &crate::drivers::blkdev::GenDisk) {
     use core::sync::atomic::Ordering;
     let disk_bits = disk as *const _ as u64;
     for slot in LOOP_INSTANCE_REUSE.iter() {
@@ -4014,7 +4010,7 @@ pub fn mount_loop_instance(
                         if slot.uuid[0].load(Ordering::Acquire) != lo
                             || slot.uuid[1].load(Ordering::Acquire) != hi
                         {
-                            loop_instance_invalidate_locked(disk);
+                            loop_instance_invalidate(disk);
                             break;
                         }
                     }
@@ -4082,7 +4078,7 @@ pub fn mount_loop_instance(
             // Drop the reuse row BEFORE the reclaim (a published row must
             // never name a freed instance), then unregister (same
             // invariant as unmount).
-            loop_instance_invalidate_locked(disk);
+            loop_instance_invalidate(disk);
             ext4_instance_unregister(fs_ptr);
             // reclaiming the just-leaked box.
             drop(crate::fs::edges::box_take(fs_ptr));

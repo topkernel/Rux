@@ -215,6 +215,22 @@ pub fn loop_get_free() -> i32 {
 
 /// LOOP_SET_FD: bind `file` as the backing store of loop `idx`.
 /// Returns 0 or a negative errno.
+///
+/// LOCKING (the three management ioctls, SET_FD, CLR_FD and CHANGE_FD,
+/// share it): the call runs under EXT4_BIG_LOCK, the lock the reuse-row
+/// drop needs, so the management of one device is serial (the reference
+/// holds lo_mutex across them). The binding lock guards the binding
+/// alone: nothing that can block runs under it. It used to be held across
+/// `ext4::loop_instance_invalidate`, which takes the big lock: a sleeping
+/// mutex acquired with a spinlock held. The waiter cannot sleep there
+/// (SleepMutex::lock_inner spins while preempt_count != 0), so a detach
+/// that found the big lock held by a task waiting for this device's own
+/// binding lock (a request of the stacked filesystem, issued under the
+/// big lock) spun forever, and every later request of the device with it:
+/// the LTP device run's task dump had the detaching task monopolizing the
+/// CPU the binding lock's word names, spinning in SleepMutex::lock_inner,
+/// and a request of the device spinning on that lock in loop_request_fn
+/// (INV-LOCK-8).
 pub fn loop_set_fd(idx: usize, file: Arc<File>) -> Result<(), i32> {
     if idx >= N_LOOPS {
         return return_errno(crate::errno::Errno::InvalidArgument);
@@ -222,6 +238,7 @@ pub fn loop_set_fd(idx: usize, file: Arc<File>) -> Result<(), i32> {
     init_loops();
     // SAFETY: static array access bounded by N_LOOPS.
     let dev = &LOOPS[idx];
+    let _mgmt = crate::fs::ext4::EXT4_BIG_LOCK.lock();
     let mut slot = dev.file.lock();
     if slot.is_some() {
         return return_errno(crate::errno::Errno::DeviceOrResourceBusy);
@@ -240,7 +257,8 @@ pub fn loop_set_fd(idx: usize, file: Arc<File>) -> Result<(), i32> {
         // A re-bound loop is a NEW device image (mkfs follows): drop any
         // reused ext4 instance for this disk so the next mount reads the
         // device, never the stale in-memory superblock (see
-        // ext4::mount_loop_instance's reuse block).
+        // ext4::mount_loop_instance's reuse block). Under the big lock
+        // this call holds (see LOCKING above).
         crate::fs::ext4::loop_instance_invalidate(disk);
     }
     Ok(())
@@ -259,16 +277,20 @@ pub fn loop_set_fd_named(idx: usize, file: Arc<File>, path: &[u8]) -> Result<(),
     Ok(())
 }
 
-/// LOOP_CLR_FD: detach the backing file.
+/// LOOP_CLR_FD: detach the backing file. Locking as `loop_set_fd`; the
+/// backing file is released after both locks are gone, because its close
+/// may sleep (the flush of a file nothing else holds).
 pub fn loop_clr_fd(idx: usize) -> Result<(), i32> {
     if idx >= N_LOOPS {
         return return_errno(crate::errno::Errno::InvalidArgument);
     }
     // SAFETY: static array access bounded by N_LOOPS.
     let dev = &LOOPS[idx];
-    let mut slot = dev.file.lock();
-    match slot.take() {
-        Some(_) => {
+    let taken = {
+        let _mgmt = crate::fs::ext4::EXT4_BIG_LOCK.lock();
+        let mut slot = dev.file.lock();
+        let file = slot.take();
+        if file.is_some() {
             dev.flags.store(0, Ordering::Release);
             *dev.name.lock() = [0; 64];
             if let Some(disk) = *dev.disk.lock() {
@@ -285,6 +307,12 @@ pub fn loop_clr_fd(idx: usize) -> Result<(), i32> {
                 // after a failed mkfs-on-loop).
                 crate::fs::bio::invalidate_device(disk);
             }
+        }
+        file
+    };
+    match taken {
+        Some(file) => {
+            drop(file);
             Ok(())
         }
         // Linux loop_clr_fd: `lo->lo_state != Lo_bound` => ENXIO. LTP's
@@ -692,21 +720,30 @@ fn loop_status_of(idx: usize) -> LoopStatus {
     st
 }
 
-/// LOOP_CHANGE_FD: swap the backing file of a BOUND loop.
+/// LOOP_CHANGE_FD: swap the backing file of a BOUND loop. Locking as
+/// `loop_set_fd`; the previous backing file is released after both locks
+/// are gone (see `loop_clr_fd`).
 fn loop_change_fd(idx: usize, fd: usize) -> Result<(), i32> {
     let file = crate::fs::file::get_file_fd(fd)
         .ok_or_else(|| crate::errno::Errno::BadFileNumber.as_neg_i32())?;
     let size = file_size_bytes(&file)? as u64;
     // SAFETY: static array access bounded by N_LOOPS (checked by caller).
     let dev = &LOOPS[idx];
-    let mut slot = dev.file.lock();
-    if slot.is_none() {
-        return Err(crate::errno::Errno::NoSuchDeviceOrAddress.as_neg_i32());
-    }
-    *slot = Some(file);
-    if let Some(disk) = *dev.disk.lock() {
-        disk.capacity.store(size / 512, Ordering::Release);
-    }
+    let old = {
+        let _mgmt = crate::fs::ext4::EXT4_BIG_LOCK.lock();
+        let old = {
+            let mut slot = dev.file.lock();
+            if slot.is_none() {
+                return Err(crate::errno::Errno::NoSuchDeviceOrAddress.as_neg_i32());
+            }
+            slot.replace(file)
+        };
+        if let Some(disk) = *dev.disk.lock() {
+            disk.capacity.store(size / 512, Ordering::Release);
+        }
+        old
+    };
+    drop(old);
     Ok(())
 }
 
