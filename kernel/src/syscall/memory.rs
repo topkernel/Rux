@@ -2235,6 +2235,11 @@ pub fn sys_msync(args: [u64; 6]) -> i64 {
         use crate::arch::mm::{PageTableEntry, PageTable};
         use crate::mm::vma::{VmaFlags, VmaType};
 
+        // MS_SYNC is the reference's file_write_and_wait_range (write,
+        // then wait for the pages a concurrent flush carries); MS_ASYNC is
+        // its filemap_flush (the write alone).
+        let ms_sync = flags & MS_SYNC != 0;
+
         let root_ppn = address_space.root_ppn();
         let end_addr = addr + length_aligned;
 
@@ -2279,19 +2284,23 @@ pub fn sys_msync(args: [u64; 6]) -> i64 {
             // entries, process-independently. Flush the dirty entries of
             // the span's file range through the ext4 write machinery
             // (collect/write/complete — the page-cache lock never crosses
-            // block I/O). The PTE walk below only remains for the
-            // private-copy fallback frames (non-ext4, populate failures).
+            // block I/O); MS_SYNC also waits for the write-backs a
+            // concurrent flush of the file carries. The PTE walk below only
+            // remains for the private-copy fallback frames (non-ext4,
+            // populate failures).
             {
                 let off_lo = v_off + (span_lo - vma_start);
                 let off_hi = v_off + (span_hi - vma_start);
                 if off_hi > off_lo {
                     // SAFETY: inode cell written at open time, read-only.
                     if let Some(vinode) = file.get_inode() {
-                        crate::fs::ext4::file::ext4_flush_dirty_inode(
-                            vinode,
-                            (off_lo / PAGE_SIZE) as u64,
-                            ((off_hi - 1) / PAGE_SIZE) as u64,
-                        );
+                        let first = (off_lo / PAGE_SIZE) as u64;
+                        let last = ((off_hi - 1) / PAGE_SIZE) as u64;
+                        if ms_sync {
+                            crate::fs::ext4::file::ext4_write_and_wait_range(vinode, first, last);
+                        } else {
+                            crate::fs::ext4::file::ext4_flush_dirty_inode(vinode, first, last);
+                        }
                     }
                 }
             }
@@ -2335,18 +2344,20 @@ pub fn sys_msync(args: [u64; 6]) -> i64 {
             // path — MS_SYNC semantics demand the dirty frames it left
             // actually reach the file. Flush the span's page range for
             // ext4 inodes (same machinery as the PCACHE flush above;
-            // no-op when nothing was dirtied).
+            // no-op when nothing was dirtied); MS_SYNC waits as above.
             {
                 // SAFETY: inode cell written at open time, read-only.
                 if let Some(vinode) = file.get_inode() {
                     let off_lo = v_off + (span_lo - vma_start);
                     let off_hi = v_off + (span_hi - vma_start);
                     if off_hi > off_lo {
-                        crate::fs::ext4::file::ext4_flush_dirty_inode(
-                            vinode,
-                            (off_lo / PAGE_SIZE) as u64,
-                            ((off_hi - 1) / PAGE_SIZE) as u64,
-                        );
+                        let first = (off_lo / PAGE_SIZE) as u64;
+                        let last = ((off_hi - 1) / PAGE_SIZE) as u64;
+                        if ms_sync {
+                            crate::fs::ext4::file::ext4_write_and_wait_range(vinode, first, last);
+                        } else {
+                            crate::fs::ext4::file::ext4_flush_dirty_inode(vinode, first, last);
+                        }
                     }
                 }
             }

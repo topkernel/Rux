@@ -4580,9 +4580,14 @@ fn do_fsync(args: SyscallArgs, datasync: i32) -> i64 {
                         // it. Flush every dirty cache entry of the inode
                         // first (collect/write/complete; no page-cache
                         // lock across I/O), then the normal data+journal
-                        // sync persists what the flush wrote.
+                        // sync persists what the flush wrote. Write AND
+                        // wait (file_write_and_wait_range in the
+                        // reference's ext4_sync_file): frames a concurrent
+                        // flush of the file carries are not dirty, and
+                        // fsync must not return before they land. The wait
+                        // runs before ext4_sync_file takes the big lock.
                         #[allow(unused_variables)]
-                        crate::fs::ext4::file::ext4_flush_dirty_inode(inode, 0, u64::MAX);
+                        crate::fs::ext4::file::ext4_write_and_wait_range(inode, 0, u64::MAX);
                         // Both pointers were installed at file open time
                         // and live as long as the inode (Arc) —
                         // INV-SYSC-2 reachability arm. ext4_sync_file is a
@@ -5312,7 +5317,9 @@ pub fn sys_sync_file_range(args: SyscallArgs) -> i64 {
     // writes of [offset, offset+nbytes). Flush the range's dirty
     // page-cache frames through the ext4 write path for ext4 inodes (the
     // ops-pointer gate mirrors sys_fsync — never reinterpret another
-    // filesystem's private_data as an Ext4FileSystem).
+    // filesystem's private_data as an Ext4FileSystem), and wait for the
+    // write-backs a concurrent flush of the file carries: the reference's
+    // SYNC_FILE_RANGE_WAIT_AFTER waits for the pages in flight.
     if nbytes > 0 {
         // SAFETY: inode is written once at open; reading it races no
         // writer.
@@ -5325,7 +5332,7 @@ pub fn sys_sync_file_range(args: SyscallArgs) -> i64 {
                 let ps = crate::mm::PAGE_SIZE as i64;
                 let first = (offset / ps) as u64;
                 let last = ((offset + nbytes - 1) / ps) as u64;
-                crate::fs::ext4::file::ext4_flush_dirty_inode(inode, first, last);
+                crate::fs::ext4::file::ext4_write_and_wait_range(inode, first, last);
             }
         }
     }

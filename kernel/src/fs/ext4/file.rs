@@ -3703,12 +3703,15 @@ pub fn ext4_file_read_vfs(file: &File, buf: &mut [u8]) -> isize {
         // (see sys_sync), so without this flush a direct read of a
         // just-buffered-written range served stale blocks (LTP
         // diotest2/5 testblock 1: buffered write + O_DIRECT read,
-        // read/write comparison failed).
+        // read/write comparison failed). Write AND wait: a frame a
+        // concurrent fsync of the file carries is not dirty, and the
+        // device holds its old content until that flush lands (LTP
+        // dio_read: eight buffered writers against one direct reader).
         if !buf.is_empty() {
             let ps = crate::mm::PAGE_SIZE as u64;
             let first_index = offset / ps;
             let last_index = (offset + buf.len() as u64 - 1) / ps;
-            super::file::ext4_flush_dirty_inode(inode, first_index, last_index);
+            super::file::ext4_write_and_wait_range(inode, first_index, last_index);
         }
         match ext4_file_read(fs, ext4_inode, offset, buf) {
             Ok(read_bytes) => {
@@ -5772,6 +5775,56 @@ pub fn ext4_flush_dirty_inode(
     // Final window drain: every submitted span is device-acked (or left
     // dirty by its error status) before the flush returns.
     flusher.drain();
+    total
+}
+
+/// Write the dirty pages of `inode` in [first_index, last_index] back
+/// AND wait for the write-backs another flush carries: the reference's
+/// filemap_write_and_wait_range (filemap_fdatawrite_range, then
+/// filemap_fdatawait_range). For fsync, msync(MS_SYNC),
+/// sync_file_range(SYNC_FILE_RANGE_WRITE_AND_WAIT) and the direct read's
+/// pre-flush.
+///
+/// The wait is part of the contract since the dirty bit goes to the flush
+/// at its collection: a page another flush carries is not dirty, so
+/// `ext4_flush_dirty_inode` alone collects nothing of it and returns
+/// while its bytes exist only in that flush's staged copy. A direct read
+/// then serves the blocks the device still holds (LTP dio_read: the
+/// pattern of the first fill came back where the buffered writers had
+/// already written zeroes). After the wait one more flush writes the
+/// pages the completed flush did not get to the file: they are dirty
+/// again. The loop ends when no flush of the file is in flight after our
+/// own; a caller that cannot sleep gets no wait (the flush's result
+/// alone).
+///
+/// Returns the number of dirty pages processed by the flushes.
+pub fn ext4_write_and_wait_range(
+    inode: &crate::fs::inode::Inode,
+    first_index: u64,
+    last_index: u64,
+) -> usize {
+    let mut total = ext4_flush_dirty_inode(inode, first_index, last_index);
+    // The flush's own gate (OPS-IDENTITY, see there): only EXT4_INODE_OPS
+    // inodes carry an Ext4FileSystem in private_data.
+    let is_ext4 = inode.ops.is_some_and(|o| {
+        core::ptr::eq(o as *const _, &crate::fs::ext4::EXT4_INODE_OPS as *const _)
+    });
+    let fs_id = match inode.private_data {
+        Some(ptr) if is_ext4 => ptr as u64,
+        _ => return total,
+    };
+    let ino = inode.ino as u64;
+    let cache = page_cache::get_page_cache();
+    while cache.writeback_in_flight(fs_id, ino) {
+        if !cache.wait_writeback_idle(fs_id, ino) {
+            break;
+        }
+        let n = ext4_flush_dirty_inode(inode, first_index, last_index);
+        total += n;
+        if n == 0 {
+            break;
+        }
+    }
     total
 }
 

@@ -550,10 +550,20 @@ impl InodePageCache {
     }
 }
 
-/// Where a truncate or a punch sleeps until the write-backs of its file
-/// end (`PageCache::wait_writeback_idle`); `flush_done` wakes it.
+/// Where a truncate, a punch or a write-and-wait caller sleeps until the
+/// write-backs it has to see end (`PageCache::wait_writeback_idle`);
+/// `flush_done` wakes it.
 static WRITEBACK_WAIT: crate::process::wait::WaitQueueHead =
     crate::process::wait::WaitQueueHead::new();
+
+/// Can the current context sleep on `WRITEBACK_WAIT`? The test the
+/// sleeping mutexes make (`SleepMutex::lock_inner`): a task that holds a
+/// spinlock, or no task at all, must not sleep. Such a caller gets no
+/// wait from the functions below (they return false) rather than a sleep
+/// inside a preempt-disabled section.
+fn writeback_wait_possible() -> bool {
+    crate::sched::current().is_some() && crate::interrupt::preempt::preempt_count() == 0
+}
 
 /// Global page cache, keyed by the combined (fs_id, inode) cache key.
 ///
@@ -2018,8 +2028,16 @@ impl PageCache {
     /// like the reference's wait_on_page_writeback: a flush that never
     /// ends is a hang the deadlock watchdog reports, not a condition to
     /// paper over.
-    pub fn wait_writeback_idle(&self, fs_id: u64, ino: u64) {
+    ///
+    /// Returns false without waiting when the caller cannot sleep
+    /// (`writeback_wait_possible`): the caller then has no guarantee that
+    /// the file's write-backs ended.
+    pub fn wait_writeback_idle(&self, fs_id: u64, ino: u64) -> bool {
+        if !writeback_wait_possible() {
+            return false;
+        }
         crate::wait_event!(&WRITEBACK_WAIT, !self.writeback_in_flight(fs_id, ino));
+        true
     }
 
     /// Is `pfn` still the live frame cached at `page_index` of (fs, ino)?
@@ -2276,8 +2294,8 @@ impl PageCache {
             self.remove_entry(key, &entry);
         }
         drop(entry);
-        // A truncate or a punch waiting for this file's write-backs
-        // (wait_writeback_idle) re-checks its own file on the wake.
+        // A truncate, a punch or a write-and-wait caller waiting for
+        // write-backs (wait_writeback_idle) re-checks on the wake.
         WRITEBACK_WAIT.wake_up_all();
     }
 
