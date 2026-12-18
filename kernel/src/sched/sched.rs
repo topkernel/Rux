@@ -3527,6 +3527,23 @@ fn grq_raw_puthex(v: u64) {
     }
 }
 
+/// A diagnostic print of the terminal deschedule
+/// (`schedule_dead_never_returns`).
+///
+/// The task's state is terminal there. Switched out by a preemption in
+/// the middle of the print, it never runs again, and what the print holds
+/// then is never released: this CPU's printk re-entrancy guard and the
+/// console emit lock. Two boots of the Tier 1 image lost their kernel
+/// console for the rest of the boot that way, the last line cut inside
+/// its second 16-byte burst of the serial output. Preemption stays off
+/// around the print; a reschedule requested meanwhile is honored by the
+/// `schedule()` that follows.
+fn terminal_print(print: impl FnOnce()) {
+    crate::interrupt::preempt::preempt_count_add(1);
+    print();
+    crate::interrupt::preempt::preempt_count_sub(1);
+}
+
 pub fn schedule_dead_never_returns() {
     use crate::process::task::task_flags::TaskFlags;
     const IN_SCHED: u32 = TaskFlags::TIF_IN_SCHED.bits();
@@ -3560,11 +3577,11 @@ pub fn schedule_dead_never_returns() {
                     let n = TERM_ENGAGE_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                     if n < 8 {
         // HOTPATH-PRINT: budget-gated hunt diagnostic (first-N counter above); polled-UART cost bounded by the budget.
-                        crate::pr_warn!(
+                        terminal_print(|| crate::pr_warn!(
                             "TERM-DESCHED engaged pid={} pc={:#x}",
                             crate::sched::edges::task_shared(cur).pid(),
                             crate::interrupt::preempt::preempt_count()
-                        );
+                        ));
                     }
                 }
                 // A racing wake/heal may have re-linked us or rewritten
@@ -3605,12 +3622,12 @@ pub fn schedule_dead_never_returns() {
                     // PREEMPT_ENABLED) — leaked bits protect nothing on a
                     // task that will never run again. The count's producer
                     // is the bug; this names it on every exit.
-                    crate::pr_warn!(
+                    terminal_print(|| crate::pr_warn!(
                         "note: {}[{}] exited with preempt_count {:#x}",
                         crate::sched::edges::task_shared(cur).comm_str(),
                         crate::sched::edges::task_shared(cur).pid(),
                         pc
-                    );
+                    ));
                     crate::interrupt::preempt::preempt_count_repair();
                 }
                 // gw1 (oh-launch round 6): the count clear above is only
@@ -3649,10 +3666,10 @@ pub fn schedule_dead_never_returns() {
                         (n, idle_bits)
                     };
                     let st = crate::sched::edges::task_shared(self_ptr).state().bits();
-                    crate::pr_warn!(
+                    terminal_print(|| crate::pr_warn!(
                         "TERM-RETRY pid={} self_st={:#x} slot_pid={} nr={} idle_bits={:#x}",
                         self_pid, st, slot_pid, nr.0, nr.1
-                    );
+                    ));
                 }
             }
         }
@@ -3709,7 +3726,7 @@ pub fn schedule_dead_never_returns() {
                         (l, nrr)
                     };
         // HOTPATH-PRINT: hunt-era diagnostic on a cold/rare path (wedge adjudication); rate-bounded by its trigger condition.
-                    crate::pr_warn!(
+                    terminal_print(|| crate::pr_warn!(
                         "TERM-DESCHED stuck pid={} rounds={} state={:#x} pc={:#x} claim={} linked={} nr_running={} rip_paced",
                         crate::sched::edges::task_shared(cur).pid(),
                         rounds,
@@ -3718,7 +3735,7 @@ pub fn schedule_dead_never_returns() {
                         claim,
                         linked.0,
                         linked.1
-                    );
+                    ));
                 }
             }
             crate::arch::cpu::enable_irq();
