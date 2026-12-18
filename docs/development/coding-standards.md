@@ -331,6 +331,17 @@ Rules:
     the whole suite there (`PANIC: misaligned pointer dereference`),
     with three failing tests hidden behind it. x86_64 and riscv64 read
     the same view without a word. Suite test `ext4 extent tree walk`.
+17. A table that stands for the liveness of a kind of object has no
+    fixed capacity, and a row leaves when its object does. Next to the
+    table, say what is refused to the object that finds no row.
+    Precedent (2026-12-17, `fs/ext4/mod.rs` `EXT4_INSTANCES`): eight
+    rows for the ext4 instances the `sync(2)` resolvers look up. Every
+    freshly formatted loop image that is mounted is a new instance and
+    rows were never released, so the ninth and every later filesystem of
+    a boot were refused by the resolvers, with a warning in the log up
+    to 32 times in one chunk of the LTP list. No loss was reproduced;
+    the table is a locked vector now. Suite test `ext4 instance
+    registry`.
 
 Review for:
 - [ ] New unsafe? Right file, per-statement granularity, INV comment
@@ -381,6 +392,10 @@ Review for:
       checked against the alignment of the type before the reference
       exists, on every path that forms one, and does a test hand in a
       buffer off the alignment?
+- [ ] A new table, cache or registry keyed by its objects: does a row
+      leave when its object goes, and what is refused to the object that
+      finds no row? Where a row is never released (objects that live for
+      the life of the boot), does the table grow?
 
 ## 3. Concurrency and lock discipline
 
@@ -1591,6 +1606,18 @@ Rules:
     `read`, was killed by its watchdog at 30 s in every scan. The
     reports are made when the last mount of the filesystem instance has
     left the mount table.
+51. An operation that the reference emulates by a sequence of steps
+    answers as its last step answers, against the state that step sees.
+    Precedent (2026-12-17, `ipc/sysv_shm.rs` `remap_file_pages`):
+    `remap_file_pages()` on a System V shared memory mapping is
+    emulated by unmapping the range and mapping the file back. The
+    unmap destroys a removed segment when it takes the last attachment,
+    and the map back then fails with `EIDRM`. Here the call asked the
+    slot's `deleted` flag, which the removal of an attached segment
+    never sets: it returned 0 for as long as the mapping lived, and LTP
+    shmctl05, which repeats the call until it fails, was killed by its
+    watchdog in every scan. LTP shmctl05 and the suite test `ipc shm
+    remap file pages` are the tests.
 
 - [ ] Reference implementation consulted (diff cites the function)?
 - [ ] A lookup of an object through a table keyed by its address:
@@ -1770,6 +1797,10 @@ Rules:
       a device, a queue): does it make every report the reference's own
       teardown path makes, named from that path's source in the same
       change, and does a test wait for each report?
+- [ ] An emulated operation: is each step of the reference's emulation
+      read from its source, does the emulation answer as its last step
+      does, and does a test drive the state in which that step changes
+      the outcome?
 - [ ] A wait that is orders of magnitude too long, with a clock and a
       timer wheel that answer: is the size the wait was armed with
       read back against the request, and is the field that sized it

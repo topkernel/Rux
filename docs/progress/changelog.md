@@ -4,6 +4,32 @@ This document records important changes and fixes to the Rux kernel.
 
 ## [Unreleased]
 
+### 2026-12-17: remap_file_pages kept a removed shared memory segment alive, and the ext4 instance registry stopped at eight filesystems
+
+Two commits, `7caa125db` and `fc60e236d`. Report:
+`docs/test/2026-12-17-remap-file-pages-instance-registry.md`.
+
+- `remap_file_pages()` on a System V shared memory mapping answered 0
+  for as long as the mapping lived, after the segment was removed. The
+  reference emulates the call by unmapping the range and mapping the
+  file back; the unmap destroys a removed segment when it takes its
+  last attachment, and the call fails with `EIDRM`. Here the call asked
+  the slot's `deleted` flag, which the removal of an attached segment
+  does not set. LTP shmctl05 repeats the call until it fails and was
+  killed by its watchdog at 30 s in every scan; it passes now
+  (`ipc/sysv_shm.rs` `remap_file_pages`).
+- The registry of live ext4 instances had eight rows, and every freshly
+  formatted loop image that is mounted takes one. One run of the LTP
+  list printed "instance registry full" in eleven of its eighteen
+  chunks, up to 32 times, and every later filesystem was refused by the
+  `sync(2)` resolvers. No loss was reproduced from the refusal; the
+  table is a locked vector now and the warning is gone
+  (`fs/ext4/mod.rs`).
+- The full LTP list: 1129 passed, 181 failed, 26 killed by a signal, 3
+  scan timeouts, 449 not configured, against the last accepted run's
+  1126, 184, 26, 3 and 449. Three rows are better (shmctl05, and
+  select02 and send02, which are intermittent); none is worse.
+
 ### 2026-12-17: an unmount reported nothing to inotify, and an unaligned extent buffer stopped the aarch64 unit suite
 
 Two commits, `cc45cb7ed` and `5897ea43b`. Report:

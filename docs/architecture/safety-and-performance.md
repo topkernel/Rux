@@ -6968,3 +6968,58 @@ path and add one alignment test to the extent node walk.
 aarch64; the riscv64 boot check; the unit suite on x86_64 (3308
 passed), riscv64 (3420 passed) and aarch64 (3158 passed, 3 failed, the
 tests of item 2).
+
+## remap_file_pages and instance registry round (2026-12-17): a removed
+## shared memory segment stayed reachable through its mapping, and the
+## ext4 instance registry stopped at eight filesystems (ltp-hangs lane)
+
+Evidence: LTP on x86_64 with KVM, the test alone before and after; the
+full LTP list on the scan kernel of the fixed tree against the last
+accepted run; a guest probe for the registry; the gate.
+
+1. **`remap_file_pages()` on the last attachment of a removed shared
+   memory segment fails with `EIDRM`** (`7caa125db`), as the reference's
+   unmap-and-map-back emulation does. LTP shmctl05 alone, before: killed
+   by its watchdog at 30 s, in every scan; after: 1 passed, 2 of 2
+   alone. The suite test `ipc shm remap file pages` drives the table
+   through the four cases.
+2. **The registry of live ext4 instances grows with the number of
+   instances** (`fc60e236d`). It had eight rows; one run of the LTP list
+   printed "instance registry full" in eleven of its eighteen chunks, up
+   to 32 times. The probe that mounts ten fresh loop devices in one boot:
+   4 warnings on main, 0 here. No loss was reproduced from the refusal
+   the warning announced (8 MB on the ninth instance, by write and by a
+   shared mapping, synced, unmounted, read from the device back: 0 bad
+   blocks on both kernels). The suite test `ext4 instance registry`
+   resolves the ninth instance.
+3. **The full LTP list**: 1129 passed, 181 failed, 26 killed by a
+   signal, 3 scan timeouts, 449 not configured, 3 not executed, 4
+   warnings, against the last accepted run's 1126, 184, 26, 3, 449, 3
+   and 4. Three rows are better (shmctl05; select02 and send02, which
+   failed in the last scan and are intermittent); none is worse.
+
+**What did not change.** The loop instances are never freed: each
+freshly formatted loop image that is mounted leaves its filesystem
+object behind for the life of the boot, as before. The partition of one
+run by the first warning of each chunk shows the refusal was not what
+failed the tests after it (16.4 percent of the rows before the warning
+fail, 16.1 percent after).
+
+**Performance.** Tier 1 on the release image, host without another
+virtual machine: 26 of 26 rows in band, `syscalls_per_s` 7761; null
+call 68 ns, `clock_gettime` 82 ns, read 386 ns, write 66 ns,
+`nanosleep` of 1 ms p99 1.095 ms, tick 100 per second on both CPUs,
+census 8 and 0. Tier 2: two pairs of boards, this kernel against main
+of the time. In the first pair every row is within 20 percent except
+`p6_unlink` (10.26 against 12.33 us, +20.2 percent); in the second pair,
+taken with main first, that row is 13.73 against 10.49 us, so it did not
+repeat. The second pair's only row past 20 percent is `p5e_child_spin`,
+which ran the other way in the first pair (1.75 against 0.35 us): the
+pipe and socket rows depend on which CPU the two tasks land on. The
+registry lookups are on the `sync(2)` paths only; the remap change is
+in a call no hot path makes.
+
+**The gate.** Builds of x86_64 (debug and release), riscv64 and
+aarch64; the riscv64 boot check; the unit suite on x86_64 (3348 passed),
+riscv64 (3460 passed) and aarch64 (3198 passed, 3 failed: the three
+`kprobe` argument capture tests of the round before).
