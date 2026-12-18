@@ -5243,32 +5243,27 @@ fn refresh_cached_vfs_inode(
     ext4_inode: &super::inode::Ext4Inode,
 ) {
     let fresh_size = ext4_inode.get_size();
-    // Delayed-allocation size guard (perf-gaps 2026-11): buffered writes
-    // publish the cached size AHEAD of the disk inode — the dirty
-    // page-cache frames carry the bytes, writeback catches the disk up.
-    // This refresh carries the DISK-FRESH size, which can lag: overwriting
-    // with it while dirty frames still live beyond it would (a) hide the
-    // dirty tail from every reader (reads/stats clamp at the cached size)
-    // and, worse, (b) DROP it at the next flush — ext4_flush_dirty_inode
-    // clamps each page by inode.get_size() and treats past-clamp pages as
-    // truncate discards. Hold the current cached size until writeback
-    // catches up (the final flushed page refreshes with the exact value);
-    // the probe only runs when the fresh size SHRINKS, so the common
-    // write-through path (fresh >= cached) pays nothing.
-    // Truncate is unaffected: setattr writes the cache through
-    // refresh_inode_cache + the explicit ATTR_SIZE store and then
-    // invalidates the whole page-cache entry — the dirty frames are gone,
-    // so this guard sees nothing to hold.
-    let size = if fresh_size < vi.get_size()
-        && vi.private_data.is_some_and(|p| {
-            crate::fs::page_cache::get_page_cache()
-                .dirty_extent_hint(p as u64, vi.ino as u64)
-                .is_some_and(|e| e > fresh_size)
-        }) {
-        vi.get_size()
-    } else {
-        fresh_size
-    };
+    // A write never lowers the published size (2026-12-19). The disk
+    // inode's size lags the cached one by design: a buffered write
+    // publishes the cached size first and the dirty page-cache frames
+    // carry the bytes until write-back moves the disk size up. So the
+    // cached size stays when the disk-fresh one is smaller; only a
+    // truncate makes it smaller, and a truncate does not come through
+    // here (setattr writes the cache through refresh_inode_cache and the
+    // explicit ATTR_SIZE store). The reference keeps the one in-memory
+    // i_size, which its write paths only ever raise.
+    //
+    // Until this change the cached size was held only while a DIRTY frame
+    // lay beyond the disk size. A write-through that ran while no dirty
+    // frame lay beyond the disk size (ftlike with ftl_press=900 and 940:
+    // memory exhaustion flushes and evicts every page as soon as it is
+    // written) read the disk-fresh inode, and the tail here stored its
+    // size: fstat then reported less than the file's end ("after writing
+    // chunk 64 the size is 1017856, the end of the file is 0xf9000",
+    // 0xf8800 against 0xf9000). The failure is gone from the same runs
+    // with the maximum below. The write-through paths that find fresh >=
+    // cached (all of them, outside memory exhaustion) are unchanged.
+    let size = core::cmp::max(fresh_size, vi.get_size());
     // The root copied below is what every lock-free walker reads: the
     // copy is one tree-changing section (extent::TREE_STATE). The
     // section starts here, after the page-cache probe above: it holds
@@ -5286,8 +5281,21 @@ fn refresh_cached_vfs_inode(
         cached.mtime = ext4_inode.mtime;
         cached.ctime = ext4_inode.ctime;
     }
-    // Update cached VFS inode size
-    vi.size.store(size, core::sync::atomic::Ordering::Relaxed);
+    // The reservation watermark is moved the way the buffered path moves
+    // it: up only. A store of a lower value would hand the range another
+    // writer has just reserved to the next appending write.
+    let mut cur = vi.size.load(core::sync::atomic::Ordering::Acquire);
+    while size > cur {
+        match vi.size.compare_exchange(
+            cur,
+            size,
+            core::sync::atomic::Ordering::AcqRel,
+            core::sync::atomic::Ordering::Acquire,
+        ) {
+            Ok(_) => break,
+            Err(c) => cur = c,
+        }
+    }
 }
 
 /// `inode` is the caller's VFS inode when it has one (the fd paths). A
