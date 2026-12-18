@@ -546,8 +546,17 @@ impl SignalStruct {
         actions[Signal::SIGKILL as usize - 1] = SigAction::new();  // SIGKILL: default kill
         actions[Signal::SIGSTOP as usize - 1] = SigAction::new();  // SIGSTOP: default stop
 
-        // SIGCHLD default ignore
-        actions[Signal::SIGCHLD as usize - 1] = SigAction::ignore();
+        // SIGCHLD's default disposition is SIG_DFL, as for every other
+        // signal (the reference's flush_signal_handlers). The signal's
+        // default *action* is to do nothing, and that is decided where the
+        // action is looked at: a SIG_DFL SIGCHLD is discarded at the send
+        // (default-ignore set) and again in handle_default_signal. The
+        // entry used to be SIG_IGN, which made the two dispositions the
+        // same for every task: sigaction() reported SIG_IGN for a fresh
+        // process, /proc/<pid>/status listed SIGCHLD under SigIgn, and
+        // exit_notify read every parent as one that waits for nothing and
+        // released its children at their exit, so every wait answered
+        // ECHILD (2026-12-18).
 
         Self {
             action: RwSpinlock::new(actions),

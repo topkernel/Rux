@@ -67,7 +67,9 @@ pub fn test_signal() {
     let sigterm_action = sig_struct.get_action(Signal::SIGTERM as i32).unwrap();
     if sigkill_action.action() == SigActionKind::Default
         && sigstop_action.action() == SigActionKind::Default
-        && sigchld_action.action() == SigActionKind::Ignore
+        // SIGCHLD's disposition is SIG_DFL like every other signal; its
+        // default action (nothing) is not a disposition.
+        && sigchld_action.action() == SigActionKind::Default
         && sigterm_action.action() == SigActionKind::Default {
         test_pass("SignalStruct defaults");
     } else {
