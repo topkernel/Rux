@@ -724,11 +724,12 @@ impl MmStruct {
         super::mmu_init::pt_pending_drain();
 
         // Per-piece cursor loop (89th session, the mallocng-corruption
-        // root fix): each iteration removes at most MUNMAP_CHUNK_BYTES of
-        // ONE VMA and zaps that piece's PTEs INSIDE the SAME vma_write()
-        // guard as its surgery, then drops the guard, cond_resched()s, and
-        // advances an explicit CURSOR — the search for the next piece
-        // starts at the cursor, never back at addr_us.
+        // root fix): each iteration removes one piece of ONE VMA
+        // (next_piece_end: 256 pages where page-table state is, more
+        // where there is none) and zaps that piece's PTEs INSIDE the
+        // SAME vma_write() guard as its surgery, then drops the guard,
+        // cond_resched()s, and advances an explicit CURSOR — the search
+        // for the next piece starts at the cursor, never back at addr_us.
         //
         // Both prior shapes had a data-destroying same-mm race:
         // - Face A (per-chunk re-derive from addr_us): between chunk
@@ -760,8 +761,10 @@ impl MmStruct {
         // Per-piece surgery+zap keeps BOTH faces closed at every guard
         // drop (a racing mmap may only ever land in a FULLY-CONSISTENT
         // hole: VMA gone ⇒ PTEs gone) while the vma_write hold stays
-        // bounded at one 256KB piece's zap — the convoy bound that
-        // motivated the chunking (the 100s-class brk convoy). unmap_pages
+        // bounded at one piece's zap — the convoy bound that motivated
+        // the chunking (the 100s-class brk convoy). A piece is 256 pages
+        // of page-table state; a longer one carries none, and its zap
+        // steps over it by whole page-table slots (unmap_pages). unmap_pages
         // takes no VMA lock (PTE lock only, nested one-way, INV-LOCK-7
         // order vma → pte), so the hold is safe.
         //
@@ -772,8 +775,6 @@ impl MmStruct {
         // the tail fell back to fd-number resolution and produced ZERO
         // pages once the mapping fd was closed (the reference's vm_file
         // follows the VMA, not the address).
-        const MUNMAP_CHUNK_BYTES: usize = 256 * PAGE_SIZE_USIZE;
-
         // Whole-range fast path — see the block after the mp declarations
         // (mp/mp_t0 must exist before the fast path can record timings).
 
@@ -892,7 +893,7 @@ impl MmStruct {
 
             let seg_start = vs.max(cur);
             let seg_end = ve.min(end_addr);
-            let chunk_end = seg_start + MUNMAP_CHUNK_BYTES.min(seg_end - seg_start);
+            let chunk_end = self.next_piece_end(seg_start, seg_end);
 
             if mp {
                 crate::debug::mmprof::bump(
@@ -949,6 +950,41 @@ impl MmStruct {
         Ok(())
     }
 
+    /// The end of the next piece of the piecewise teardown of
+    /// [seg_start, seg_end) (munmap, the teardown of MAP_FIXED and of
+    /// mremap's move): 256 pages while page-table state is where the
+    /// piece starts, and from the first stretch that carries none of it
+    /// up to where the state resumes or the segment ends.
+    ///
+    /// A piece's fixed cost (the writer-lock cycle, the VMA tree's
+    /// remove and re-add, the pin re-key, the reschedule point) was
+    /// paid per 256 pages of the range as soon as ANY page of the range
+    /// had page-table state: the C library's allocator maps a block of
+    /// the size it is asked for and unmaps it on free, so LTP
+    /// mallocstress, which frees blocks of up to terabytes whose first
+    /// word alone was written, paid it per megabyte of each. The
+    /// munmap of 1.2 TB took 324 ms and of 62 TB 16 s (the reference
+    /// reads its page tables: the cost is the state's, not the range's).
+    ///
+    /// The scan is a COST DECISION, as the whole-range fast path's is:
+    /// the piece's zap (unmap_pages) runs inside the same vma_write
+    /// guard as its surgery, so a page a same-mm thread faults into the
+    /// stretch after the scan is cleared by that zap like any other.
+    /// The scan reads each leaf entry of the range at most once over
+    /// the whole teardown: it stops at the first state, which is where
+    /// the next piece ends.
+    pub(crate) fn next_piece_end(&self, seg_start: usize, seg_end: usize) -> usize {
+        const MUNMAP_CHUNK_BYTES: usize = 256 * PAGE_SIZE_USIZE;
+        let chunk_end = seg_start + MUNMAP_CHUNK_BYTES.min(seg_end - seg_start);
+        if chunk_end >= seg_end {
+            return seg_end;
+        }
+        match self.pte_state_at(chunk_end, seg_end - chunk_end, false) {
+            Some(state_at) => state_at.max(chunk_end),
+            None => seg_end,
+        }
+    }
+
     /// Remove every mapping that covers [start, end): munmap's piece
     /// loop with the writer lock the CALLER holds kept to the end (no
     /// guard drop and no reschedule between the pieces). A thread of
@@ -965,7 +1001,6 @@ impl MmStruct {
         start: usize,
         end: usize,
     ) -> Result<(), MapError> {
-        const MUNMAP_CHUNK_BYTES: usize = 256 * PAGE_SIZE_USIZE;
         let mut cur = start;
         while cur < end {
             let hit = vma_mgr
@@ -981,7 +1016,7 @@ impl MmStruct {
             let ve = vma.end().as_usize();
             let seg_start = vs.max(cur);
             let seg_end = ve.min(end);
-            let chunk_end = seg_start + MUNMAP_CHUNK_BYTES.min(seg_end - seg_start);
+            let chunk_end = self.next_piece_end(seg_start, seg_end);
             let v_snapshot = *vma;
             self.remove_vma_piece(&mut *vma_mgr, &v_snapshot, seg_start, chunk_end);
             self.unmap_pages(
@@ -1137,9 +1172,18 @@ impl MmStruct {
         }
     }
 
-    /// True when every leaf PTE in [start, start+size) is raw-zero AND no
-    /// upper-level leaf covers any block — i.e. the range carries no
-    /// page-table state at all (never faulted, or already zapped).
+    /// True when the scan below finds no page-table state in
+    /// [start, start+size) (never faulted, or already zapped).
+    pub(crate) fn range_is_pte_empty(&self, start: usize, size: usize, unlink_emptied: bool) -> bool {
+        self.pte_state_at(start, size, unlink_emptied).is_none()
+    }
+
+    /// Where the page-table state of [start, start+size) begins: `None`
+    /// when every leaf PTE of it is raw-zero AND no upper-level leaf
+    /// covers any block — the range carries no page-table state at all
+    /// (never faulted, or already zapped) — else `Some(address)`, the
+    /// first block (the leaf itself when it is a non-zero PTE) that
+    /// carries some.
     ///
     /// Read-only, lock-free (the caller's munmap fast path re-zaps under
     /// the surgery guard, so a racing CLONE_VM fault that installs a PTE
@@ -1149,6 +1193,10 @@ impl MmStruct {
     /// once per 1 GB PUD region — sequential ranges pay ~1 leaf read per
     /// 2 MB instead of three upper reads per block (gb-opt lane: the
     /// per-block walk made the scan ~5 µs of a 10.8 µs 64 MB munmap).
+    /// An absent first-level entry covers its whole 512 GB slot: the
+    /// scan steps over the slot, as the reference's unmap_page_range
+    /// does (pgd_addr_end), so a range that was never touched costs one
+    /// read per 512 GB.
     ///
     /// (fork-frag lane) `unlink_emptied`: with it set (the munmap fast
     /// path — the arena-teardown shape), a linked leaf table whose FULL
@@ -1159,7 +1207,7 @@ impl MmStruct {
     /// caller holds this mm's PTE section for the whole scan (see the
     /// fast-path comment), so the unlink cannot race a same-mm fault;
     /// cross-walker safety is pt_free_emptied_table's protocol.
-    pub(crate) fn range_is_pte_empty(&self, start: usize, size: usize, unlink_emptied: bool) -> bool {
+    pub(crate) fn pte_state_at(&self, start: usize, size: usize, unlink_emptied: bool) -> Option<usize> {
         let mut addr = start;
         let end = addr.saturating_add(size);
 
@@ -1171,11 +1219,11 @@ impl MmStruct {
                 && !crate::mm::phys_valid(root_pa as usize)
             {
                 // Garbage root: treat as empty (unmap_pages bails Ok too).
-                return true;
+                return None;
             }
         }
         let Some(root_table) = PtTable::from_phys(self.pgd << PAGE_SHIFT) else {
-            return true;
+            return None;
         };
 
         // Upper-chain state, re-resolved on 1 GB crossings.
@@ -1191,12 +1239,14 @@ impl MmStruct {
                 let a = VirtAddr::new(addr as u64);
                 let pte4 = root_table.get(a.pgd_index() as usize);
                 if !pte4.is_valid() {
+                    // Nothing hangs below an absent first-level entry:
+                    // the rest of its 512 GB slot is one step.
                     pud_empty = true;
-                    addr = pud_end.min(end);
+                    addr = end.min((addr & !(PGDIR_SIZE as usize - 1)) + PGDIR_SIZE as usize);
                     continue;
                 }
                 if pte4.is_leaf() {
-                    return false; // 1GB leaf covers the region
+                    return Some(addr); // 1GB leaf covers the region
                 }
                 {
                     let pa = pte4.phys_addr();
@@ -1221,7 +1271,7 @@ impl MmStruct {
                     continue;
                 }
                 if pte3.is_leaf() {
-                    return false; // 2MB-or-1GB leaf covers the region
+                    return Some(addr); // 2MB-or-1GB leaf covers the region
                 }
                 {
                     let pa = pte3.phys_addr();
@@ -1255,7 +1305,7 @@ impl MmStruct {
                 continue;
             }
             if pte2.is_leaf() {
-                return false; // 2MB leaf covers the block
+                return Some(addr); // 2MB leaf covers the block
             }
             {
                 let pa = pte2.phys_addr();
@@ -1279,7 +1329,7 @@ impl MmStruct {
             while va < block_end {
                 let idx = (((va as u64) >> PAGE_SHIFT) & 0x1ff) as usize;
                 if table1.get_raw(idx) != 0 {
-                    return false;
+                    return Some(va);
                 }
                 va += PAGE_SIZE_USIZE;
             }
@@ -1303,7 +1353,7 @@ impl MmStruct {
             }
             addr = block_end;
         }
-        true
+        None
     }
 
 
@@ -3436,10 +3486,21 @@ impl MmStruct {
                         let pmd_base = addr & !(PMD_SIZE as usize - 1);
                         let pmd_end = pmd_base + PMD_SIZE as usize;
                         let block_end = end.min(pmd_end);
+                        // Where the walk goes on when the entry of the
+                        // first or the second level is absent or
+                        // unusable: the end of that level's slot, as the
+                        // reference's unmap_page_range nests
+                        // pgd_addr_end/pud_addr_end/pmd_addr_end. Nothing
+                        // hangs below such an entry, so the rest of its
+                        // slot is one step, and a range that was never
+                        // touched costs what its present tables cost
+                        // (instead of three reads per 2 MB of it).
+                        let pgd_end = end.min((addr & !(PGDIR_SIZE as usize - 1)) + PGDIR_SIZE as usize);
+                        let pud_end = end.min((addr & !(PUD_SIZE as usize - 1)) + PUD_SIZE as usize);
 
                         let pte4 = root_table.get(a.pgd_index() as usize);
                         if !pte4.is_valid() {
-                            addr = pmd_end;
+                            addr = pgd_end;
                             continue;
                         }
                         if pte4.is_leaf() {
@@ -3457,18 +3518,18 @@ impl MmStruct {
                             {
                                 // Stale intermediate (freed/recycled table): the old
                                 // walk bailed None and the read_pte_raw tail did
-                                // nothing for a non-swap raw — skip the block.
-                                addr = pmd_end;
+                                // nothing for a non-swap raw — skip the slot.
+                                addr = pgd_end;
                                 continue;
                             }
                         }
                         let Some(table3) = PtTable::from_phys(pte4.phys_addr()) else {
-                            addr = pmd_end;
+                            addr = pgd_end;
                             continue;
                         };
                         let pte3 = table3.get(a.pud_index() as usize);
                         if !pte3.is_valid() {
-                            addr = pmd_end;
+                            addr = pud_end;
                             continue;
                         }
                         if pte3.is_leaf() {
@@ -3489,12 +3550,12 @@ impl MmStruct {
                                 && pa != 0
                                 && !crate::mm::phys_valid(pa as usize)
                             {
-                                addr = pmd_end;
+                                addr = pud_end;
                                 continue;
                             }
                         }
                         let Some(table2) = PtTable::from_phys(pte3.phys_addr()) else {
-                            addr = pmd_end;
+                            addr = pud_end;
                             continue;
                         };
                         let pte2 = table2.get(a.pmd_index() as usize);
