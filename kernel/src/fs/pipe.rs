@@ -1542,21 +1542,18 @@ impl Pipe {
         (b.capacity(), b.available_read())
     }
 
-    /// Resize (F_SETPIPE_SZ) with Linux's error contract
+    /// Resize (F_SETPIPE_SZ) with the reference's error contract
     /// (fs/pipe.c pipe_set_size):
-    ///   - arg > 1<<31  → EINVAL
-    ///   - arg == 0     → EINVAL (round_pipe_size(0) == 0 → no slots)
+    ///   - a size round_pipe_size grants nothing (above 1<<31) → EINVAL
     ///   - growing past /proc/sys/fs/pipe-max-size without
     ///     CAP_SYS_RESOURCE → EPERM
     ///   - shrinking below the bytes already buffered → EBUSY
-    /// Returns the granted capacity (page-rounded).
+    /// Returns the granted capacity.
     pub fn resize_checked(&self, requested: usize) -> Result<usize, i32> {
-        const PAGE: usize = 4096;
-        const MAX_SIZE: usize = 1 << 31;
-        if requested == 0 || requested > MAX_SIZE {
+        let new_cap = round_pipe_size(requested);
+        if new_cap == 0 {
             return Err(-(crate::errno::constants::EINVAL as i32));
         }
-        let new_cap = requested.div_ceil(PAGE) * PAGE;
         let max_pipe_size =
             crate::fs::procfs::sysctl::PIPE_MAX_SIZE.load(core::sync::atomic::Ordering::Relaxed)
                 as usize;
@@ -1573,6 +1570,23 @@ impl Pipe {
         self.buffer.lock().resize(new_cap);
         Ok(new_cap)
     }
+}
+
+/// The capacity a request to F_SETPIPE_SZ grants, in bytes (the
+/// reference's round_pipe_size): 0 for a size that grants nothing;
+/// a request below one page gets one page, the minimum POSIX requires
+/// (LTP pipe2_04 asks for 0 and reads the page size back); the rest is
+/// rounded up to a power of two.
+pub(crate) fn round_pipe_size(size: usize) -> usize {
+    const PAGE: usize = 4096;
+    const MAX_SIZE: usize = 1 << 31;
+    if size > MAX_SIZE {
+        return 0;
+    }
+    if size < PAGE {
+        return PAGE;
+    }
+    size.next_power_of_two()
 }
 
 /// F_GETPIPE_SZ entry for the fcntl layer: identity-checks the File

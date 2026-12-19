@@ -449,6 +449,8 @@ pub mod link;
 #[cfg(feature = "unit-test")]
 pub mod pipe2;
 #[cfg(feature = "unit-test")]
+pub mod pipe_size;
+#[cfg(feature = "unit-test")]
 pub mod io_uring_abi;
 #[cfg(feature = "unit-test")]
 pub mod ext4_allocator;
@@ -974,6 +976,9 @@ pub fn run_all_tests() {
 
     test_group_start("pipe2");
     pipe2::test_pipe2();
+
+    // F_SETPIPE_SZ: what a request grants (round_pipe_size).
+    pipe_size::test_pipe_size();
 
     test_group_start("io_uring abi");
     io_uring_abi::test_io_uring_abi();
