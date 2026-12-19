@@ -969,6 +969,17 @@ Rules:
     and the console emit lock taken, and two of 15 short boots of the
     Tier 1 image lost the kernel console for the rest of the boot. The
     four prints run with preemption off.
+11. The time a task is charged is one tick per timer interrupt, and a
+    quantity defined over a thread group is read from the group. A
+    dispatch that runs late carries the jiffies it missed; charging
+    them all to the interrupted task moves its time in steps of two
+    jiffies and more (LTP getrusage04 failed in 6 of 7 scans,
+    2026-12-19). The reference's `account_process_tick` charges
+    `TICK_NSEC` per interrupt and its `thread_group_cputime_adjusted`
+    sums the ring; RUSAGE_SELF, `times()` and the leader's `stat` entry
+    read the calling task alone here. `Task::thread_group_ticks` walks
+    the ring from the leader, where the members that left deposited
+    their time.
 
 Review for:
 - [ ] Any path that re-links a task, rewrites a current slot or
@@ -988,6 +999,8 @@ Review for:
       switch?
 - [ ] Any print, or other taker of a guard, in a task whose state is
       already terminal: taken with preemption off (rule 10)?
+- [ ] Any timer or accounting change: one tick per interrupt on the
+      task, and a group quantity read from the ring (rule 11)?
 
 ## 5. Syscall and ABI conformance
 
@@ -1983,6 +1996,36 @@ Rules:
     a truncate lowers it.
 - [ ] Does a refresh from the disk ever lower a cached value that is
       ahead of it (rule 55)?
+56. A flag that changes how a mapping behaves is honored or refused,
+    never accepted and left alone. Incident (2026-12-19,
+    `kernel/src/syscall/memory.rs`, `kernel/src/mm/vma.rs`):
+    MAP_GROWSDOWN was accepted and ignored, and the fault path answered
+    every growth from one bound of the main stack; a thread stack made
+    with the flag could not grow, and LTP mmap18 failed 2 of its 4
+    cases. The flag makes a mapping that grows down, and the growth
+    follows `expand_downwards`: the lowest mappable address, the
+    task's own RLIMIT_STACK, and the guard gap to the mapping below.
+- [ ] A mapping flag copied into a record: does the path that should
+      honor it read it (rule 56)?
+57. A call that can wait for data asks first whether each descriptor
+    can take part in it at all. The reference decides by the file's
+    operations before any data moves (`do_splice_from` refuses a target
+    without `splice_write`, `vfs_splice_read` a source without
+    `splice_read`). Incident (2026-12-19, `kernel/src/syscall/io.rs`):
+    a splice from a pipe into an epoll, eventfd, signalfd, pidfd or
+    io_uring descriptor read the pipe first and never returned; LTP
+    splice07 was killed by its watchdog in every scan. A file type
+    declares the two directions on its `FileOps`.
+- [ ] A call that waits for data: is every descriptor's capability
+      checked before the wait (rule 57)?
+58. A descriptor the kernel makes carries the access mode the reference
+    gives it. Incident (2026-12-19, `kernel/src/syscall/misc.rs`):
+    `timerfd_create` opened its descriptor O_RDONLY where the reference
+    opens O_RDWR with the shared flags; `fcntl(F_GETFL)` reported the
+    difference, and a splice into the descriptor answered EBADF where
+    the reference answers EINVAL.
+- [ ] A descriptor made by the kernel: its access mode compared with
+      the reference's (rule 58)?
 
 ## 6. Error handling and panic discipline
 
@@ -2103,6 +2146,20 @@ Rules:
    and the scheduler tick found threads 0.5 s and more inside that
    walk on the stock OH image (2026-12-13). With back pointers the same
    frees take 40 ms. `scripts/test/freewalk_boot.py` is the reproducer.
+10. The cost of an operation over an address range follows what the
+    page tables hold, not the length of the range. The reference's
+    walks step over an absent entry of an upper level by its whole
+    slot (`change_protection`, `unmap_page_range`). Incidents
+    (2026-12-19, `kernel/src/arch/x86_64/mm/mm_ops.rs`): mprotect read
+    four entries per 4 KiB of a range that was never touched, with
+    interrupts off, 214 ms for 1 TB; the piecewise teardown of a
+    mapping paid a writer-lock cycle, a remove and re-add in the VMA
+    tree and a reschedule point per 256 pages as soon as one page of
+    the range had page-table state, 16 s for 62 TB. The C library's
+    allocator maps a block of the requested size and unmaps it on
+    free, so LTP mallocstress did not end. Measure a walk at 1 TB of
+    untouched range before it lands: a range whose pages were never
+    touched costs microseconds there.
 
 Review for:
 - [ ] Gate tier satisfied and the domain check reported?
@@ -2113,6 +2170,9 @@ Review for:
 - [ ] Any print added on a hot path? Budget + lock context?
 - [ ] Any invariant check expressed as a print instead of an assert?
 - [ ] Cross-accel comparisons in the evidence?
+- [ ] Any walk or loop over an address range: does it step over what
+      an absent upper-level entry covers, and is a per-piece cost paid
+      per piece of state (rule 10)?
 
 ## 8. Observability
 
@@ -2242,6 +2302,38 @@ Review for:
     19).
 - [ ] A reproducer of a data defect: does its read-back go around the
       cache the defect can hide in (rule 15)?
+16. A test that hangs or crashes runs on the host kernel before the
+    kernel is read. The test binaries of the scan image are static,
+    and the same binary on the host says in seconds whether the test
+    side is the defect (2026-12-19: sigwaitinfo01, sigtimedwait01,
+    rt_sigsuspend01, rt_sigprocmask01, rt_sigaction01, recvmmsg01,
+    nfs05_make_tree and openfile hang or crash on the host too, and
+    the kernel was not touched for them; splice07 and starvation pass
+    on the host, and were kernel defects). A test that fills a file
+    system is not run there.
+- [ ] A test that hangs or crashes: run on the host kernel first
+      (rule 16)?
+17. The unit-test kernel is compiled with the unit-test feature before
+    a commit that adds a test, and a test builds a task's structures
+    through the path that makes them. Incident (2026-12-19,
+    `kernel/src/tests/thread_group_cputime.rs`): a test reached two
+    private fields of the task and failed the gate's compile after the
+    tree was final; rewritten through the public accessors it built a
+    task whose thread ring never closes (`Task::new_boxed` leaves the
+    ring's two pointers null where the real constructor points them
+    at the task itself), and the walk under test ran to its guard in
+    all three unit suites.
+- [ ] A new unit test: compiled with the unit-test feature before the
+      commit, and its tasks and rings made the way the kernel makes
+      them (rule 17)?
+18. A probe that times a system call prints each step's cost at the
+    size that matters. The munmap defect was read from one total over
+    mmap, the first store and munmap (which pointed at mprotect and
+    was wrong for this test); the munmap defect itself appeared when
+    the three were timed apart at one page written (2026-12-19,
+    `hugefault` in the probe archive).
+- [ ] A timing probe over a range: timed per step, at a size where the
+      defect shows (rule 18)?
 
 ## 10. Build, images, and runtime infrastructure
 

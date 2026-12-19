@@ -4,6 +4,44 @@ This document records important changes and fixes to the Rux kernel.
 
 ## [Unreleased]
 
+### 2026-12-19: a mapping with MAP_GROWSDOWN did not grow (LTP mmap18), a timer interrupt charged two jiffies (LTP getrusage04), splice waited on a descriptor that cannot take part (LTP splice07), and two page-table walks cost the length of the range (LTP mallocstress)
+
+Eight commits on main `ff9c61ce0`: `e3858f70b`, `eae3255a7`,
+`903c058d2`, `62a68f26b`, `2726079c3`, `abca60c99`, `edefbb9b9` and
+`4d58c702b`. Report:
+`docs/test/2026-12-19-growsdown-cputime-splice-and-page-table-walks.md`.
+
+- MAP_GROWSDOWN was accepted and ignored, and the fault path answered
+  every growth from one bound of the main stack. A mapping made with
+  the flag grows down by the rules of `expand_downwards` (the lowest
+  mappable address, the task's RLIMIT_STACK, the guard gap to the
+  mapping below), and a chosen or hinted placement keeps that gap free
+  (`syscall/memory.rs`, `mm/vma.rs`, `arch/*/mm/mm_ops.rs`). LTP mmap18
+  passes 4 of 4.
+- A timer interrupt charges the interrupted task one jiffy, whatever
+  the dispatch was worth; `/proc/stat` keeps the whole count on the
+  CPU's line. RUSAGE_SELF, `times()` and the leader's `stat` entry
+  report the thread group's time (`Task::thread_group_ticks`). LTP
+  getrusage04 passes.
+- splice refuses a descriptor that cannot take spliced input or output
+  before it reads, by the file's operations as the reference does; a
+  pipe into an epoll, eventfd, signalfd, pidfd or io_uring descriptor,
+  or an inotify descriptor into a pipe, hung forever. LTP splice07
+  passes. timerfd's descriptor is open for reading and writing, as the
+  reference opens it.
+- mprotect's walk skips what an absent upper level covers: 214 ms for
+  an untouched terabyte, 2.9 us now. The teardown of a mapping costs
+  what its page tables hold: a munmap paid a lock cycle and a VMA-tree
+  remove and re-add per 256 pages once one page of the range had
+  page-table state (16 s for 62 TB), 6.8 us now. LTP mallocstress
+  passes (`arch/x86_64/mm/mm_ops.rs`).
+- The full LTP list against main's scan of the same image and the same runner: 1147 PASS, 162 FAIL, 26 CRASH, 3 TIMEOUT, 3 EXECFAIL, 5 WARN, 449 TCONF against 1144, 166, 27, 2, 3, 4, 449; mallocstress, mmap18 and splice07 pass now, send02 passes in this scan (it fails in main's scans and passes alone). The unit suites: x86_64 3455 passed, riscv64 3556, aarch64 3294 (the three known `kprobe` argument capture tests fail).
+- Tier 1 on the release kernel: the first boot read clock_gettime at 111 ns against 85.5 ± 17.1 (25 of 26 rows in band), the rerun 83 ns with `syscalls_per_s` at 5333 against 7067 ± 1413 (the boot whose services start late), and the third boot all 26 rows in band (syscalls 8001/s, clock_gettime 79 ns, null 69 ns, read 388 ns, write 68 ns). Tier 2 beside main `ff9c61ce0`'s release kernel, one board each with equal first rows: 29 rows, none outside ±20 percent.
+- Still open: LTP starvation (a woken task waits for the incumbent's
+  slice when it last ran less than 0.7 ms ago, divergence D-14);
+  msgstress01 passes or is killed by the clock from scan to scan; the
+  two walks are changed on x86_64 only.
+
 ### 2026-12-19: a dead task's kernel stack was dropped at high fork rates (LTP fork13), and a write left of every index key of an extent tree was never found again (LTP ftest01, ftest05, ftest07 in the full list)
 
 Four commits on the round of the day before: `490332b94`,

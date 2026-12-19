@@ -7301,3 +7301,114 @@ too); LTP's full list against main's scan of the same image and the
 same runner; Tier 1 and Tier 2 of the performance gate on the release
 kernel with the board of main's release kernel beside it; thirty boots
 of the stock OH image.
+
+## Grows-down, CPU time, splice and page-table walks round (2026-12-19):
+## a mapping with MAP_GROWSDOWN did not grow, a timer interrupt charged
+## two jiffies, splice waited on a descriptor that cannot take part,
+## and two walks cost the length of an address range (ltp-cputime and
+## ltp-sched lanes)
+
+Evidence: LTP mmap18, getrusage04, splice07 and mallocstress alone and
+in the full list, before and after; the mmap, mremap, mlock, madvise,
+mincore and msync families (178 tests) and the memory families (133
+tests) on the kernels before and after; the probes `hugefault`,
+`rusage_group`, `splice_matrix` and `sigrate`; the unit suites of the
+three architectures; the gate. Report:
+`docs/test/2026-12-19-growsdown-cputime-splice-and-page-table-walks.md`.
+
+1. **A mapping flag is honored (`e3858f70b`, `eae3255a7`).** MAP_GROWSDOWN
+   was accepted and ignored, and every growth was answered from one
+   bound of the main stack. The growth follows `expand_downwards`
+   (lowest mappable address, the task's own RLIMIT_STACK, the guard gap
+   of 256 pages to the mapping below), and the free-area search and
+   the hinted placement keep that gap free, as the reference's
+   `vm_start_gap` does. LTP mmap18: 2 of 4 before, 4 of 4 now.
+2. **A charge takes the event's unit (`903c058d2`).** A timer dispatch
+   that ran late charged the interrupted task every jiffy it carried;
+   a task's time moved in steps of 20 ms and more, and LTP getrusage04
+   failed in 6 of 7 scans. One jiffy per interrupt on the task, the
+   whole count on the CPU's line of `/proc/stat`.
+3. **A group quantity is read from the group (`62a68f26b`).**
+   RUSAGE_SELF, `times()` and the leader's `stat` entry read the
+   calling task alone: `rusage_group` read 0 us of growth over 300 ms
+   of a member's run, 270 to 290 ms after the change. The ring is
+   walked from the leader, where the members that left deposited their
+   time; the fold at an exit clears the member's counters.
+4. **The capability check comes before the wait (`2726079c3`,
+   `abca60c99`).** splice read the pipe before it looked whether the
+   target could take spliced output, and never returned with an epoll,
+   eventfd, signalfd, pidfd or io_uring descriptor as the target. The
+   reference refuses by the file's operations before any data moves.
+   The matrix probe went from 190 to 286 of 289 cells equal to the host
+   kernel; LTP splice07 passes 431 cases with 0 failures. timerfd's
+   descriptor is open for reading and writing.
+5. **A walk over an address range follows the page tables
+   (`edefbb9b9`, `4d58c702b`).** mprotect read four entries per 4 KiB
+   of an untouched range with interrupts off: 214 ms per terabyte, 2.9
+   us now. The teardown of a mapping paid a writer-lock cycle and a
+   remove and re-add in the VMA tree per 256 pages once one page of
+   the range had page-table state: 324 ms for 1.2 TB and 16 s for 62
+   TB, 5.8 to 6.8 us now at every size; LTP mallocstress was killed by
+   its watchdog in every scan and passes.
+
+**Performance.** Tier 1 on the release kernel, three quiet boots: the
+first read 25 of 26 rows in band (banners 1, panics 0, TERM 6, REFUSED
+0, tick 100/s on both CPUs, syscalls 8395/s, null 63 ns, read 378 ns,
+write 68 ns, nanosleep p99 1.042 ms) and `op_clock_gettime_avg_ns` at
+111 ns against 85.5 ± 17.1; the rerun read 83 ns there, in band, and
+its own row out of band was `syscalls_per_s` at 5333 against 7067 ±
+1413, the boot whose services start late (5313 and 5411 on trees
+without this round); the third boot passed all 26 rows (syscalls
+8001/s, clock_gettime 79 ns, null 69 ns, read 388 ns, write 68 ns,
+TERM 8). Main's own gate of the day read clock_gettime at 108 ns on
+its first boot and 84 on the rerun. Tier 2, this tree's release kernel
+beside main `ff9c61ce0`'s, one board each with equal `p1_null` and
+`p1_clock` rows (0.050 and 0.060 µs): 29 rows, none outside ±20
+percent (context switch 0.160 against 0.155 µs, fork+exec 72.6 against
+72.8 µs, fork+exit 40.1 against 40.4 µs, pipe 0.301 against 0.300 µs,
+mkdir+rmdir 52.8 against 57.0 µs, unlink 21.0 against 20.7 µs,
+write+fsync 5874 against 6306 µs).
+
+**The gate.** Builds of x86_64 (debug and release), riscv64 and
+aarch64; the minimal-system boot at 2G; the riscv64 boot check; the
+unit suites of the three architectures; LTP's full list against main's
+scan of the same image and the same runner (1147 PASS, 162 FAIL, 26
+CRASH, 3 TIMEOUT, 3 EXECFAIL, 5 WARN, 449 TCONF against main's 1144,
+166, 27, 2, 3, 4, 449: mallocstress, mmap18 and splice07 FAIL to PASS,
+send02 FAIL to PASS in this scan); Tier 1 three times and Tier 2 of the
+performance gate on the release kernel with the board of main's
+release kernel beside it.
+
+Builds of x86_64 (debug and release), riscv64 and aarch64, rc 0
+each; the minimal-system boot of the debug kernel at 2G; the riscv64
+regression boot with rc 0; the unit suites and the full LTP list as
+above.
+
+The performance part of the first gate, on the tree before main moved
+and beside main `8766d5125`'s release kernel: Tier 1 with one row out
+of band (`fork_per_s` 0.05 against 0.07 ± 0.01, the row that counts one
+to four forks in its window) and Tier 2 with one row outside the band
+in its one pair (write+fsync 7943 against 6475 µs). It is superseded
+by the following.
+
+Tier 1, the release kernel of the tree that lands, three quiet boots.
+The first read 25 of the 26 rows in band (banners 1, panics 0, TERM 6,
+REFUSED 0, tick 100/s on both CPUs, syscalls 8395/s, idle 97.2 %,
+context switches 3239/s, free memory 1594 MB, null 63 ns, read 378 ns,
+write 68 ns, nanosleep of 1 ms p99 1.042 ms) and
+`op_clock_gettime_avg_ns` at 111 ns against 85.5 ± 17.1. By the
+rerun-once rule Tier 1 was taken again: clock_gettime 83 ns, in band;
+the rerun's own row out of band was `syscalls_per_s` at 5333 against
+7067 ± 1413, the boot in which the services start late (5313 and 5411
+were read on trees without this round). The third boot passed all 26
+rows (syscalls 8001/s, clock_gettime 79 ns, null 69 ns, read 388 ns,
+write 68 ns, TERM 8). Main's own gate of the day read clock_gettime at
+108 ns on its first boot and 84 on the rerun.
+
+Tier 2, pbench, this tree's release kernel beside main `ff9c61ce0`'s
+release kernel, one board each, with equal first rows (p1_null 0.050
+and p1_clock 0.060 µs on both): 29 rows, none outside ±20 percent
+(context switch 0.160 against 0.155 µs, fork+exec 72.6 against 72.8 µs,
+fork+exit 40.1 against 40.4 µs, pipe 0.301 against 0.300 µs, mkdir+rmdir
+52.8 against 57.0 µs, unlink 21.0 against 20.7 µs, write+fsync 5874
+against 6306 µs).
