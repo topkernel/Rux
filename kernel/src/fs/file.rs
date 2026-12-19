@@ -876,11 +876,14 @@ impl File {
         if self.flags().bits() & crate::fs::file::FileFlags::O_PATH != 0 {
             return -9; // EBADF
         }
-        // O_APPEND wins over the explicit offset: resolve the write
-        // position to the CURRENT end of file (the ext4 backend
-        // re-resolves u64::MAX under its own lock; the value here covers
-        // the set_pos/write/restore fallback and memfs paths).
-        let offset = if self.flags().bits() & crate::fs::file::FileFlags::O_APPEND != 0 {
+        // O_APPEND wins over the explicit offset. The ext4 backend is
+        // given u64::MAX and resolves the end of the file under its own
+        // lock, as it does for the plain write, so that two appending
+        // writers cannot pick the same offset; the other backends are
+        // given the size read here (the set_pos/write/restore fallback
+        // and the in-memory files).
+        let append = self.flags().bits() & crate::fs::file::FileFlags::O_APPEND != 0;
+        let offset = if append {
             match inode_opt.as_ref() {
                 Some(inode) => inode.size.load(core::sync::atomic::Ordering::Acquire) as u64,
                 None => offset,
@@ -902,7 +905,8 @@ impl File {
                 *ops as *const _,
                 &crate::fs::ext4::file::EXT4_FILE_OPS as *const _,
             ) {
-                let n = crate::fs::ext4::file::ext4_file_write_at_vfs(self, offset, buf, count);
+                let at = if append { u64::MAX } else { offset };
+                let n = crate::fs::ext4::file::ext4_file_write_at_vfs(self, at, buf, count);
                 if n > 0 {
                     // inotify IN_MODIFY on the pwrite(2) path (P0-4) —
                     // sqlite's journal/WAL writes all go through pwrite.

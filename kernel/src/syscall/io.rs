@@ -2151,10 +2151,16 @@ pub fn sys_pwrite64(args: SyscallArgs) -> i64 {
             // stages 64 KiB chunks (a 1 MiB buffered pwrite paid 16
             // staging allocs + 16 copies + a second copy per page in the
             // cache batch). `buf` was access_ok-validated above.
+            // An appending descriptor takes the generic way below, where
+            // the offset is the end of the file (File::write_at), as the
+            // reference resolves it (generic_write_checks, IOCB_APPEND):
+            // LTP pwrite04's second pwrite, at offset 0 on a descriptor
+            // opened with O_APPEND, extends the file.
             let pflags = file.flags.load(core::sync::atomic::Ordering::Relaxed);
             if pflags & (crate::fs::file::FileFlags::O_DIRECT
                 | crate::fs::file::FileFlags::O_SYNC
-                | crate::fs::file::FileFlags::O_DSYNC)
+                | crate::fs::file::FileFlags::O_DSYNC
+                | crate::fs::file::FileFlags::O_APPEND)
                 == 0
                 && file
                     .get_ops()
@@ -2188,7 +2194,8 @@ pub fn sys_pwrite64(args: SyscallArgs) -> i64 {
                 let pflags = file.flags.load(core::sync::atomic::Ordering::Relaxed);
                 if pflags & crate::fs::file::FileFlags::O_DIRECT != 0
                     && pflags & (crate::fs::file::FileFlags::O_SYNC
-                        | crate::fs::file::FileFlags::O_DSYNC)
+                        | crate::fs::file::FileFlags::O_DSYNC
+                        | crate::fs::file::FileFlags::O_APPEND)
                         == 0
                     && pflags & crate::fs::file::FileFlags::O_ACCMODE
                         != crate::fs::file::FileFlags::O_RDONLY

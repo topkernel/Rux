@@ -517,6 +517,10 @@ pub mod tmpfs_mknod;
 #[cfg(feature = "unit-test")]
 pub mod open_nofollow;
 
+// ===== pwrite(2) on a descriptor opened with O_APPEND =====
+#[cfg(feature = "unit-test")]
+pub mod pwrite_append;
+
 // ===== devfs (devtmpfs) regular files: append mode and in-place writes =====
 #[cfg(feature = "unit-test")]
 pub mod devfs_append;
@@ -674,6 +678,9 @@ pub fn run_all_tests() {
 
     // open on a symbolic link: O_DIRECTORY | O_NOFOLLOW does not follow it.
     open_nofollow::test_open_nofollow();
+
+    // pwrite on an appending descriptor: the end of the file is where it goes.
+    pwrite_append::test_pwrite_append();
 
     // devfs regular files: O_APPEND lands at the end, an in-place write
     // keeps the size.
