@@ -4699,8 +4699,10 @@ fn sys_timerfd_create_inner(args: SyscallArgs) -> i64 {
     let tfd = alloc::boxed::Box::new(TimerFd::new(clockid));
     let tfd_ptr = alloc::boxed::Box::into_raw(tfd) as *mut u8;
 
-    // Build file flags
-    let mut file_flags = crate::fs::file::FileFlags::O_RDONLY;
+    // Build file flags: the descriptor is open for reading and
+    // writing, as the reference opens it (timerfd_create passes
+    // O_RDWR | (flags & TFD_SHARED_FCNTL_FLAGS) to anon_inode_getfd).
+    let mut file_flags = crate::fs::file::FileFlags::O_RDWR;
     if flags & TFD_NONBLOCK != 0 {
         file_flags |= crate::fs::file::FileFlags::O_NONBLOCK;
     }
