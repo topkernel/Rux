@@ -6997,7 +6997,17 @@ pub fn file_link(oldpath: &str, newpath: &str) -> Result<(), i32> {
 /// # Returns
 /// Returns file descriptor on success, error code on failure
 pub fn file_opendir(pathname: &str, flags: u32) -> Result<usize, i32> {
-    let vpath = path_lookup(pathname, 0)?;
+    // O_NOFOLLOW: the last component is not followed, as in file_open.
+    // A link to a directory is then a link, and not a directory: the
+    // answer is ENOTDIR (the reference's do_open with LOOKUP_DIRECTORY),
+    // where open() without O_DIRECTORY answers ELOOP. The removal of a
+    // directory tree tells a directory from a link to one with this call.
+    let lookup_flags = if flags & FileFlags::O_NOFOLLOW != 0 {
+        LOOKUP_NOFOLLOW
+    } else {
+        0
+    };
+    let vpath = path_lookup(pathname, lookup_flags)?;
     let inode = vpath.inode.as_ref()
         .ok_or(errno::Errno::NoSuchFileOrDirectory.as_neg_i32())?;
 

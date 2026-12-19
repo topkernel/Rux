@@ -511,6 +511,10 @@ pub mod initrd;
 #[cfg(feature = "unit-test")]
 pub mod tmpfs_mknod;
 
+// ===== open(2) flags on a symbolic link (O_DIRECTORY | O_NOFOLLOW) =====
+#[cfg(feature = "unit-test")]
+pub mod open_nofollow;
+
 // ===== devfs (devtmpfs) regular files: append mode and in-place writes =====
 #[cfg(feature = "unit-test")]
 pub mod devfs_append;
@@ -665,6 +669,9 @@ pub fn run_all_tests() {
 
     test_group_start("tmpfs-mknod");
     tmpfs_mknod::test_tmpfs_mknod();
+
+    // open on a symbolic link: O_DIRECTORY | O_NOFOLLOW does not follow it.
+    open_nofollow::test_open_nofollow();
 
     // devfs regular files: O_APPEND lands at the end, an in-place write
     // keeps the size.
