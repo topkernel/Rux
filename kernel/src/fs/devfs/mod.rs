@@ -769,6 +769,28 @@ fn devtmpfs_populate() {
         )),
     );
 
+    // HDF io-service devices: /dev/hdf/hdf_kevent and
+    // /dev/hdf/hdf_usb_pnp_notify_service, the two services the product's
+    // device list declares for the kernel. The reference's devices of the
+    // "hdf" class get their nodes under /dev/hdf (the class's devnode
+    // callback); the device manager and every device host bind the first,
+    // usb_host binds the second (drivers/hdf_service.rs).
+    {
+        use crate::drivers::hdf_service::{DEV_HDF_KEVENT, DEV_HDF_USB_PNP_NOTIFY, HDF_OPS};
+        let hdf_dir = Arc::new(DevfsEntry::new_dir("hdf"));
+        for (name, devno) in [
+            ("hdf_kevent", DEV_HDF_KEVENT),
+            ("hdf_usb_pnp_notify_service", DEV_HDF_USB_PNP_NOTIFY),
+        ] {
+            let _ = registry::register_char_device(devno, &HDF_OPS);
+            hdf_dir.children.lock_irqsave().insert(
+                String::from(name),
+                Arc::new(DevfsEntry::new_char_device_with_mode(name, devno, 0o020000 | 0o660)),
+            );
+        }
+        children.insert(String::from("hdf"), hdf_dir);
+    }
+
     for (name, devno, mode) in char_nodes.iter() {
         children.insert(
             String::from(*name),

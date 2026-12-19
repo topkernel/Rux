@@ -1492,6 +1492,11 @@ pub fn sys_ioctl(args: SyscallArgs) -> i64 {
             if let Some(ret) = crate::ipc::access_token::access_token_file_ioctl(&file, request, arg) {
                 return ret;
             }
+            // HDF io-service ioctls (/dev/hdf/*): dispatch on the File's
+            // ops identity, same pattern as binder.
+            if let Some(ret) = crate::drivers::hdf_service::hdf_file_ioctl(&file, request, arg) {
+                return ret;
+            }
         }
     }
 

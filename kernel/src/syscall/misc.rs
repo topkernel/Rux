@@ -1088,6 +1088,15 @@ fn poll_wait_impls(file: &crate::fs::File) -> Option<(PollWaitRegFn, PollWaitUnr
     if is(&super::EVENTFD_OPS) {
         return Some((eventfd_poll_wait, eventfd_poll_unwait));
     }
+    // HDF io-service devices (/dev/hdf/*): the listener thread of the
+    // userspace polls the node forever; LISTEN_EVENT_WAKEUP, STOP and
+    // EXIT wake it from the file's own wait queue.
+    if is(&crate::drivers::hdf_service::HDF_OPS) {
+        return Some((
+            crate::drivers::hdf_service::hdf_poll_wait,
+            crate::drivers::hdf_service::hdf_poll_unwait,
+        ));
+    }
     // pidfds (pidfd_open files and /proc/<pid> dir fds): exit readiness
     // wakes through the global pidfd queue (do_exit notifies).
     if is(&crate::fs::pidfd::PIDFD_OPS)

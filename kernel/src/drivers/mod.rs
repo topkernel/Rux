@@ -31,6 +31,7 @@ pub mod ashmem;
 pub mod access_tokenid;
 pub mod watchdog;
 pub mod drm;
+pub mod hdf_service;
 
 // Re-export VirtIO probe module for backward compatibility
 pub use virtio::probe;
