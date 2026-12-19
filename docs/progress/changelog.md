@@ -4,6 +4,61 @@ This document records important changes and fixes to the Rux kernel.
 
 ## [Unreleased]
 
+### 2026-12-19: usb_host of the stock OH image segfaulted in every boot; the kernel had no HDF io-service devices
+
+Five commits on main `1d8a39512`: `3e4696e38`, `88335b1a4`, `186f5cdef`,
+`e316419d5` and `8a71f737e`. Report: `docs/test/2026-12-19-hdf-io-service-devices.md`.
+
+- The USB PnP manager of usb_host binds the kernel service
+  `hdf_usb_pnp_notify_service` before it makes its listener list. The
+  node did not exist, the bind returned NULL, and the next listener
+  registration faulted on a list head that was still zero: usb_host
+  segfaulted four times between 1.8 s and 2.0 s of every boot and was
+  not running afterwards; a restart by hand crashed within 30 ms. The
+  kernel now has the two io-service devices the product declares for
+  it, `/dev/hdf/hdf_kevent` and
+  `/dev/hdf/hdf_usb_pnp_notify_service`, in the reference's shape
+  (`kernel/src/drivers/hdf_service.rs`): the six ioctls, the reply
+  layout, the listener state and poll on the file's own wait queue.
+  With them the kernel's log of a boot has no segfault line and
+  usb_host stays up with its five threads, the two listener threads
+  asleep in poll.
+- The `hdfsvc` probe joins the archive: 32 checks of the nodes, the
+  service calls and the listener protocol. On the kernel before, the
+  first check fails with ENOENT.
+- A comment of `kernel/src/fs/sysfs.rs` had named a missing
+  `/sys/bus/usb/devices` as the cause of the same fault; it is
+  corrected.
+- Gate. The commits were first gated on the main of the morning
+  (`ff9c61ce0`) and again on the rebased tree `8a71f737e`, on main
+  `1d8a39512`:
+  - Unit suites: x86_64 3479 passed; riscv64 3580 passed; aarch64
+    3318 passed and the 3 `kprobe` argument capture tests that fail on
+    main as well (each count is main's plus the new group's 24 checks).
+  - The full LTP list: 1144 PASS, 163 FAIL, 26 CRASH, 3 TIMEOUT,
+    3 EXECFAIL, 5 WARN, 2 POISON, 449 TCONF against main's 1147, 162,
+    26, 3, 3, 5, 0, 449. send02 fails one subtest, as it did on the
+    previous main in the morning. ftest02 and ftest05 each stopped the
+    scan once for 240 s and were parked. Run alone on fresh boots
+    the two sequences passed 11 times of 11 each on this tree; on
+    main's kernel the first stopped once in 11 (ftest01 in flight).
+    The cause is not known and is on main as well.
+  - Tier 1: 23 of the 26 rows in band on the first boot and 24 on the
+    isolated rerun. The row out of band on every boot,
+    `op_clock_gettime_avg_ns`, read 107 to 114 ns here and 110 to
+    116 ns on main's kernel taken by turns on the same quiet host (79
+    to 116 ns over the day on kernels without this change);
+    `fork_per_s` counts 2 to 6 forks in its window on both kernels;
+    `syscalls_per_s` was below its floor on two boots (5606, 5486), a
+    shape main's round lists on trees without it.
+  - Tier 2, four interleaved pairs beside main `1d8a39512`: every row
+    within 2.5 percent of main's medians or better (`p2_ctxsw` 0.155
+    against 0.168 µs, `p6_write_fsync` 6242 against 6124 µs,
+    `p6_mkdrmdir` 62.8 against 65.2 µs); `p1_null` 0.050 on both.
+  - Thirty boots of the stock OH image: 30 of 30 reach the lock screen
+    (24 at 10.1 s, 4 at 8.0 s, 2 at 9.0 s), no panic, no `usb_host`
+    segfault line (the series of the same morning on the previous
+    main: 29 of 30 and four segfault lines in every boot).
 ### 2026-12-19: a mapping with MAP_GROWSDOWN did not grow (LTP mmap18), a timer interrupt charged two jiffies (LTP getrusage04), splice waited on a descriptor that cannot take part (LTP splice07), and two page-table walks cost the length of the range (LTP mallocstress)
 
 Eight commits on main `ff9c61ce0`: `e3858f70b`, `eae3255a7`,
@@ -41,7 +96,6 @@ Eight commits on main `ff9c61ce0`: `e3858f70b`, `eae3255a7`,
   slice when it last ran less than 0.7 ms ago, divergence D-14);
   msgstress01 passes or is killed by the clock from scan to scan; the
   two walks are changed on x86_64 only.
-
 ### 2026-12-19: a dead task's kernel stack was dropped at high fork rates (LTP fork13), and a write left of every index key of an extent tree was never found again (LTP ftest01, ftest05, ftest07 in the full list)
 
 Four commits on the round of the day before: `490332b94`,

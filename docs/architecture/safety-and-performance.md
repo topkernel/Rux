@@ -7412,3 +7412,68 @@ and p1_clock 0.060 µs on both): 29 rows, none outside ±20 percent
 fork+exit 40.1 against 40.4 µs, pipe 0.301 against 0.300 µs, mkdir+rmdir
 52.8 against 57.0 µs, unlink 21.0 against 20.7 µs, write+fsync 5874
 against 6306 µs).
+## HDF io-service round (2026-12-19): the kernel has the two
+## io-service devices the image binds by name, and usb_host of the
+## stock OH image no longer segfaults in every boot (stack16 lane)
+
+Evidence: the kernel's log of the stock OH image on the debug kernel
+before and after (four `usb_host` segfaults between 1.8 s and 2.0 s in
+every boot before, none after; usb_host not running before, running
+with five threads after, and up again after a stop and a start by
+hand); the `hdfsvc` probe on the kernels before and after (ENOENT at
+the first check before, 32 checks pass after); three hardware
+breakpoints on a running boot that showed the listener list never made
+and its initializer never entered; the unit suites of the three
+architectures; the gate. Report:
+`docs/test/2026-12-19-hdf-io-service-devices.md`.
+
+1. **Every interface the image binds by name exists** (`3e4696e38`).
+   The USB PnP manager of usb_host binds the kernel service
+   `hdf_usb_pnp_notify_service` before it makes its listener list; the
+   device manager and every device host listen on `hdf_kevent`. The
+   product's device list declares both for the kernel and neither node
+   existed: the bind returned NULL, the initialization returned before
+   the list was made, and the next listener registration faulted on a
+   list head that was still zero. The kernel has both devices now, in
+   the reference's shape (`kernel/src/drivers/hdf_service.rs`: one
+   client per open file, `HDF_WRITE_READ` with the 40-byte argument and
+   the reply layout of the raw `HdfSBuf`, the four listener ioctls,
+   poll on the file's own wait queue, the HDF status as the return
+   value). The service's answers are the reference's answers where it
+   finds no USB device. The listener threads of the userspace sleep in
+   poll with no CPU time (two threads, 0 ticks over 5 s); a poll
+   without the wait queue would re-check every 10 ms in every host.
+2. **A cause written for a failure names the call that returned it**
+   (`88335b1a4`). A comment of 2026-10-21 named a missing
+   `/sys/bus/usb/devices` as the cause of the fault; the directory
+   existed, and the failing call was `HdfIoServiceBind`. The comment
+   is corrected, and the coding standard takes the rule (section 5,
+   rule 59).
+
+**Performance.** On main `1d8a39512` (the commits were first gated
+on `ff9c61ce0`, with the same verdicts). Tier 1 on the release kernel:
+23 of the 26 rows in band on the first boot and 24 on the isolated
+rerun; the row out of band on every boot, `op_clock_gettime_avg_ns`,
+read 107 to 114 ns here and 110 to 116 ns on main's kernel taken by
+turns on the same quiet host. Tier 2 beside main's release kernel,
+four pairs of boards taken one after the other: `p1_null` 0.050 against 0.050 µs,
+`p1_clock` 0.060 against 0.060 µs, `p2_ctxsw` 0.155 against 0.168 µs,
+`p4_fork_exit` 40.495 against 40.210 µs, `p4_fork_exec` 72.805 against
+72.690 µs, `p6_stat` 0.351 against 0.351 µs, `p6_openclose` 0.661
+against 0.661 µs, `p6_getdents` 31.839 against 31.804 µs,
+`p6_read_cached` 0.892 against 0.897 µs, `p6_write_fsync` 6242
+against 6124 µs, `p6_append` 0.761 against 0.761 µs, `p6_mkdrmdir`
+62.757 against 65.247 µs, `p6_unlink` 20.668 against 21.175 µs,
+`p7_sleep1ms` 4.240 against 4.240 µs. The change adds no code to the
+path of a system call that is not an ioctl on the two files, and one
+comparison of the file's operations table to poll.
+
+**The gate.** Builds of x86_64 (debug and release), riscv64 and
+aarch64; the minimal system at 2G, 4G and 8G; the riscv64 boot check;
+the `hdfsvc` probe three times (32 checks); the unit suites: x86_64
+3479 passed, riscv64 3580 passed, aarch64 3318 passed and 3 failed
+(the `kprobe` argument capture tests that fail on main); the full LTP
+list 1144 PASS, 163 FAIL, 26 CRASH, 3 TIMEOUT, 3 EXECFAIL, 5 WARN, 2
+POISON, 449 TCONF against main's 1147, 162, 26, 3, 3, 5, 0, 449
+(the two stalls are on main's kernel as well: run alone on fresh boots, 11 of 11 passes here, one stall of 11 there); Tier 1 twice; Tier 2 in four interleaved pairs; thirty
+boots of the stock OH image, 30 of 30 at the lock screen.

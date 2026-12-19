@@ -2026,6 +2026,29 @@ Rules:
     the reference answers EINVAL.
 - [ ] A descriptor made by the kernel: its access mode compared with
       the reference's (rule 58)?
+59. A cause written for a failure names the call that returned it, as
+    seen in the running system, and an interface a component of the
+    image binds by name is read from the image's own configuration
+    before the component is judged broken. Incident (2026-10-21 to
+    2026-12-19, `kernel/src/fs/sysfs.rs`): a comment said a missing
+    `/sys/bus/usb/devices` aborted `UsbPnpManagerInit` of usb_host
+    before `DdkListenerMgrInit`, and usb_host went on segfaulting four
+    times in every boot for two months. In the image's library
+    `DdkDevMgrInit` is one `HdfIoServiceBind` call for the io-service
+    `hdf_usb_pnp_notify_service`, whose node the kernel did not have
+    (the product's device list declares it, with `hdf_kevent`, for the
+    kernel). Three hardware breakpoints on a running boot (the entry of
+    `DdkListenerMgrAdd`, the entry of `DdkListenerMgrInit`, the faulting
+    instruction) showed the list never made and the initializer never
+    entered. `hdfsvc` is the probe of the devices; thirty boots of the
+    stock image are the test of usb_host.
+- [ ] A cause named for a failure: which call returned the failure,
+      and where was that seen in the running system (a breakpoint, the
+      return of the syscall in a trace, a log line of the caller), not
+      a step that would have failed had it run (rule 59)?
+- [ ] A component of the image that fails: is every node, file and
+      directory it opens by name in the image's configuration listed
+      and present on the running system (rule 59)?
 
 ## 6. Error handling and panic discipline
 
