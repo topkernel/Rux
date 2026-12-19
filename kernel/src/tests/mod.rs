@@ -417,6 +417,8 @@ pub mod vma_file;
 pub mod stack_growth;
 #[cfg(feature = "unit-test")]
 pub mod thread_group_cputime;
+#[cfg(all(feature = "unit-test", feature = "x86_64"))]
+pub mod mprotect_walk;
 #[cfg(feature = "unit-test")]
 pub mod shm_remap_pages;
 #[cfg(feature = "unit-test")]
@@ -927,6 +929,8 @@ pub fn run_all_tests() {
     vma_file::test_vma_file_installed_with_record();
     stack_growth::test_stack_growth_rules();
     thread_group_cputime::test_thread_group_cputime();
+    #[cfg(feature = "x86_64")]
+    mprotect_walk::test_mprotect_walk();
     shm_remap_pages::test_shm_remap_pages();
     ext4_instance_registry::test_ext4_instance_registry();
     exit_autoreap::test_exit_autoreap();

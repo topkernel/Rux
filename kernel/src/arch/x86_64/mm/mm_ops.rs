@@ -3197,12 +3197,49 @@ pub fn check_pte_permissions(root_ppn: u64, addr: VirtAddr) -> Option<(bool, boo
 ///
 /// Caller must hold PTE_MODIFY_LOCK; swap/migration entries and huge
 /// leaves are left alone.
+///
+/// The walk is a chain of `mprotect_step` calls. A hoisted walk that
+/// resolved the upper chain once per 2 MB block and kept its table
+/// pointers across pages (gb-opt lane, 2026-11-15) measured 2.36 µs →
+/// ~0.4 µs on the mm-probe D3 shape, but wedged the machine 4/4 boots
+/// (soft lockup inside handle_timer_tick, "not servicing IPIs", garbage
+/// pc) exactly at this section, while the per-page walk passed it: the
+/// per-page walk read every level afresh and so never dereferenced a
+/// table that a concurrent mutator had taken away. The steps below keep
+/// that property and skip only what an absent upper level covers.
 pub fn mprotect_pte_range(root_ppn: u64, start_virt: u64, num_pages: u64, prot: u32) {
+    let mut i: u64 = 0;
+    while i < num_pages {
+        let va = start_virt.wrapping_add(i * PAGE_SIZE as u64);
+        i += mprotect_step(root_ppn, va, prot).max(1);
+    }
+}
+
+/// One step of `mprotect_pte_range` at `va`: the number of pages the
+/// walk skips before it looks again. The step is one page after a leaf
+/// was rewritten (or where a table could not be read, as the walk
+/// always did), and the rest of an upper level's slot when that level
+/// is absent: no table hangs below it, and the reference's
+/// `change_protection` does not enter it either. mprotect of a range
+/// that was never touched then costs what its present tables cost. The
+/// per-page walk read four table entries per 4 KiB of the range: 214 ms
+/// for 1 TB with the PTE lock held and interrupts off (measured with a
+/// guest probe, 2026-12-19: a thread stack's reservation and every
+/// protection change over a reserved arena pay it). The host kernel
+/// reads 0.7 us for the same range; with the steps below this kernel
+/// read 2.9 us.
+///
+/// Each step reads its upper levels afresh; no table pointer lives
+/// from one step to the next. A step may run past the end of the
+/// range, which ends the walk.
+pub fn mprotect_step(root_ppn: u64, va: u64, prot: u32) -> u64 {
+    let a = VirtAddr::new(va);
+
     // Base flag set for a present leaf. W adds RW; non-exec sets NX.
     // Readable needs no bit (P implies it); PROT_WRITE without
     // PROT_READ still gets P (W-requires-R fold, like the fault path).
-    let mut base = PageTableEntry::P | PageTableEntry::U
-        | PageTableEntry::A | PageTableEntry::D;
+    let mut base =
+        PageTableEntry::P | PageTableEntry::U | PageTableEntry::A | PageTableEntry::D;
     if prot & 0x2 != 0 {
         base |= PageTableEntry::W;
     }
@@ -3214,101 +3251,106 @@ pub fn mprotect_pte_range(root_ppn: u64, start_virt: u64, num_pages: u64, prot: 
         base &= !PageTableEntry::P;
     }
 
-    // REVERTED hoisted-walk attempt (gb-opt lane, 2026-11-15): resolving
-    // the upper chain once per 2 MB block measured 2.36 µs → ~0.4 µs on
-    // the mm-probe D3 shape, but wedged the machine 4/4 boots (soft
-    // lockup inside handle_timer_tick, "not servicing IPIs", garbage pc)
-    // exactly at this section, while the pre-hoist kernel passed it —
-    // the per-page walk apparently tolerates a concurrent upper-level
-    // mutation the hoist does not (candidate mutators: tick-context
-    // mm walkers). The per-page body below is the original; re-land the
-    // hoist only after the mutator is named and the walk made safe
-    // against it.
-    for i in 0..num_pages {
-        let va = start_virt.wrapping_add(i * PAGE_SIZE as u64);
-        let a = VirtAddr::new(va);
+    // One slot of each upper level. A level that is absent covers the
+    // rest of its slot with nothing: the first level's slot is what the
+    // layout calls PGDIR_SIZE.
 
-        // Read-only walk of the upper levels through the typed handle;
-        // a guard miss is a skip like any absent level.
-        let Some(pml4) = PtTable::from_phys(root_ppn << PAGE_SHIFT) else {
-            continue;
-        };
-        let e4 = pml4.get(a.pgd_index() as usize);
-        if !e4.is_valid() {
-            continue;
-        }
-        let Some(pud) = PtTable::from_phys(e4.phys_addr()) else { continue };
-        let e3 = pud.get(a.pud_index() as usize);
-        if !e3.is_valid() || e3.is_leaf() {
-            continue; // 1GB leaves never cover mprotect'able user 4K pages
-        }
-        let Some(pmd) = PtTable::from_phys(e3.phys_addr()) else { continue };
-        let e2 = pmd.get(a.pmd_index() as usize);
-        if !e2.is_valid() || e2.is_leaf() {
-            continue; // 2MB leaves: kernel/device windows only — skip
-        }
-        let Some(pt) = PtTable::from_phys(e2.phys_addr()) else { continue };
-        let e1 = pt.get(a.pte_index() as usize);
-        let raw = e1.bits();
-        // Not populated at all, or a swap/migration entry (P=0 with the
-        // signature bits) — the latter must survive for swap-in.
-        if raw == 0
-            || crate::mm::swap::is_swap_entry(raw)
-            || crate::mm::swap::is_migration_entry(raw)
-        {
-            continue;
-        }
-        // A P=0 non-swap leaf is our own PROT_NONE marker: still rewrite
-        // (restoring P) while preserving its PPN.
+    // Read-only walk of the upper levels through the typed handle;
+    // a guard miss is one page, as before.
+    let Some(pml4) = PtTable::from_phys(root_ppn << PAGE_SHIFT) else {
+        return 1;
+    };
+    let e4 = pml4.get(a.pgd_index() as usize);
+    if !e4.is_valid() {
+        return pages_to_slot_end(va, PGDIR_SIZE);
+    }
+    let Some(pud) = PtTable::from_phys(e4.phys_addr()) else {
+        return 1;
+    };
+    let e3 = pud.get(a.pud_index() as usize);
+    if !e3.is_valid() || e3.is_leaf() {
+        // 1GB leaves never cover mprotect'able user 4K pages.
+        return pages_to_slot_end(va, PUD_SIZE);
+    }
+    let Some(pmd) = PtTable::from_phys(e3.phys_addr()) else {
+        return 1;
+    };
+    let e2 = pmd.get(a.pmd_index() as usize);
+    if !e2.is_valid() || e2.is_leaf() {
+        // 2MB leaves: kernel/device windows only.
+        return pages_to_slot_end(va, PMD_SIZE);
+    }
+    let Some(pt) = PtTable::from_phys(e2.phys_addr()) else {
+        return 1;
+    };
+    let e1 = pt.get(a.pte_index() as usize);
+    let raw = e1.bits();
+    // Not populated at all, or a swap/migration entry (P=0 with the
+    // signature bits) — the latter must survive for swap-in.
+    if raw == 0
+        || crate::mm::swap::is_swap_entry(raw)
+        || crate::mm::swap::is_migration_entry(raw)
+    {
+        return 1;
+    }
+    // A P=0 non-swap leaf is our own PROT_NONE marker: still rewrite
+    // (restoring P) while preserving its PPN.
 
-        let cow_bit = raw & cow_flags::COW;
-        // PCACHE/PCACHE_SHARED/PCACHE_RO are mapping-ownership bits (this
-        // PTE owns a page-cache pin — or, for PCACHE_RO, holds the
-        // mapcount-only read-only alias), not protection bits — they must
-        // survive protection rewrites exactly like the COW bit, or a later
-        // unmap/COW would leak the pin (frame unevictable forever).
-        let pcache_bit =
-            raw & (cow_flags::PCACHE | cow_flags::PCACHE_SHARED | cow_flags::PCACHE_RO);
-        let mut new_bits = (raw & PageTableEntry::PHYS_MASK_PUBLIC) | base;
-        if cow_bit != 0 {
-            new_bits |= cow_bit;
-            new_bits &= !PageTableEntry::W; // W deferred to the COW fault
-        }
-        if pcache_bit != 0 {
-            new_bits |= pcache_bit;
-            if pcache_bit & (cow_flags::PCACHE_SHARED | cow_flags::PCACHE_RO) != 0 {
-                // SHARED cache leaf (session 25): W is granted IN PLACE —
-                // stores must land in the cache frame (every mapper + the
-                // writeback path observe them). A COW copy here would fork
-                // a private frame and silently detach this mapping from
-                // the file's shared state. An upgrade that GRANTS W is a
-                // W-install (the leaf faulted under an RO VMA): mark the
-                // cache page dirty (conservative v1) so a later msync/fsync
-                // persists stores made through it — fault-path installs
-                // only mark dirty for leaves that faulted under a W VMA.
-                if new_bits & PageTableEntry::W != 0 && raw & PageTableEntry::W == 0 {
-                    crate::fs::page_cache::get_page_cache()
-                        .mark_dirty_pfn(e1.ppn() as usize);
-                }
-            } else {
-                // A (private) cache-backed leaf NEVER gets W in place: the
-                // frame is shared with the page cache (and possibly other
-                // mappers). A W-upgrade on a leaf that faulted under a
-                // read-only VMA (no COW bit yet) must divert the first
-                // write through COW like every other private file page
-                // (Linux writenotify).
-                if new_bits & PageTableEntry::W != 0 {
-                    new_bits |= cow_flags::COW;
-                    new_bits &= !PageTableEntry::W;
-                }
+    let cow_bit = raw & cow_flags::COW;
+    // PCACHE/PCACHE_SHARED/PCACHE_RO are mapping-ownership bits (this
+    // PTE owns a page-cache pin — or, for PCACHE_RO, holds the
+    // mapcount-only read-only alias), not protection bits — they must
+    // survive protection rewrites exactly like the COW bit, or a later
+    // unmap/COW would leak the pin (frame unevictable forever).
+    let pcache_bit =
+        raw & (cow_flags::PCACHE | cow_flags::PCACHE_SHARED | cow_flags::PCACHE_RO);
+    let mut new_bits = (raw & PageTableEntry::PHYS_MASK_PUBLIC) | base;
+    if cow_bit != 0 {
+        new_bits |= cow_bit;
+        new_bits &= !PageTableEntry::W; // W deferred to the COW fault
+    }
+    if pcache_bit != 0 {
+        new_bits |= pcache_bit;
+        if pcache_bit & (cow_flags::PCACHE_SHARED | cow_flags::PCACHE_RO) != 0 {
+            // SHARED cache leaf (session 25): W is granted IN PLACE —
+            // stores must land in the cache frame (every mapper + the
+            // writeback path observe them). A COW copy here would fork
+            // a private frame and silently detach this mapping from
+            // the file's shared state. An upgrade that GRANTS W is a
+            // W-install (the leaf faulted under an RO VMA): mark the
+            // cache page dirty (conservative v1) so a later msync/fsync
+            // persists stores made through it — fault-path installs
+            // only mark dirty for leaves that faulted under a W VMA.
+            if new_bits & PageTableEntry::W != 0 && raw & PageTableEntry::W == 0 {
+                crate::fs::page_cache::get_page_cache()
+                    .mark_dirty_pfn(e1.ppn() as usize);
+            }
+        } else {
+            // A (private) cache-backed leaf NEVER gets W in place: the
+            // frame is shared with the page cache (and possibly other
+            // mappers). A W-upgrade on a leaf that faulted under a
+            // read-only VMA (no COW bit yet) must divert the first
+            // write through COW like every other private file page
+            // (Linux writenotify).
+            if new_bits & PageTableEntry::W != 0 {
+                new_bits |= cow_flags::COW;
+                new_bits &= !PageTableEntry::W;
             }
         }
-        pt.set(a.pte_index() as usize, PageTableEntry::from_bits(new_bits));
-
-        // Invalidates the TLB entry for the rewritten leaf so the next
-        // access observes the new permissions.
-        crate::arch::cpu::invlpg(va);
     }
+    pt.set(a.pte_index() as usize, PageTableEntry::from_bits(new_bits));
+
+    // Invalidates the TLB entry for the rewritten leaf so the next
+    // access observes the new permissions.
+    crate::arch::cpu::invlpg(va);
+    1
+}
+
+/// Pages from `va` up to the end of the slot of `slot` bytes that holds
+/// it (one page at least).
+fn pages_to_slot_end(va: u64, slot: u64) -> u64 {
+    let next = (va + slot) & !(slot - 1);
+    ((next - va) / PAGE_SIZE as u64).max(1)
 }
 
 // Repatriated from the arch unsafe floor (unsafe-home2): these MmStruct
@@ -3326,7 +3368,9 @@ impl MmStruct {
                 /// OH FFRT arena churn (fixed_cold 24us / fixed_hot 64us vs the
                 /// reference kernel's 1.2/3.4us, pbench P8). The reference walks the
                 /// leaf table directly: resolve the upper chain ONCE per 2MB block,
-                /// then iterate the 512 leaf PTEs. Per-page semantics are bit-exact
+                /// then iterate the 512 leaf PTEs. An absent entry of the first or
+                /// the second level is stepped over by its whole slot (512 GB, 1 GB),
+                /// the reference's pgd_addr_end/pud_addr_end nesting. Per-page semantics are bit-exact
                 /// with the old body (same swap/kernel-window/foreign-frame/rmap/
                 /// refcount/clear discipline); exotic shapes (an upper-level leaf in
                 /// the user range) fall back to the per-page walk.
