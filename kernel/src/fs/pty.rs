@@ -725,6 +725,7 @@ pub static PTMX_OPS: FileOps = FileOps::builder()
     .write(ptmx_write)
     .close(ptmx_close)
     .poll(ptmx_poll)
+    .splice(true, true)
     .build();
 
 // ============================================================================
@@ -887,6 +888,7 @@ pub static PTY_SLAVE_OPS: FileOps = FileOps::builder()
     .write(pty_slave_write)
     .close(pty_slave_close)
     .poll(pty_slave_poll)
+    .splice(true, true)
     .build();
 
 // ============================================================================

@@ -2697,6 +2697,7 @@ pub static PROCFS_FILE_OPS: crate::fs::FileOps = crate::fs::FileOps::builder()
     .lseek(procfs_file_lseek)
     .poll(procfs_file_poll)
     .close(procfs_file_close)
+    .splice(true, true)
     .build();
 
 /// /proc/<pid> DIRECTORY operations. The open path attaches a pinned

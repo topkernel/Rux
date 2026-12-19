@@ -270,4 +270,5 @@ pub static FIFO_OPS: FileOps = FileOps::builder()
     .write(fifo_file_write)
     .close(fifo_file_close)
     .poll(fifo_file_poll)
+    .splice(true, true)
     .build();

@@ -209,6 +209,7 @@ pub static VTDEV_OPS: crate::fs::file::FileOps = crate::fs::file::FileOps::build
     .write(vtdev_write)
     .poll(vtdev_poll)
     .close(vtdev_close)
+    .splice(true, true)
     .build();
 
 // ============================================================================

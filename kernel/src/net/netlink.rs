@@ -1620,6 +1620,7 @@ pub static NETLINK_OPS: FileOps = FileOps::builder()
     .write(netlink_file_write)
     .close(netlink_file_close)
     .poll(netlink_file_poll)
+    .splice(false, true)
     .build();
 
 // ============================================================================

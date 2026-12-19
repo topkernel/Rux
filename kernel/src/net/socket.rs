@@ -1814,6 +1814,7 @@ pub static SOCKET_OPS: FileOps = FileOps::builder()
     .write(socket_write)
     .close(socket_close)
     .poll(socket_file_poll)
+    .splice(false, true)
     .build();
 
 /// Pseudo-device id for sockfs-style stat identities (the pipe analog:

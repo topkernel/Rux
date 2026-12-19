@@ -2514,6 +2514,20 @@ pub fn sys_splice(args: SyscallArgs) -> i64 {
 
     if len == 0 { return 0; }
 
+    // The checks run in the reference's order: the two descriptors
+    // (EBADF), the two offset words (EFAULT for an address that cannot
+    // be read, EINVAL for a negative value), whether the input is open
+    // for reading and the output for writing (EBADF), then the rules
+    // of the branch that runs.
+    let in_file = match crate::fs::file::get_file_fd_safe(fd_in as usize) {
+        Some(f) => f,
+        None => return -errno::EBADF as i64,
+    };
+    let out_file = match crate::fs::file::get_file_fd_safe(fd_out as usize) {
+        Some(f) => f,
+        None => return -errno::EBADF as i64,
+    };
+
     // Read the caller-provided offsets through the exception-table copy
     // path — bare dereferences of user pointers fault the kernel (review批次1).
     // A non-NULL offset drives position-invariant I/O and must NOT disturb
@@ -2543,17 +2557,20 @@ pub fn sys_splice(args: SyscallArgs) -> i64 {
         out_off = Some(v as u64);
     }
 
+    use crate::fs::file::FileFlags;
+    // The reference's first check in do_splice(): the input is open for
+    // reading and the output for writing. An O_PATH descriptor is open
+    // for neither (it carries no access mode).
+    let in_readable =
+        !in_file.flags().is_writeonly() && in_file.flags().bits() & FileFlags::O_PATH == 0;
+    let out_writable =
+        !out_file.flags().is_readonly() && out_file.flags().bits() & FileFlags::O_PATH == 0;
+    if !in_readable || !out_writable {
+        return -errno::EBADF as i64;
+    }
+
     // Offsets already read into kernel memory.
     {
-        let in_file = match crate::fs::file::get_file_fd_safe(fd_in as usize) {
-            Some(f) => f,
-            None => return -errno::EBADF as i64,
-        };
-        let out_file = match crate::fs::file::get_file_fd_safe(fd_out as usize) {
-            Some(f) => f,
-            None => return -errno::EBADF as i64,
-        };
-
         let ipipe = crate::fs::pipe::pipe_of_file(&in_file);
         let opipe = crate::fs::pipe::pipe_of_file(&out_file);
 
@@ -2606,20 +2623,20 @@ pub fn sys_splice(args: SyscallArgs) -> i64 {
         }
 
         if let Some(in_pipe) = ipipe {
-            // pipe → file (Linux ipipe branch).
+            // pipe → file (the reference's ipipe branch).
             if off_in != 0 {
                 return -errno::ESPIPE as i64;
             }
-            if in_file.flags().is_writeonly() {
-                return -errno::EBADF as i64; // wrong-direction pipe end
+            if out_file.flags().bits() & FileFlags::O_APPEND != 0 {
+                return -errno::EINVAL as i64;
             }
-            if out_file.flags().is_readonly() {
-                // O_RDONLY (and O_PATH-style no-access) targets cannot take
-                // spliced output (Linux FMODE_WRITE gate → EBADF).
-                return -errno::EBADF as i64;
-            }
-            if out_file.flags().bits() & crate::fs::file::FileFlags::O_APPEND != 0 {
-                return -errno::EINVAL as i64; // O_APPEND out (Linux)
+            // The reference's do_splice_from(): a file whose operations
+            // have no splice_write is refused here, before the pipe is
+            // read for data. Checked only by the write that follows, an
+            // epoll or eventfd descriptor as the target left the caller
+            // waiting on an empty pipe (LTP splice07).
+            if !out_file.get_ops().is_some_and(|ops| ops.splice_write) {
+                return -errno::EINVAL as i64;
             }
             let mut total = 0usize;
             while total < len {
@@ -2668,38 +2685,20 @@ pub fn sys_splice(args: SyscallArgs) -> i64 {
         }
 
         if let Some(_pipe) = opipe {
-            // file → pipe (Linux opipe branch).
+            // file → pipe (the reference's opipe branch).
             if off_out != 0 {
                 return -errno::ESPIPE as i64;
             }
-            if in_file.flags().is_writeonly() {
-                return -errno::EBADF as i64; // fd_in not readable
-            }
-            if out_file.flags().is_readonly() {
-                return -errno::EBADF as i64; // writing to the read end
-            }
-            // Linux rejects splice sources that cannot feed an iter read:
-            // - O_PATH descriptors carry no read mode (EBADF)
-            // - directories (EBADF — LTP splice07/08 expect {EBADF,EINVAL})
-            // - sockets: af_unix has sock_no_splice_read (EINVAL); blocking
-            //   on an empty socket would hang the fd-matrix sweep instead
-            const O_PATH_RISCV: u32 = 0x200000;
-            if in_file.flags().bits() & O_PATH_RISCV != 0 {
-                return -errno::EBADF as i64;
-            }
-            if let Some(inode) = in_file.get_inode() {
-                if inode.mode.is_directory() {
-                    return -errno::EBADF as i64;
-                }
-            }
-            if let Some(ops) = in_file.get_ops() {
-                if core::ptr::eq(ops as *const _, &crate::net::socket::SOCKET_OPS as *const _)
-                    || core::ptr::eq(ops as *const _, &crate::net::unix::UNIX_SOCKET_OPS as *const _)
-                    || core::ptr::eq(ops as *const _, &crate::net::netlink::NETLINK_OPS as *const _)
-                    || core::ptr::eq(ops as *const _, &crate::net::raw::RAW_OPS as *const _)
-                {
-                    return -errno::EINVAL as i64; // sock_no_splice_read
-                }
+            // The reference's vfs_splice_read(): a file whose operations
+            // have no splice_read is refused before anything is read
+            // from it. An inotify, timerfd or eventfd descriptor read
+            // directly waits for what the caller cannot supply (LTP
+            // splice07 hung on inotify). Sockets stay refused: their
+            // read path is not a splice_read (sock_no_splice_read →
+            // EINVAL; a blocking read of an empty socket hung the
+            // fd-matrix sweep).
+            if !in_file.get_ops().is_some_and(|ops| ops.splice_read) {
+                return -errno::EINVAL as i64;
             }
             let mut total = 0usize;
             while total < len {

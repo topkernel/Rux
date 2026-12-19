@@ -185,6 +185,7 @@ pub static UART_OPS: crate::fs::FileOps = crate::fs::FileOps::builder()
     .read(uart_file_read)
     .write(uart_file_write)
     .poll(uart_file_poll)
+    .splice(true, true)
     .build();
 
 /// Synthetic st_dev for kernel-console char-device Files (no other Rux

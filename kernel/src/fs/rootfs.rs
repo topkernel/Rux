@@ -1828,6 +1828,7 @@ pub static ROOTFS_FILE_OPS: crate::fs::FileOps = crate::fs::FileOps::builder()
     .write(rootfs_file_write)
     .lseek(rootfs_file_lseek)
     .close(rootfs_file_close)
+    .splice(true, true)
     .build();
 
 /// RootFS get_file_ops

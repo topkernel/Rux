@@ -516,6 +516,7 @@ pub static RAW_OPS: FileOps = FileOps::builder()
     .write(raw_file_write)
     .close(raw_file_close)
     .poll(raw_file_poll)
+    .splice(false, true)
     .build();
 
 // ============================================================================

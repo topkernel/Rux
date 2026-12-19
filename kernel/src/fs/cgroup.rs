@@ -1356,4 +1356,5 @@ pub static CGROUP_FILE_OPS: crate::fs::FileOps = crate::fs::FileOps::builder()
     .write(cgroupfs_file_write)
     .lseek(cgroupfs_file_lseek)
     .close(cgroupfs_file_close)
+    .splice(true, true)
     .build();

@@ -715,6 +715,7 @@ pub fn run_all_tests() {
     // builder-converted ops tables + the central missing-op errno map.
     test_group_start("fileops-caps");
     fileops_caps::test_fileops_caps();
+    fileops_caps::test_fileops_splice();
 
     test_group_start("fdtable");
     fdtable::test_fdtable();

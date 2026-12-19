@@ -2734,4 +2734,5 @@ pub static SYSFS_FILE_OPS: crate::fs::FileOps = crate::fs::FileOps::builder()
     .lseek(sysfs_file_lseek)
     .poll(sysfs_file_poll)
     .close(sysfs_file_close)
+    .splice(true, true)
     .build();

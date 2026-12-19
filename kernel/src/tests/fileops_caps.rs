@@ -433,3 +433,52 @@ pub fn test_fileops_caps() {
 
     check_errno_matrix();
 }
+
+/// The two splice directions of a table (the reference's `splice_read`
+/// and `splice_write` slots), as `sys_splice` consults them.
+fn check_splice(name: &str, ops: &FileOps, read: bool, write: bool) {
+    if ops.splice_read == read && ops.splice_write == write {
+        test_pass(name);
+    } else {
+        test_fail(
+            name,
+            &format!(
+                "splice_read is {}, splice_write is {}; capability matrix says {} and {}",
+                ops.splice_read, ops.splice_write, read, write
+            ),
+        );
+    }
+}
+
+pub fn test_fileops_splice() {
+    test_group_start("fileops-splice");
+
+    // Files, pipes and terminals take part in both directions (the
+    // reference's filemap_splice_read and the pipe and tty operations).
+    check_splice("splice caps: regular file", &crate::fs::file::REG_FILE_OPS, true, true);
+    check_splice("splice caps: ext4 file", &crate::fs::ext4::file::EXT4_FILE_OPS, true, true);
+    check_splice("splice caps: tmpfs file", &crate::fs::tmpfs::TMPFS_FILE_OPS, true, true);
+    check_splice("splice caps: pipe", &crate::fs::pipe::PIPE_OPS, true, true);
+    check_splice("splice caps: ptmx", &crate::fs::pty::PTMX_OPS, true, true);
+
+    // A read-only file feeds a pipe and takes nothing.
+    check_splice("splice caps: read-only file", &crate::fs::file::REG_RO_FILE_OPS, true, false);
+
+    // The memory devices of the reference: null takes spliced output
+    // and feeds nothing, zero does neither.
+    check_splice("splice caps: null device", &crate::fs::devfs::NULLDEV_OPS, false, true);
+    check_splice("splice caps: zero device", &crate::fs::devfs::ZERODEV_OPS, false, false);
+
+    // Descriptors that report events take part in neither direction,
+    // whatever access mode they carry: eventfd has a write operation
+    // and still is no splice target (LTP splice07).
+    check_splice("splice caps: epoll", &crate::syscall::misc::EPOLL_OPS, false, false);
+    check_splice("splice caps: eventfd", &crate::syscall::misc::EVENTFD_OPS, false, false);
+    check_splice("splice caps: inotify", &crate::fs::inotify::INOTIFY_OPS, false, false);
+    check_splice("splice caps: timerfd", &crate::syscall::misc::TIMERFD_OPS, false, false);
+
+    // A socket takes spliced output; reading one through splice stays
+    // refused in this kernel (its read path is not the reference's
+    // splice_read per protocol).
+    check_splice("splice caps: socket", &crate::net::socket::SOCKET_OPS, false, true);
+}

@@ -1843,6 +1843,7 @@ pub static TMPFS_FILE_OPS: crate::fs::FileOps = crate::fs::FileOps::builder()
     .lseek(tmpfs_file_lseek)
     .close(tmpfs_file_close)
     .read_at(tmpfs_file_read_at)
+    .splice(true, true)
     .build();
 
 /// Is `file` a regular file on a tmpfs mount (ops-table identity, same

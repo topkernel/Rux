@@ -6433,6 +6433,7 @@ pub static EXT4_FILE_OPS: FileOps = FileOps::builder()
     .write(ext4_file_write_vfs)
     .lseek(reg_file_lseek)
     .read_at(ext4_file_read_at_vfs)
+    .splice(true, true)
     .build();
 
 /// ext4 positional read (R71): serve an explicit-offset read without

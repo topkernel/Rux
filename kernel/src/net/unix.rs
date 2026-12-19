@@ -3901,6 +3901,7 @@ pub static UNIX_SOCKET_OPS: FileOps = FileOps::builder()
     .write(unix_file_write)
     .close(unix_file_close)
     .poll(unix_file_poll)
+    .splice(false, true)
     .build();
 
 // ============================================================================

@@ -325,6 +325,7 @@ pub static NULLDEV_OPS: crate::fs::file::FileOps = crate::fs::file::FileOps::bui
     .write(nulldev_write)
     .poll(nulldev_poll)
     .lseek(nulldev_lseek)
+    .splice(false, true)
     .build();
 
 /// Stub devices that exist only so the image's boot path finds the node
@@ -480,6 +481,7 @@ pub(crate) static CONDEV_OPS: crate::fs::file::FileOps = crate::fs::file::FileOp
     .read(condev_read)
     .write(condev_write)
     .poll(condev_poll)
+    .splice(true, true)
     .build();
 
 /// /dev/zero — reads return zeros, writes discard.
@@ -553,6 +555,7 @@ pub(crate) static RANDDEV_OPS: crate::fs::file::FileOps = crate::fs::file::FileO
     .read(randdev_read)
     .write(zerodev_write)
     .poll(randdev_poll)
+    .splice(true, true)
     .build();
 
 /// D-6 shape-test accessors: expose the private char-device tables to
@@ -1513,6 +1516,7 @@ pub static LOOP_FILE_OPS: crate::fs::file::FileOps = crate::fs::file::FileOps::b
     .read(crate::drivers::loop_dev::loop_file_read)
     .write(crate::drivers::loop_dev::loop_file_write)
     .lseek(crate::drivers::loop_dev::loop_file_lseek)
+    .splice(true, true)
     .build();
 
 // SAFETY: VFS callback contract; pointers are valid for the scope of this block
@@ -2358,6 +2362,7 @@ pub static DEVFS_REG_FILE_OPS: FileOps = FileOps::builder()
     .write(devfs_file_write)
     .lseek(devfs_file_lseek)
     .read_at(devfs_file_read_at)
+    .splice(true, true)
     .build();
 
 /// unlink on devfs (userspace): remove a device node (rm /dev/vda before

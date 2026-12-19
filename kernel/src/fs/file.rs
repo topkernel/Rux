@@ -135,6 +135,16 @@ pub struct FileOps {
     /// record a fresh /dev/kmsg reader starts at). A nonzero return
     /// fails the open.
     pub open: Option<fn(&File) -> i32>,
+    /// Whether splice() moves data from this kind of file into a pipe:
+    /// the reference's `f_op->splice_read`. A kind without it gets
+    /// -EINVAL before anything is read from it.
+    pub splice_read: bool,
+    /// Whether splice() moves data from a pipe into this kind of file:
+    /// the reference's `f_op->splice_write`. A kind without it gets
+    /// -EINVAL before the pipe is read for data, so a caller naming an
+    /// epoll or eventfd descriptor as the target is answered at once
+    /// instead of waiting on an empty pipe (LTP splice07).
+    pub splice_write: bool,
 }
 
 /// Capability-checked FileOps construction (rust-design-headroom §1,
@@ -160,6 +170,8 @@ impl FileOps {
                 flush: None,
                 read_at: None,
                 open: None,
+                splice_read: false,
+                splice_write: false,
             },
         }
     }
@@ -210,6 +222,18 @@ impl FileOpsBuilder {
     pub const fn read_at(mut self, f: fn(&File, u64, &mut [u8]) -> isize) -> Self {
         assert!(self.ops.read_at.is_none(), "FileOps: duplicate read_at capability");
         self.ops.read_at = Some(f);
+        self
+    }
+    /// Declare the two splice directions of the file type: the
+    /// reference's `splice_read` and `splice_write` slots. A table that
+    /// says nothing takes part in neither.
+    pub const fn splice(mut self, read: bool, write: bool) -> Self {
+        assert!(
+            !(self.ops.splice_read || self.ops.splice_write),
+            "FileOps: duplicate splice declaration"
+        );
+        self.ops.splice_read = read;
+        self.ops.splice_write = write;
         self
     }
     pub const fn build(self) -> FileOps {
@@ -2069,12 +2093,14 @@ pub static REG_FILE_OPS: FileOps = FileOps::builder()
     .write(reg_file_write)
     .lseek(reg_file_lseek)
     .close(reg_file_close)
+    .splice(true, true)
     .build();
 
 pub static REG_RO_FILE_OPS: FileOps = FileOps::builder()
     .read(reg_file_read)
     .lseek(reg_file_lseek)
     .close(reg_file_close)
+    .splice(true, false)
     .build();
 
 /// Directory file operations (shared by all FS types).

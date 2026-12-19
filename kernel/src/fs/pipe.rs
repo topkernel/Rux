@@ -1506,6 +1506,7 @@ pub static PIPE_OPS: FileOps = FileOps::builder()
     .write(pipe_file_write)
     .close(pipe_file_close)
     .poll(pipe_file_poll)
+    .splice(true, true)
     .build();
 
 /// Real readable byte count for FIONREAD on a pipe File.

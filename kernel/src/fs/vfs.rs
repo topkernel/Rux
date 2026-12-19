@@ -7435,6 +7435,7 @@ pub(crate) static MEM_FILE_OPS: FileOps = FileOps::builder()
     .lseek(mem_file_lseek)
     .poll(mem_file_poll)
     .close(mem_file_close)
+    .splice(true, true)
     .build();
 
 /// D-6 shape-test accessor: expose the private table to the unit-test
