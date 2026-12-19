@@ -166,6 +166,82 @@ impl InitialStack {
 /// 4. Set up user stack (argc, argv, envp, auxv)
 /// 5. Update process context (address space, stack pointer, trap frame)
 ///
+/// What a record of a loadable segment of an exec image reads: the
+/// segment's file, or nothing.
+#[derive(Clone, Copy)]
+enum SegmentBacking<'a> {
+    /// The file part of a segment: a private mapping of the file, whose
+    /// page at the record's start is the one holding `offset`.
+    File { offset: u64, file: Option<&'a alloc::sync::Arc<crate::fs::file::File>> },
+    /// The part of a segment beyond its file data: anonymous.
+    Zero,
+}
+
+/// Add the records of one loadable segment of an exec image (the main
+/// image or the interpreter) with the segment's protection, in the
+/// reference's shape (`elf_map` and `set_brk`): the file part over the
+/// pages from the one holding `seg_start` up to the one holding the last
+/// byte of `filesz`, and an anonymous record over the pages up to the
+/// one holding the last byte of `memsz`. Either can be empty.
+///
+/// The split is what a dropped page needs (madvise(MADV_DONTNEED)): the
+/// fault reads the file part back from the file and the anonymous part
+/// as zeros. One file record over the whole segment came back as zeros
+/// for both, since the fault paths only read a file record through a
+/// descriptor and an exec image has none; serving that record from the
+/// file instead would have shown, past the segment's data, whatever the
+/// file holds there.
+pub(crate) fn add_segment_records(
+    vma_mgr: &mut crate::sync::rwsem::RwsemWriteGuard<'_, crate::mm::vma::VmaManager>,
+    addr_space: &crate::mm::mm_struct::MmStruct,
+    seg_start: u64,
+    filesz: u64,
+    memsz: u64,
+    file_offset: u64,
+    file: Option<&alloc::sync::Arc<crate::fs::file::File>>,
+    file_len: u64,
+    flags: crate::mm::vma::VmaFlags,
+) {
+    use crate::mm::vma::{Vma, VmaOrigin, VmaType};
+    const PAGE: u64 = crate::mm::page::PAGE_SIZE as u64;
+    let start = seg_start & !(PAGE - 1);
+    let file_end = (seg_start + filesz + PAGE - 1) & !(PAGE - 1);
+    let seg_end = (seg_start + memsz + PAGE - 1) & !(PAGE - 1);
+    let mut add = |vma_start: u64, vma_end: u64, backing: SegmentBacking<'_>| {
+        if vma_end <= vma_start {
+            return;
+        }
+        let mut vma = Vma::new(
+            crate::mm::page::VirtAddr::new(vma_start as usize),
+            crate::mm::page::VirtAddr::new(vma_end as usize),
+            flags,
+        );
+        vma.set_origin(VmaOrigin::from_bits(VmaOrigin::EXEC));
+        if let SegmentBacking::File { offset, file } = backing {
+            vma.set_type(VmaType::FileBacked);
+            // No descriptor number: the image is open for the exec, not
+            // in the new image's descriptor table, and a number would
+            // name whatever that table holds later. The fault paths take
+            // the file from the record's pin.
+            vma.set_file_fd(-1);
+            vma.set_file_size(file_len);
+            vma.set_offset(offset as usize);
+            if let Some(file) = file {
+                addr_space.pin_vma_file(vma_start as usize, file.clone());
+            }
+        }
+        let pages = vma.page_count() as u64;
+        let _ = vma_mgr.add(vma);
+        addr_space.add_total_vm(pages);
+    };
+    if file_end > start {
+        add(start, file_end.min(seg_end), SegmentBacking::File { offset: file_offset, file });
+    }
+    if seg_end > file_end {
+        add(file_end, seg_end, SegmentBacking::Zero);
+    }
+}
+
 pub(crate) fn do_execve_elf(
     task: &mut crate::process::task::Task,
     program_data: &[u8],
@@ -1084,7 +1160,7 @@ pub(crate) fn do_execve_elf(
     // extends further down by the growth rules of the page fault path
     // (RLIMIT_STACK among them).
     {
-        use crate::mm::vma::{Vma, VmaFlags, VmaOrigin, VmaType};
+        use crate::mm::vma::{Vma, VmaFlags, VmaOrigin};
         // The end of the stack VMA covers the whole mapped stack, the top
         // page with it. VirtAddr::new SILENTLY FLOORS to page granularity:
         // when `stack_top` was a raw top less a slop of 256 bytes (not page
@@ -1149,37 +1225,20 @@ pub(crate) fn do_execve_elf(
                         first_exec_set = true;
                     }
 
-                    // Linux binfmt_elf parity: the executable's LOADs are
-                    // FILE VMAs (vm_file = the exe, vm_pgoff = ELF_PAGESTART
-                    // file offset) — /proc/<pid>/maps prints the path and a
-                    // per-segment offset, and forensic symbolization of
-                    // in-image rips can compute file positions
-                    // (file_off = vma_off + (rip - vma_start)). The image is
-                    // still copied into private anon frames at exec (the
-                    // mapping model is unchanged); fd stays -1 so no
-                    // fd-gated fault path is activated, and the identity
-                    // lives on the pinned vm_file instead of an fd number
-                    // (which exec closes and userspace could reuse).
-                    let mut vma = Vma::new(
-                        crate::mm::page::VirtAddr::new(vma_start as usize),
-                        crate::mm::page::VirtAddr::new(vma_end as usize),
+                    // The executable's LOADs are file records (the exe
+                    // is what /proc/<pid>/maps prints, with the segment's
+                    // offset, and what a dropped page is read back from).
+                    add_segment_records(
+                        &mut vma_mgr,
+                        &new_addr_space,
+                        seg_start,
+                        phdr.p_filesz,
+                        phdr.p_memsz,
+                        phdr.p_offset - (phdr.p_vaddr & (PAGE_SIZE as u64 - 1)),
+                        exe_file,
+                        program_data.len() as u64,
                         vma_flags,
                     );
-                    vma.set_type(VmaType::FileBacked);
-                    vma.set_origin(VmaOrigin::from_bits(VmaOrigin::EXEC));
-                    vma.set_file_fd(-1);
-                    vma.set_file_size(program_data.len() as u64);
-                    // File page mapped at vma_start (elf_map:
-                    // off = p_offset - ELF_PAGEOFFSET(p_vaddr)).
-                    vma.set_offset(
-                        (phdr.p_offset - (phdr.p_vaddr & (PAGE_SIZE as u64 - 1))) as usize,
-                    );
-                    if let Some(f) = exe_file {
-                        new_addr_space.pin_vma_file(vma_start as usize, f.clone());
-                    }
-                    let seg_pages = vma.page_count() as u64;
-                    let _ = vma_mgr.add(vma);
-                    new_addr_space.add_total_vm(seg_pages);
 
                     // perf MMAP2 sideband: one record per executable
                     // image segment (hiperf symbolization; gated on a
@@ -1231,17 +1290,13 @@ pub(crate) fn do_execve_elf(
                 // Page-align the size
                 let raw_size = interp_max - interp_min;
                 let interp_size = (raw_size + PAGE_SIZE as u64 - 1) & !(PAGE_SIZE as u64 - 1);
-                // Linux load_elf_interp parity: the interpreter's LOAD
-                // segments are FILE VMAs (vm_file = the interp file) with
-                // per-segment permissions and pgoff. The old single flat
-                // R-X anonymous VMA over [INTERP_BASE, INTERP_BASE+size)
-                // lost fd/offset/path entirely — /proc/<pid>/maps never
-                // showed the interp, and rip-level forensics inside the
-                // ld.so span (the 0x3fbf08ad30/0x3fbf116dea families)
-                // could not convert a rip into a file offset. The image is
-                // still eagerly copied into private anon frames at exec;
-                // fd stays -1 (no fd-gated fault path activates) and the
-                // file identity lives on the pinned vm_file.
+                // The interpreter's LOAD segments are records of its
+                // file with per-segment permissions and offsets. The old
+                // single flat R-X anonymous VMA over
+                // [INTERP_BASE, INTERP_BASE+size) lost offset and path
+                // entirely: /proc/<pid>/maps never showed the interp, and
+                // a rip inside the ld.so span could not be converted
+                // into a file offset.
                 let mut prev_end = interp_base;
                 let mut added_any = false;
                 for i in 0..interp_ehdr.e_phnum as usize {
@@ -1278,27 +1333,17 @@ pub(crate) fn do_execve_elf(
                         if phdr.is_writable() { seg_flags.insert(VmaFlags::WRITE); }
                         if phdr.is_executable() { seg_flags.insert(VmaFlags::EXEC); }
                         seg_flags.insert(VmaFlags::PRIVATE);
-                        let mut vma = Vma::new(
-                            crate::mm::page::VirtAddr::new(seg_start as usize),
-                            crate::mm::page::VirtAddr::new(seg_end as usize),
+                        add_segment_records(
+                            &mut vma_mgr,
+                            &new_addr_space,
+                            seg_vaddr,
+                            phdr.p_filesz,
+                            phdr.p_memsz,
+                            phdr.p_offset - (phdr.p_vaddr & (PAGE_SIZE as u64 - 1)),
+                            interp_file,
+                            interp_bytes.len() as u64,
                             seg_flags,
                         );
-                        vma.set_type(VmaType::FileBacked);
-                        vma.set_origin(VmaOrigin::from_bits(VmaOrigin::EXEC));
-                        vma.set_file_fd(-1);
-                        vma.set_file_size(interp_bytes.len() as u64);
-                        // elf_map: file page mapped at seg_start is
-                        // p_offset - ELF_PAGEOFFSET(p_vaddr) — exact
-                        // rip->file_off arithmetic for forensics.
-                        vma.set_offset(
-                            (phdr.p_offset - (phdr.p_vaddr & (PAGE_SIZE as u64 - 1))) as usize,
-                        );
-                        if let Some(f) = interp_file {
-                            new_addr_space.pin_vma_file(seg_start as usize, f.clone());
-                        }
-                        let seg_pages = vma.page_count() as u64;
-                        let _ = vma_mgr.add(vma);
-                        new_addr_space.add_total_vm(seg_pages);
                         added_any = true;
                         prev_end = seg_end;
                     }

@@ -428,6 +428,8 @@ pub mod mprotect_walk;
 #[cfg(all(feature = "unit-test", feature = "x86_64"))]
 pub mod munmap_pieces;
 #[cfg(feature = "unit-test")]
+pub mod exec_segments;
+#[cfg(feature = "unit-test")]
 pub mod shm_remap_pages;
 #[cfg(feature = "unit-test")]
 pub mod ext4_instance_registry;
@@ -948,6 +950,7 @@ pub fn run_all_tests() {
     mprotect_walk::test_mprotect_walk();
     #[cfg(feature = "x86_64")]
     munmap_pieces::test_munmap_pieces();
+    exec_segments::test_exec_segments();
     shm_remap_pages::test_shm_remap_pages();
     ext4_instance_registry::test_ext4_instance_registry();
     exit_autoreap::test_exit_autoreap();
