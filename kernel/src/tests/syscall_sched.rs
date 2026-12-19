@@ -10,6 +10,9 @@
 
 use crate::syscall::sched::{
     sys_sched_yield, sys_getpriority, sys_setpriority,
+    sys_sched_setscheduler, sys_sched_getscheduler, sys_sched_setparam,
+    sys_sched_getparam, sys_sched_getattr, sys_sched_setattr,
+    sys_sched_rr_get_interval,
     PRIO_PROCESS, PRIO_PGRP, PRIO_USER, MIN_NICE, MAX_NICE,
     SCHED_NORMAL, SCHED_FIFO, SCHED_RR, SCHED_BATCH, SCHED_IDLE, SCHED_DEADLINE,
     SchedParam, SchedAttr,
@@ -36,6 +39,39 @@ pub fn test_syscall_sched() {
 
     // Test 5: Syscall numbers
     test_syscall_numbers();
+
+    // Test 6: pid_t is a 32-bit argument
+    test_negative_pid();
+}
+
+/// pid_t is a 32-bit argument: the upper half of the register that
+/// carries it is not part of it. A caller passing -1 leaves either
+/// 0x0000_0000_ffff_ffff (zero-extended, what a raw `syscall()` does)
+/// or 0xffff_ffff_ffff_ffff (sign-extended) in the register, and both
+/// must give EINVAL before any lookup (LTP sched_getparam03,
+/// sched_setparam04, sched_rr_get_interval03). A 64-bit read of the
+/// register misses the zero-extended form and reports ESRCH instead.
+fn test_negative_pid() {
+    const EINVAL: i64 = -22;
+    // A kernel address as the pointer argument: the pid check returns
+    // before it is looked at, and a check that no longer comes first
+    // reports EFAULT, not EINVAL.
+    const UNTOUCHED: u64 = 0xffff_8880_0000_0000;
+    let cases: [(&str, fn(crate::syscall::SyscallArgs) -> i64, crate::syscall::SyscallArgs); 7] = [
+        ("sched_setscheduler", sys_sched_setscheduler, [0, SCHED_NORMAL as u64, UNTOUCHED, 0, 0, 0]),
+        ("sched_getscheduler", sys_sched_getscheduler, [0, 0, 0, 0, 0, 0]),
+        ("sched_setparam", sys_sched_setparam, [0, UNTOUCHED, 0, 0, 0, 0]),
+        ("sched_getparam", sys_sched_getparam, [0, UNTOUCHED, 0, 0, 0, 0]),
+        ("sched_getattr", sys_sched_getattr, [0, UNTOUCHED, core::mem::size_of::<SchedAttr>() as u64, 0, 0, 0]),
+        ("sched_setattr", sys_sched_setattr, [0, UNTOUCHED, 0, 0, 0, 0]),
+        ("sched_rr_get_interval", sys_sched_rr_get_interval, [0, UNTOUCHED, 0, 0, 0, 0]),
+    ];
+    for (name, call, mut args) in cases {
+        for pid in [0x1_0000_0000_u64 - 1, u64::MAX] {
+            args[0] = pid;
+            test_assert_eq!(call(args), EINVAL, &alloc::format!("{} with pid {pid:#x} is EINVAL", name));
+        }
+    }
 }
 
 fn test_sched_yield() {
