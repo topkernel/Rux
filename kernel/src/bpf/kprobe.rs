@@ -120,7 +120,7 @@ pub(crate) mod layout {
     #[cfg(feature = "riscv64")]
     pub(crate) const PC_OFF: usize = 0x00; // epc
     #[cfg(feature = "aarch64")]
-    pub(crate) const PC_OFF: usize = 31 * 8; // pc (after regs[31])
+    pub(crate) const PC_OFF: usize = 32 * 8; // pc (after regs[31] and sp)
     /// Stack-pointer field offset in the blob (used by the
     /// instruction-level trampoline; the static-site fire carries no
     /// sp — asserted by the layout pins).
@@ -347,11 +347,14 @@ pub fn fire_static(name: &str, args: &[u64]) {
     };
     let mut blob = [0u8; layout::CTX_SIZE];
     let mut words: [(usize, u64); 6] = [(0, 0); 6];
-    for (i, a) in args.iter().take(6).enumerate() {
+    let n = args.len().min(words.len());
+    for (i, a) in args.iter().take(n).enumerate() {
         words[i] = (layout::ARG_OFF[i], *a);
     }
     let pc = site_pc(site);
-    build_blob(pc, &words, &mut blob);
+    // Only the arguments given: an unused entry is (0, 0), and offset 0
+    // is the first argument's register on aarch64.
+    build_blob(pc, &words[..n], &mut blob);
     fire_blob(site, &blob);
 }
 

@@ -856,24 +856,98 @@ fn patch_map_fd_test(insns: &mut [Insn], fd: i32) {
 fn kprobe_tests() {
     use crate::bpf::kprobe as kp;
 
-    // ---- ctx layout pins (the reference pt_regs contract) ----
+    // ---- ctx layout pins: the table against the trap frame the
+    // architecture saves ----
     #[cfg(feature = "x86_64")]
     {
-        test_assert_eq!(kp::layout::CTX_SIZE, 168, "bpf: kprobe ctx size 168 (x86_64)");
-        test_assert_eq!(kp::layout::ARG_OFF[0], 112, "bpf: kprobe arg0 at rdi (x86_64)");
-        test_assert_eq!(kp::layout::PC_OFF, 128, "bpf: kprobe pc at rip (x86_64)");
-        test_assert_eq!(kp::layout::RET_OFF, 80, "bpf: kprobe ret at rax (x86_64)");
+        type R = crate::arch::pt_regs::PtRegs;
+        let arg_off = [
+            core::mem::offset_of!(R, rdi),
+            core::mem::offset_of!(R, rsi),
+            core::mem::offset_of!(R, rdx),
+            core::mem::offset_of!(R, rcx),
+            core::mem::offset_of!(R, r8),
+            core::mem::offset_of!(R, r9),
+        ];
+        test_assert_eq!(
+            kp::layout::CTX_SIZE,
+            core::mem::size_of::<R>(),
+            "bpf: kprobe ctx is the trap frame (x86_64)"
+        );
+        test_assert_eq!(
+            kp::layout::ARG_OFF,
+            arg_off,
+            "bpf: kprobe args at rdi, rsi, rdx, rcx, r8, r9 (x86_64)"
+        );
+        test_assert_eq!(
+            kp::layout::PC_OFF,
+            core::mem::offset_of!(R, rip),
+            "bpf: kprobe pc at rip (x86_64)"
+        );
+        test_assert_eq!(
+            kp::layout::RET_OFF,
+            core::mem::offset_of!(R, rax),
+            "bpf: kprobe ret at rax (x86_64)"
+        );
     }
     #[cfg(feature = "riscv64")]
     {
-        test_assert_eq!(kp::layout::CTX_SIZE, 288, "bpf: kprobe ctx size 288 (riscv64)");
-        test_assert_eq!(kp::layout::ARG_OFF[0], 80, "bpf: kprobe arg0 at a0 (riscv64)");
-        test_assert_eq!(kp::layout::PC_OFF, 0, "bpf: kprobe pc at epc (riscv64)");
+        type R = crate::arch::pt_regs::PtRegs;
+        let arg_off = [
+            core::mem::offset_of!(R, a0),
+            core::mem::offset_of!(R, a1),
+            core::mem::offset_of!(R, a2),
+            core::mem::offset_of!(R, a3),
+            core::mem::offset_of!(R, a4),
+            core::mem::offset_of!(R, a5),
+        ];
+        test_assert_eq!(
+            kp::layout::CTX_SIZE,
+            core::mem::size_of::<R>(),
+            "bpf: kprobe ctx is the trap frame (riscv64)"
+        );
+        test_assert_eq!(
+            kp::layout::ARG_OFF,
+            arg_off,
+            "bpf: kprobe args at a0..a5 (riscv64)"
+        );
+        test_assert_eq!(
+            kp::layout::PC_OFF,
+            core::mem::offset_of!(R, epc),
+            "bpf: kprobe pc at epc (riscv64)"
+        );
     }
     #[cfg(feature = "aarch64")]
     {
-        test_assert_eq!(kp::layout::CTX_SIZE, 320, "bpf: kprobe ctx size 320 (aarch64)");
-        test_assert_eq!(kp::layout::ARG_OFF[0], 0, "bpf: kprobe arg0 at x0 (aarch64)");
+        type R = crate::arch::pt_regs::PtRegs;
+        let arg_off = [
+            core::mem::offset_of!(R, regs),
+            core::mem::offset_of!(R, regs) + 8,
+            core::mem::offset_of!(R, regs) + 16,
+            core::mem::offset_of!(R, regs) + 24,
+            core::mem::offset_of!(R, regs) + 32,
+            core::mem::offset_of!(R, regs) + 40,
+        ];
+        test_assert_eq!(
+            kp::layout::CTX_SIZE,
+            core::mem::size_of::<R>(),
+            "bpf: kprobe ctx is the trap frame (aarch64)"
+        );
+        test_assert_eq!(
+            kp::layout::ARG_OFF,
+            arg_off,
+            "bpf: kprobe args at x0..x5 (aarch64)"
+        );
+        test_assert_eq!(
+            kp::layout::PC_OFF,
+            core::mem::offset_of!(R, pc),
+            "bpf: kprobe pc at pc (aarch64)"
+        );
+        test_assert_eq!(
+            kp::layout::RET_OFF,
+            core::mem::offset_of!(R, regs),
+            "bpf: kprobe ret at x0 (aarch64)"
+        );
     }
 
     // ---- site table ----
@@ -884,16 +958,7 @@ fn kprobe_tests() {
     // ---- verifier: an arg0 read verifies at the kprobe ctx extent;
     // reads beyond it are rejected ----
     let read_arg0: Vec<Insn> = vec![
-        i(U::BPF_LDX | U::BPF_DW | 0x60, 0, 1, {
-            #[cfg(feature = "x86_64")]
-            {
-                112
-            }
-            #[cfg(not(feature = "x86_64"))]
-            {
-                80
-            }
-        }, 0),
+        i(U::BPF_LDX | U::BPF_DW | 0x60, 0, 1, kp::layout::ARG_OFF[0] as i16, 0),
         i(U::BPF_JMP | U::BPF_EXIT, 0, 0, 0, 0),
     ];
     {
@@ -947,16 +1012,7 @@ fn kprobe_tests() {
         let cntfd = crate::bpf::test_install_map_fd(cnt.clone()).expect("cnt fd");
 
         // The loader's capture program (arg0 → lastval + parity cell).
-        let arg0_off: i16 = {
-            #[cfg(feature = "x86_64")]
-            {
-                112
-            }
-            #[cfg(not(feature = "x86_64"))]
-            {
-                80
-            }
-        };
+        let arg0_off: i16 = kp::layout::ARG_OFF[0] as i16;
         let mut prog: Vec<Insn> = Vec::new();
         prog.push(i(U::BPF_LDX | U::BPF_DW | 0x60, 6, 1, arg0_off, 0));
         prog.push(i(U::BPF_ST | U::BPF_W | 0x60, 10, 0, -8, 0)); // key 0
@@ -1042,6 +1098,65 @@ fn kprobe_tests() {
             alloc::format!("bpf: kprobe parity cell 1 (0xdeadbeef, 3) got {}", c1).as_str()
         );
 
+    }
+
+    // ---- a static fire with two arguments: the program reads them at
+    // their registers and the site's pc at the frame's pc ----
+    {
+        let arg_off: [i16; 2] = [kp::layout::ARG_OFF[0] as i16, kp::layout::ARG_OFF[1] as i16];
+        let pc_off: i16 = kp::layout::PC_OFF as i16;
+        let lv = BpfMap::create(U::BPF_MAP_TYPE_HASH, 4, 8, 4, b"kpctx").expect("kpctx");
+        let fd = crate::bpf::test_install_map_fd(lv.clone()).expect("kpctx fd");
+        // r6 = ctx[pc] ^ ctx[arg0] ^ ctx[arg1] ^ 1, under key 0: every
+        // read must land on its own field for the value to come out.
+        let prog: Vec<Insn> = vec![
+            i(U::BPF_LDX | U::BPF_DW | 0x60, 6, 1, pc_off, 0),
+            i(U::BPF_LDX | U::BPF_DW | 0x60, 7, 1, arg_off[0], 0),
+            i(U::BPF_ALU64 | U::BPF_XOR | U::BPF_X, 6, 7, 0, 0),
+            i(U::BPF_LDX | U::BPF_DW | 0x60, 7, 1, arg_off[1], 0),
+            i(U::BPF_ALU64 | U::BPF_XOR | U::BPF_X, 6, 7, 0, 0),
+            i(U::BPF_ALU64 | U::BPF_MOV | U::BPF_K, 7, 0, 0, 1),
+            i(U::BPF_ALU64 | U::BPF_XOR | U::BPF_X, 6, 7, 0, 0),
+            i(U::BPF_ST | U::BPF_W | 0x60, 10, 0, -8, 0),
+        ];
+        let mut prog = prog;
+        prog.extend_from_slice(&imm64(1, U::BPF_PSEUDO_MAP_FD, 0, 0));
+        prog.extend(vec![
+            i(U::BPF_ALU64 | U::BPF_MOV | U::BPF_X, 2, 10, 0, 0),
+            i(U::BPF_ALU64 | U::BPF_ADD | U::BPF_K, 2, 0, 0, -8),
+            i(U::BPF_STX | U::BPF_DW | 0x60, 10, 6, -16, 0),
+            i(U::BPF_ALU64 | U::BPF_MOV | U::BPF_X, 3, 10, 0, 0),
+            i(U::BPF_ALU64 | U::BPF_ADD | U::BPF_K, 3, 0, 0, -16),
+            i(U::BPF_ALU64 | U::BPF_MOV | U::BPF_K, 4, 0, 0, 0),
+            i(U::BPF_JMP | U::BPF_CALL, 0, 0, 0, U::BPF_FUNC_MAP_UPDATE_ELEM as i32),
+            i(U::BPF_ALU64 | U::BPF_MOV | U::BPF_K, 0, 0, 0, 0),
+            i(U::BPF_JMP | U::BPF_EXIT, 0, 0, 0, 0),
+        ]);
+        let mut insns = enc(&prog);
+        patch_map_fd(&mut insns, fd as i32);
+        let mut p = crate::bpf::test_make_prog_typed(insns, U::BPF_PROG_TYPE_KPROBE)
+            .expect("slot kpctx");
+        let pid = p.id;
+        match verify::verify(&mut p, kp::layout::CTX_SIZE) {
+            Ok(()) => {}
+            Err(e) => panic!("kpctx prog verify: {} ({})", e.msg, e.errno),
+        }
+        close_test_fd(fd as i32);
+        crate::bpf::test_free_prog_slot(pid);
+
+        assert_eq!(kp::kp_attach(site, alloc::sync::Arc::new(p)), 0, "kp attach kpctx");
+        kp::kp_set_armed(site, true);
+        kp::fire_static("rux:uname", &[0x1234u64, 0x5678u64]);
+        kp::kp_set_armed(site, false);
+        kp::kp_detach(site);
+
+        let mut out = [0u8; 8];
+        assert_eq!(lv.lookup(&0u32.to_le_bytes(), &mut out), 0);
+        test_assert_eq!(
+            u64::from_le_bytes(out),
+            pc ^ 0x1234 ^ 0x5678 ^ 1,
+            "bpf: kprobe static fire carries its arguments and the site pc"
+        );
     }
 
     // ---- ret-probe blob contract: retval at the arch's return
