@@ -4,7 +4,7 @@
 //!
 //! Before 2026-12-19 the nodes did not exist, `HdfIoServiceBind` of the
 //! OH userspace returned NULL, and usb_host segfaulted in
-//! `DdkListenerMgrAdd` ten times in every boot.
+//! `DdkListenerMgrAdd` four times in every boot.
 
 use alloc::vec::Vec;
 

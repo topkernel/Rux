@@ -47,7 +47,8 @@
 //! the device manager to load the driver and has waited 200 ms. The USB
 //! PnP manager of usb_host then returns from its initialization before
 //! the listener list is made, and the next listener registration walks a
-//! NULL list head (usb_host segfaulted ten times in every boot).
+//! NULL list head (usb_host segfaulted four times in every boot, between
+//! 1.8 s and 2.0 s).
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
