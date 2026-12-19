@@ -8537,7 +8537,7 @@ pub mod riscv64 {
                 // x25600 faults for a 100 MB lib load). The guard is dropped before
                 // any read_at below (the R73 preemption/EXT4_BIG_LOCK pinch rule is
                 // about holding it across I/O, not about cloning an Arc under it).
-                let vm_file = if vma_type == VmaType::FileBacked && vma_file_fd >= 0 {
+                let vm_file = if vma_type == VmaType::FileBacked {
                     addr_space.get_vma_file(vma_start)
                 } else {
                     None
@@ -8560,6 +8560,11 @@ pub mod riscv64 {
                         inode_opt.as_ref().map(|i| i.get_size() as usize)
                     })
                     .unwrap_or(vma_file_size as usize);
+                // A file record reads its file: through the pin every
+                // mapping keeps, or through the descriptor number of one
+                // that keeps none. The records of an exec image have the
+                // pin and no number.
+                let reads_file = vma_file_fd >= 0 || vm_file.is_some();
 
                 // Verify permissions
                 let is_write = flags & FaultFlags::WRITE != 0;
@@ -8661,7 +8666,7 @@ pub mod riscv64 {
                 // entry-time snapshot (R-SC-RV64 above) — the effective size is the
                 // CURRENT inode size (a truncate after mmap shrinks it), falling
                 // back to the snapshot taken at mmap time.
-                if vma_type == VmaType::FileBacked && vma_file_fd >= 0 {
+                if vma_type == VmaType::FileBacked && reads_file {
                     if file_offset >= effective_size {
                         return MmFaultResult::BusError;
                     }
@@ -8809,14 +8814,14 @@ pub mod riscv64 {
                             // SAFETY: fresh exclusive page (INV-RE-ZP).
                             { unsafe { core::ptr::write_bytes(page_ptr, 0, PAGE_SIZE_USIZE) } };
 
-                            // Read file data if we have a valid fd
+                            // Read file data when the record reads a file
                             // (bounds use the CURRENT inode size when the pinned
                             // vm_file is available — a file grown by write(2) after
                             // the mmap must serve its new pages; the mmap-time
                             // snapshot stays only as a fallback: LTP mmapstress04
                             // mapped a 1-page file, grew it to 384 pages, and read
                             // stale zeros through the snapshot.)
-                            if vma_file_fd >= 0 {
+                            if reads_file {
                                 // R-SC-RV64: file, offset and size all come from the
                                 // entry-time snapshot; no VMA guard is taken here at
                                 // all (the R73 rule — never hold a guard across
@@ -18004,7 +18009,7 @@ irq_exit_maybe_preempt_kernel(regs_ref);
                 // end to bound its window; captured under the same entry guard
                 // snapshot.
                 let vma_end = vma.end().as_usize();
-                let vm_file = if vma_type == VmaType::FileBacked && vma_file_fd >= 0 {
+                let vm_file = if vma_type == VmaType::FileBacked {
                     addr_space.get_vma_file(vma_start)
                 } else {
                     None
@@ -18026,6 +18031,11 @@ irq_exit_maybe_preempt_kernel(regs_ref);
                         inode_opt.as_ref().map(|i| i.get_size())
                     })
                     .unwrap_or(vma_file_size) as usize;
+                // A file record reads its file: through the pin every
+                // mapping keeps, or through the descriptor number of one
+                // that keeps none. The records of an exec image have the
+                // pin and no number.
+                let reads_file = vma_file_fd >= 0 || vm_file.is_some();
 
                 // Verify permissions
                 if is_write && !vma_flags.is_writable() {
@@ -18137,7 +18147,7 @@ irq_exit_maybe_preempt_kernel(regs_ref);
                 // touch of the cut page to raise SIGBUS). The effective size is the
                 // CURRENT inode size (a truncate after mmap shrinks it), falling
                 // back to the snapshot taken at mmap time.
-                if vma_type == VmaType::FileBacked && vma_file_fd >= 0 {
+                if vma_type == VmaType::FileBacked && reads_file {
                     // Uses the entry-time captures (vma_start / vm_file /
                     // file_offset / effective_size) — see the dedup comment above.
                     {
@@ -18808,7 +18818,7 @@ irq_exit_maybe_preempt_kernel(regs_ref);
                 // have already returned, and SHARED VMAs never reach here at all
                 // (their W-in-place semantics belong to the dedicated arm).
                 if vma_type == VmaType::FileBacked
-                    && vma_file_fd >= 0
+                    && reads_file
                     && !is_write
                     && !vma_flags.contains(crate::mm::vma::VmaFlags::SHARED)
                 {
@@ -19229,8 +19239,8 @@ irq_exit_maybe_preempt_kernel(regs_ref);
                                 { unsafe { core::ptr::write_bytes(page_ptr, 0, PAGE_SIZE_USIZE) } };
                             }
 
-                            // Read file data if we have a valid fd
-                            if vma_file_fd >= 0 {
+                            // Read file data when the record reads a file
+                            if reads_file {
                                 // Read from file if within file bounds
                                 if file_offset < effective_size {
                                     // Prefer the VMA's pinned file (Linux vm_file):
@@ -23623,7 +23633,7 @@ pub mod aarch64 {
 
                 // Pinned vm_file (Linux vm_file semantics: the mapping must survive
                 // fd close).
-                let vm_file = if vma_type == VmaType::FileBacked && vma_file_fd >= 0 {
+                let vm_file = if vma_type == VmaType::FileBacked {
                     addr_space.get_vma_file(vma_start)
                 } else {
                     None
@@ -23643,6 +23653,11 @@ pub mod aarch64 {
                         inode_opt.as_ref().map(|i| i.get_size() as usize)
                     })
                     .unwrap_or(vma_file_size as usize);
+                // A file record reads its file: through the pin every
+                // mapping keeps, or through the descriptor number of one
+                // that keeps none. The records of an exec image have the
+                // pin and no number.
+                let reads_file = vma_file_fd >= 0 || vm_file.is_some();
 
                 // Verify permissions
                 if is_write && !vma_flags.is_writable() {
@@ -23666,7 +23681,7 @@ pub mod aarch64 {
 
                 // File-backed fault BEYOND the file's end is SIGBUS, not a zero page
                 // (twin filemap_fault contract: LTP mmap13 truncation shape).
-                if vma_type == VmaType::FileBacked && vma_file_fd >= 0 {
+                if vma_type == VmaType::FileBacked && reads_file {
                     if file_offset >= effective_size {
                         return MmFaultResult::BusError;
                     }
@@ -23699,7 +23714,7 @@ pub mod aarch64 {
                             // the shared file position is never touched (twin R71).
                             // SAFETY: fresh exclusive page (INV-AE-ZP).
                             { unsafe { core::ptr::write_bytes(page_ptr, 0, PAGE_SIZE_USIZE) } };
-                            if vma_file_fd >= 0 && file_offset < effective_size {
+                            if reads_file && file_offset < effective_size {
                                 // Prefer the VMA's pinned vm_file (the mapping fd may
                                 // already be closed — twin ld.so note).
                                 let file = vm_file.clone().or_else(|| {
