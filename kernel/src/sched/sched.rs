@@ -2254,50 +2254,17 @@ pub fn preempt_check_wake(task: *mut Task) {
             SchedPolicy::Fifo | SchedPolicy::Rr => check_rt_preempt(task, allowed, prefer),
             SchedPolicy::Deadline => check_dl_preempt(task, allowed, prefer),
             _ => {
-                // CFS: the vruntime-credit comparison is unusable as a
-                // wakeup gate in this tree — the sleeper-credit clamp
-                // (enqueue floor = min_vruntime − SCHED_LATENCY_NS) and
-                // the place-on-wake adjustments hold a freshly-pinged
-                // peer permanently a few ms of vruntime "behind" its
-                // running producer, so a raw check_cfs_preempt passes on
-                // EVERY wake of a ping-pong receiver and re-creates the
-                // per-record preempt dance (measured: parent +~10 ms
-                // vruntime jumps at requeue clamps, CHG probe 2026-10-31).
-                // Gate on the MEASURED wait instead: a wakee that last ran
-                // within one scheduling-latency window (its producer is
-                // mid-batch — IPC drains, log readers, socket pairs) is
-                // left to the slice/handoff machinery (the reference
-                // batches exactly this way); a wakee that waited a full
-                // latency window or more keeps its immediate preempt
-                // (the starvation/latency case the wakeup preemption
-                // exists for). exec_start holds the last PICK clock; at
-                // wake, sched_clock − exec_start ≈ last run + sleep, and
-                // the last run is µs-to-ms against a 6 ms threshold.
-                let se = crate::sched::edges::task_shared(task).sched_entity();
-                let exec_start = se.exec_start.load(core::sync::atomic::Ordering::Acquire);
-                let waited = crate::sched::fair::sched_clock().saturating_sub(exec_start);
-                // RT-plan R3 (docs/development/rt-kernel-plan.md): the D-14
-                // batch window was one full scheduling-latency window
-                // (6 ms), which quantized every fair wake that lost the
-                // idle-CPU race to the incumbent's slice end — the p2f
-                // khog canary read the full 10 ms tick with kpreempt=1
-                // armed (perf-gate-baseline.md: the canary row for the
-                // 977adb51 batch-peer gate + kpreempt re-land). The
-                // reference's own batching scale is the WAKEUP
-                // GRANULARITY, not the latency window: sub-granularity
-                // waits batch (the D-14 ping-pong win stays — a mid-batch
-                // producer's peer waits far below 0.7 ms), granularity-
-                // and-above waits preempt immediately. With the R1
-                // irq-exit hook armed (ABSENT now arms) the preempt lands
-                // at the incumbent's next irq-exit. Measured (p2fcanary,
-                // same-image same-binary A/B): khog futex wake->run
-                // median 28,135 -> 150 us (187x); quiet 43 -> 31 us;
-                // p1_null/p2_ctxsw/p5b_dgram flat.
-                if exec_start != 0
-                    && waited < crate::sched::fair::SCHED_MIN_GRANULARITY_NS
-                {
-                    return;
-                }
+                // The vruntime comparison decides alone: a wakee more
+                // than one wakeup granularity behind the incumbent
+                // preempts it at once. A measured-wait gate used to stand
+                // here (divergence D-14, retired): a wakee that had last
+                // run less than one granularity earlier never preempted
+                // and ran only when the incumbent reached a scheduling
+                // point in its favor. A parent pinned on one CPU with
+                // the child that signals it handled 40 signals a second
+                // and 73,766 without the gate (probe sigrate); LTP
+                // starvation, children waiting for each other's wakeups,
+                // was killed by its time limit.
                 check_cfs_preempt(task, allowed);
             }
         }
