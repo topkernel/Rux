@@ -396,6 +396,8 @@ pub mod sysfs_links;
 #[cfg(feature = "unit-test")]
 pub mod evdev_props;
 #[cfg(feature = "unit-test")]
+pub mod hdf_service;
+#[cfg(feature = "unit-test")]
 pub mod ext4_reservation;
 #[cfg(feature = "unit-test")]
 pub mod evdev_absinfo;
@@ -913,6 +915,9 @@ pub fn run_all_tests() {
 
     test_group_start("evdev_props");
     evdev_props::test_input_device_property_bitmap();
+
+    test_group_start("hdf_service");
+    hdf_service::test_hdf_service();
 
     ext4_reservation::test_ext4_write_reservation();
 
