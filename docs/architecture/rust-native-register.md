@@ -1521,3 +1521,59 @@ against 5852 and 6457 ns on the base kernel, the other per-operation
 rows within 15 percent of the base kernel's in either direction. The
 band's own cost does not show in the null call: 62 and 73 against 72
 and 67 ns.
+
+
+## Z. One file, three engines: the dirty bit handed over at collection, write-back frames kept counted, and lock-free extent-tree walks validated by a section counter (stack16 lane, 2026-12-18, evidence-backed)
+
+**Engineering, not translation.** The reference keeps a page's state in
+flags under the page lock (`PG_dirty`, `PG_writeback`), gives the
+inode's tree a reader-writer lock of its own (`i_data_sem`), and makes
+`filemap_write_and_wait_range` wait on each page's write-back bit.
+Rux's page cache keeps a frame's state in words of its own, and the
+ext4 big lock already serializes every writer of every tree. The round
+built on that instead of adding locks:
+
+- *A bit with one owner.* A flush that collects a frame takes its
+  dirty bit and leaves a counted `writeback` mark (`WRITEBACK_FRAMES`
+  per cache, a counter per inode). "Is a flush of this file in
+  flight?" is one load; "has this frame been written?" is the mark;
+  no completion path clears a bit it did not set. A write that lands
+  in the frame during the flight finds no bit to set idly and marks
+  the frame dirty through a dedicated entry (`redirty_if_in_writeback`).
+- *A write-back entry of its own* (`ext4_writeback_at_core`): the
+  range is cut at the file's current end under the lock a truncate
+  takes, and at the first page that is no longer the cache's live
+  frame. An extending write and a write-back stop being the same
+  function with a flag.
+- *Walks validated, not locked* (`extent::tree_read`): one word
+  (`TREE_STATE`: sections in progress, generation), a guard the
+  compiler keeps on its task (`TreeWrite` is `!Send`), and a reader
+  that pays two atomic loads on the fast path. The writers, already
+  under the big lock, open a section with two atomic adds and no new
+  lock order to keep (INV-LOCK-15).
+
+**Mechanism.** `fs/page_cache.rs`: the `writeback` mark,
+`WRITEBACK_FRAMES`, `wait_writeback_idle`, `wait_all_writeback_idle`,
+`frame_is_live`, `writeback_wait_possible`. `fs/ext4/file.rs`:
+`ext4_writeback_at_core`, `ext4_write_and_wait_range`, the cut at the
+live frame. `fs/ext4/extent.rs`: `TREE_STATE`, `TreeWrite`,
+`tree_read`. `fs/bio.rs`: the eviction that writes its victim while it
+is still hashed. Tests: `kernel/src/tests/page_cache_writeback.rs`
+(28 assertions), `kernel/src/tests/extent_tree_read.rs` (5 cases, 11
+assertions); the `ftlike` and `diostale` probes of the archive.
+
+**Measured evidence.**
+- Before: LTP ftest01, ftest05 and ftest07 FAIL on main in the last
+  three full scans; `ftlike` with five children fails 3 to 5 of them
+  in every run; LTP dio_read FAIL once the write-back changes were in
+  (before the last three fixes); `diostale` with one chunk: PASS on main's debug kernel,
+  with four: PASS in two runs. writev03: `DEADLOCK: spinlock stuck`.
+- After: `ftlike` PASS in eight runs on the debug kernel and five on the release kernel: three children on one CPU, five on two, eight, and with a child holding 900 MB; `diostale` 10 of 10 runs PASS (one chunk and four); ftest01,
+  ftest05, ftest07 and dio_read PASS in the lists (the full list on main's scan image and runner: 1144 PASS against main's 1137).
+- Cost of the walks, same host, release kernels, pbench boards with
+  equal `p1_null` and `p1_clock` rows, this tree against main
+  `8766d5125`: `p6_stat`, `p6_openclose`, `p6_read_cached` and `p6_append` within 1.5 percent; `p6_getdents` +2.5 percent; `p6_mkdrmdir` and `p6_unlink` medians 41.5 against 43.5 and 12.2 against 11.1 µs over the reruns
+
+**Guard.** Tier 2's fs rows; LTP ftest01, ftest05, ftest07, dio_read,
+writev03 and the fsync and msync families in the full list; the two
+probes; INV-LOCK-14 and INV-LOCK-15 in `docs/architecture/lock-ordering.md`.

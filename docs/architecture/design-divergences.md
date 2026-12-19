@@ -1902,3 +1902,55 @@ still pay it.
 **Guard.** `scripts/test/etedge_boot.py` for the file types it covers.
 A file type that is poll-capable and not in its rows is not covered.
 
+---
+
+
+## D-40: Extent-tree walks without a lock, validated against the writers (a section counter in the seqcount discipline)
+
+**Design.** Three readers walk an ext4 extent tree with no lock on it:
+a direct read (`fs/ext4/file.rs`, `ext4_dio_read_batched` and its
+per-block serve), the probe of an indexed directory (`htree.rs`,
+`dx_find_entry`), and the kernel's reader of a file by path. Every
+change of a tree opens a section (`extent::TreeWrite`): the editors of
+the extent engine and of the indirect-block engine, the publication of
+a root into the cached copy of an inode, and the paths that hold a
+tree between two edits of theirs. A walk runs inside `tree_read`
+(`fs/ext4/extent.rs`), which loads one word before and after and keeps
+the result only when the word did not move and no section was open at
+the start. A reader that keeps meeting a writer waits on
+EXT4_BIG_LOCK, which every writer holds; a reader that cannot sleep
+walks unvalidated after a short spin. The reference takes the inode's
+`i_data_sem` for read in every `ext4_map_blocks` caller and for write
+in every changer of the tree (fs/ext4/extents.c, fs/ext4/inode.c).
+
+**Advantage.** A lookup's fast path is two atomic loads and no lock:
+no queue is joined, no owner is written, nothing is preempted. The
+writers already hold the big lock and pay two atomic adds per section
+instead of a second lock to keep in order. The word and the guard are
+safe Rust (the guard cannot leave the task that made it: `TreeWrite`
+is not `Send`), and the guard's scope is the section, so a path that
+returns early cannot leave a section open. The guard is type-level
+where the reference relies on review: a tree editor that forgets its
+`TreeWrite` shows in its diff, next to the editors that open one at
+their first line.
+
+**Compatibility evidence.** No guest-visible interface changes. The
+walks that met a writer returned an error (LTP dio_read: a short read
+traced to the per-block lookup returning EIO) or a block that was not
+the file's; with the validation the `diostale` probe passes 10 of 10 runs on the kernel of the round
+and LTP dio_read passes in the lists with main's runner. Unit tests:
+`kernel/src/tests/extent_tree_read.rs`, 5 cases, 11 assertions. The
+full LTP list: dio_read, dio_truncate and dio_sparse PASS on main's scan image with main's runner..
+
+**Known cost.** Two atomic loads per lookup for every lock-free
+walker and two atomic adds per section. The counter counts sections
+of every tree, so a reader of one inode's tree can be made to walk
+again by a section on another inode's tree; past its budget it waits
+on the big lock, which is also where the reference's reader would wait
+(on `i_data_sem` of its own inode only). A caller that holds a
+spinlock gets an unvalidated walk after 200 attempts, which is what
+every walk was before. Measured on pbench beside main `8766d5125` (release kernels, same host, equal `p1_null` and `p1_clock` rows): `p6_stat` 0.351 against 0.351 µs, `p6_getdents` 31.99 against 31.20 µs (+2.5 percent), `p6_read_cached` 0.872 against 0.882 µs, `p6_openclose` 0.651 against 0.661 µs; the tree after the fourteen commits of the walk's round read `p6_mkdrmdir` 27.7 to 49.7 µs and `p6_unlink` 9.45 to 10.13 µs against main's 32.0 to 45.9 and 10.34 to 11.13 µs. No row of the board shows the two loads.
+
+**Guard.** INV-LOCK-15 (`docs/architecture/lock-ordering.md`) for the
+locks a walker may hold; the `diostale` probe and LTP dio_read of the
+round's list; the fs rows of pbench (Tier 2).

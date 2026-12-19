@@ -167,6 +167,7 @@ block-scoped to the two counter updates.
 | INV-LOCK-12 | The process tree lock (task.rs `PROCESS_TREE_LOCK`) is taken in task context only, never from a hardirq or a softirq; the threads parked in wait4/waitid sit on one queue of the thread group (`SignalStruct::wait_chldexit`), so waking them walks no ring and takes no tree lock | kernel/src/process/exit.rs `wake_group_chldexit`; the suite test `the child-exit wait queue of a thread group`; see "Process tree lock" below |
 | INV-LOCK-13 | The loop device's binding lock (`LoopDev.file`, a spinlock) guards the binding alone; the three management ioctls run under EXT4_BIG_LOCK and nothing that can block (the reuse-row drop, the buffer-cache invalidate, the release of the backing file) runs with the binding lock held | kernel/src/drivers/loop_dev.rs `loop_set_fd`, `loop_clr_fd`, `loop_change_fd`; see "Loop device management" below |
 | INV-LOCK-14 | No task waits for a write-back to end (`PageCache::wait_writeback_idle`, `wait_all_writeback_idle`) with a spinlock held, with preemption disabled, or with EXT4_BIG_LOCK held: the flush it waits for takes the big lock for its write | fs/page_cache.rs (`writeback_wait_possible`); fs/ext4/file.rs `ext4_write_and_wait_range`, `ext4_setattr`, `ext4_fallocate_on`; see "Waiting for write-back" below |
+| INV-LOCK-15 | A walk of an extent tree that runs without EXT4_BIG_LOCK goes through `extent::tree_read` and may end by taking EXT4_BIG_LOCK; such a caller holds nothing but locks ordered before the big lock (VFS_MUTATION_LOCK, the lock of the file description, the loop device's I/O lock), and a caller that holds a spinlock or has preemption disabled never waits for a writer | kernel/src/fs/ext4/extent.rs `tree_read`, `TreeWrite`, `TREE_STATE`; see "Tree walks without the big lock" below |
 
 ## Typed lock keys (the hierarchy as types, 2026-10)
 
@@ -497,5 +498,41 @@ called before `ext4_sync_file` locks; sync(2) waits between two passes
 of `flush_all_dirty`, holding nothing. A caller that holds a spinlock
 or has preemption disabled gets no wait (`writeback_wait_possible`).
 
-**Document Version**: v1.5
-**Last Updated**: 2026-12-17
+### Tree walks without the big lock (2026-12-18, INV-LOCK-15)
+
+The extent trees change under EXT4_BIG_LOCK: the extent engine's
+editors, the indirect-block engine's, the publication of a root into
+the cached copy of an inode, and the paths that hold a tree between two
+edits of theirs (a punch, a truncate, fallocate, the removal of an
+inode's blocks) each open a section (`extent::TreeWrite`) inside the
+lock. Three kinds of reader walk a tree without the lock: a direct
+read, the probe of an indexed directory, and the kernel's reader of a
+file by path. The walk is validated against the sections
+(`extent::tree_read`): its result is used only when no section ran
+from the start of the walk to its end.
+
+A reader that keeps meeting a writer waits for the big lock, which
+every section's writer holds until its change is complete. So the
+reader may take EXT4_BIG_LOCK, and it holds at that point one of three
+things: nothing, VFS_MUTATION_LOCK, or the lock of the file description
+it reads (`File::io_lock`; a loop request adds the loop device's I/O
+lock in front of it). That is the order the cached read already keeps
+when it takes the big lock on a miss, and nothing takes the lock of a
+file description under the big lock: the lock is taken in the read,
+write and fault-population entries only.
+
+A caller that holds a spinlock, or runs with preemption disabled,
+cannot sleep on the big lock and must not wait a writer out either:
+the writer may be waiting for that spinlock inside its section. It
+walks without the validation after a short spin, as every walk ran
+before there was one. The callers of the walks found by reading the
+code hold a sleeping lock or none; the branch is there for a caller
+that holds a spinlock, which is the case the rule above is about.
+
+The retry budget of a reader that may sleep is small (2000 attempts):
+a section of an editor ends in microseconds, and a longer one belongs
+to a task that holds the big lock until it is done, so the reader
+sleeps there instead of spinning.
+
+**Document Version**: v1.6
+**Last Updated**: 2026-12-18

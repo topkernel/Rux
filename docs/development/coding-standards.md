@@ -397,6 +397,24 @@ Review for:
       finds no row? Where a row is never released (objects that live for
       the life of the boot), does the table grow?
 
+18. A deferred release hands the object over: the queue that carries it
+    has no cap and drops nothing. Incident (2026-12-13 to 19,
+    `kernel/src/mm/vmap_stack.rs`): a dead task's stack waited in a
+    queue of at most 1024 entries, the oldest entry fell out when the
+    queue was full, and with it the stack and its five pages. LTP fork13
+    forks and reaps 17,000 times a second; the whole arena (43,691
+    stacks, 854 MB) was gone in under three seconds and every later test
+    of the list ran with 13 MB of free memory (ftest01, ftest05 and
+    ftest07 read chunks of zeros). The reference frees the stack behind
+    an RCU grace period (`free_thread_stack`, `thread_stack_delayed_free`,
+    `thread_stack_free_rcu`) and counts nothing; the release here has
+    the same shape. `kstackleak` is the reproducer: 60,000 forks,
+    optionally paced (`ksl_rate=`).
+- [ ] Any queue that carries an object to a later free or reuse: can an
+      entry be dropped (a cap, a time box)? If the producer can outrun
+      the consumer, does the release have the reference's shape
+      (rule 18)?
+
 ## 3. Concurrency and lock discipline
 
 `docs/architecture/lock-ordering.md` holds the INV-LOCK-* invariants;
@@ -779,6 +797,71 @@ Review for:
       the fields a walker reads set before the insertion, under the
       walker's lock (rule 20)? Any lookup that patches a record right
       after an insert?
+
+21. A write-back writes no block past the file's current end, and
+    reads that end under the lock a truncate takes. A size change is
+    stored into every copy of the inode's size (the inode table and
+    the cached copy) under one lock. Incident (2026-12-16 to 18,
+    `kernel/src/fs/ext4/file.rs`, `fs/ext4/mod.rs`): the flush engine
+    read the file's size outside EXT4_BIG_LOCK; a truncate that ran
+    before the write freed the blocks, and the write core took the page
+    for an extension, allocated blocks past the end and grew the file
+    (LTP ftest01, ftest05, ftest07: five processes that truncate and
+    write files of their own). A truncate that stored its new size into
+    the inode table only was undone by the delayed-allocation guard,
+    which saw dirty pages beyond the new size and raised the cached
+    size back; fstat reported the size before the truncate for good.
+    `scripts/test/ftlike_boot.py` is the reproducer.
+- [ ] A write-back or an allocation under the big lock: was the file's
+      current end read under that lock (rule 21)? Does a test truncate
+      from other processes while a flush runs?
+22. The dirty bit of a page-cache frame has one holder at a time, and
+    a caller that promises bytes on the device waits for the write-backs
+    in flight (INV-LOCK-14). Incident (2026-12-16 to 18,
+    `kernel/src/fs/page_cache.rs`, `fs/ext4/file.rs`, `syscall/file.rs`,
+    `syscall/memory.rs`): a flush left the dirty bit on a frame it had
+    collected; the truncate's own flush found the frame pinned by that
+    flush, could not clear the bit, and the frame stayed dirty. A write
+    into a frame under write-back set no bit: the flush wrote the old
+    bytes and the new ones never reached the device. fsync,
+    msync(MS_SYNC), sync_file_range, a direct read's pre-flush and
+    sync(2) returned while a flush of the same file was in flight. The
+    unit tests are `kernel/src/tests/page_cache_writeback.rs`; LTP
+    ftest01, ftest05, ftest07 and dio_read are the tests.
+- [ ] Any state a flush and its caller both look at (a dirty bit, an
+      in-flight count): does one of them own it at each step, and does
+      every caller that promises device content wait for the flushes in
+      flight (rule 22, INV-LOCK-14)?
+23. A walk of a tree that changes under a lock is taken under that
+    lock or validated against the writers, and a block's mapping is
+    published after the block's content is in place. Incident
+    (2026-12-17, `kernel/src/fs/ext4/extent.rs`, `indirect.rs`,
+    `file.rs`): direct reads and the probes of indexed directories
+    walked the extent tree with no lock while a write-back changed it
+    under the big lock (a root copied one word at a time into the
+    cached inode, leaf blocks changed in place in their buffers); a
+    walk came back with an error and the read ended short, or with a
+    block that was not the file's. The write core inserted the new
+    extent before it made the block's buffer dirty; a direct read in
+    that window found no buffer or a clean one, took the block for
+    "bytes on the device", and read what it held before the write. LTP
+    dio_read and the `diostale` probe found both; the unit tests are
+    `kernel/src/tests/extent_tree_read.rs`. INV-LOCK-15 names the locks
+    such a walker may hold.
+- [ ] Any tree or index walked without the lock its writers take: is
+      the walk validated (`extent::tree_read`), and does the caller
+      hold only what INV-LOCK-15 allows (rule 23)?
+24. An eviction keeps an entry visible until the write it owes has
+    landed. Incident (2026-12-17, `kernel/src/fs/bio.rs`): `evict_one`
+    removed a dirty buffer from the hash and then wrote it; a reader
+    that looked the block up in that window found no buffer and read
+    the device, where the block still held its old content (LTP
+    dio_read; the `diostale` probe with four chunks of 32 MiB, a file
+    larger than the buffer cache).
+- [ ] Any publication where a reader takes "absent" for "on the
+      device" (a new block's extent before its buffer, an evicted entry
+      before its write): are the bytes in place and visible before the
+      mapping is published (rules 23 and 24)?
 
 ## 4. Scheduler and task lifecycle
 
@@ -1876,6 +1959,31 @@ Rules:
       default entry of the table it reads a different value from the
       explicit setting the rule looks for (rule 53)?
 
+54. An operation taken from the reference carries every step of it, and
+    each step is read in the reference's source before the port is
+    called complete. Incident (2026-12-17 to 19,
+    `kernel/src/fs/ext4/extent.rs`): `ext4_ext_insert_written` put a
+    new extent into the covering leaf of a tree with a leaf level and
+    stopped there. The reference calls `ext4_ext_correct_indexes` after
+    such an insert: the index entry that points at the leaf takes the
+    leaf's first extent as its key. A write left of every key went to
+    the leaf's first slot with the key unchanged, a lookup of a block
+    left of every key is a hole, and the block held bytes no lookup ever
+    found. `exthole` is the reproducer (it needs no memory pressure).
+- [ ] An operation taken from the reference: is every call the
+      reference makes after it (a correction, an index update) here
+      too (rule 54)?
+55. A copy of a record that leads its on-disk image is not lowered by a
+    refresh from the disk. Incident (2026-12-18,
+    `kernel/src/fs/ext4/file.rs` `refresh_cached_vfs_inode`): the write
+    core's tail copied the disk inode's size into the cached inode; the
+    disk size lags while buffered writes are not flushed, and a
+    write-through under memory exhaustion stored it. fstat reported less
+    than the file's end. The cached size is the larger of the two; only
+    a truncate lowers it.
+- [ ] Does a refresh from the disk ever lower a cached value that is
+      ahead of it (rule 55)?
+
 ## 6. Error handling and panic discipline
 
 Safe Rust turns most corruption classes into loud panics — that is the
@@ -2122,6 +2230,18 @@ Review for:
 - [ ] OH boot verdict taken on the stock flow, lock screen as the
       criterion?
 - [ ] A boot fix or revert booted on the stock flow before the push?
+
+15. A reproducer of a data defect reads the data back from behind the
+    cache the defect can hide in. A buffered read-back of a written
+    block passes while the page is in the page cache, whatever the
+    block mapping says: `exthole` fsyncs every write and reads the
+    block with O_DIRECT; `ftlike` gets a child that holds memory
+    (`ftl_press=`), so that the pages the test writes are flushed and
+    evicted at once. LTP ftest01, ftest05 and ftest07 passed in their
+    replays and failed in the full list for that reason (2026-12-18 and
+    19).
+- [ ] A reproducer of a data defect: does its read-back go around the
+      cache the defect can hide in (rule 15)?
 
 ## 10. Build, images, and runtime infrastructure
 

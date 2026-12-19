@@ -7166,3 +7166,138 @@ disk. The kernel commits were gated on the tree before its history was
 rewritten (`96851a297`); its kernel code outside the tests is the
 landing tree's, and the second form of the runner was gated again with
 the full list.
+
+
+## Truncate and write-back round (2026-12-18): a write-back grew a
+## truncated file back, a flush cleared a dirty bit it no longer owned,
+## and a direct read reached the device before a write-back's new bytes
+## (stack16 lane)
+
+Evidence: LTP on x86_64 with KVM, ftest01, ftest05, ftest07, dio_read
+and writev03 alone and in the lists, before and after; the `ftlike`
+and `diostale` reproducers; the unit suites of the three architectures;
+the full LTP list against the last accepted run; the gate. Report:
+`docs/test/2026-12-18-truncate-writeback-and-direct-read.md`.
+
+1. **A write-back writes no block past the file's current end, read
+   under the lock a truncate takes** (`38852fc91`, `f249ab6b9`,
+   `7cd553452`). The flush engine judged its pages against the file's
+   size before it took EXT4_BIG_LOCK. A truncate that ran in between
+   freed the blocks, and the write took the page for an extension: a
+   block allocated where the freed one was, the file grown back to the
+   page's end, and a chunk the test had truncated away reading back
+   its previous contents. A truncate also left the cached copy of the
+   inode at the old size, and the delayed-allocation guard raised it
+   back when dirty pages lay beyond the new size: fstat reported the
+   size before the truncate. LTP ftest01, ftest05 and ftest07 fail on
+   main by this; 3, 4, 4 and 5 of 5 children failing in four runs on main on main, PASS in eight runs on the debug kernel and five on the release kernel: three children on one CPU, five on two, eight, and with a child holding 900 MB after
+   (`ftlike`: five children, 3, 4, 4 and 5 of 5 failing in four runs
+   before).
+2. **The flush that collects a frame owns its dirty bit until the
+   frame is written** (`94c7ea5ad`, `b57ab229d`, `93efe347d`,
+   `0e9e77a63`, `eddea2018`). The bit used to be cleared when a flush
+   ended, whatever had happened to the frame: a write that landed in
+   the page during the flush set a bit that was already set, and the
+   completion cleared it, so the bytes stayed in the frame. A truncate
+   retired the pages another process's flush held, and the staged
+   bytes were dropped or landed in a freed block. Now the bit is taken
+   at the collection and a counted `writeback` mark stands in its
+   place; a truncate and a punch wait for the marks of the file; the
+   flush engine collects under the big lock; a write into a frame
+   under write-back marks it dirty again. 28 assertions in
+   `kernel/src/tests/page_cache_writeback.rs`.
+3. **A caller that promises bytes on the device waits for the
+   write-backs in flight** (`dfb1ddd5b`, `8cbae84af`; INV-LOCK-14).
+   fsync, msync(MS_SYNC), sync_file_range, a direct read's pre-flush
+   and sync(2) returned while a flush of the file was in flight, and
+   the device still held the old bytes of every page that flush
+   carried. The wait is taken before the caller has the big lock, and
+   never with a spinlock held.
+4. **The loop device's management ioctls run under the big lock**
+   (`c390e63d3`; INV-LOCK-13). LOOP_SET_FD and LOOP_CLR_FD took
+   EXT4_BIG_LOCK with the binding spinlock held; the flush of the
+   stacked filesystem held the big lock and waited for that spinlock.
+   LTP writev03 ended in `DEADLOCK: spinlock stuck`; now its four
+   phases pass (its four phases pass; it is slow (295 s without the runner's `-I 4`), on main as well).
+5. **A direct read returns the file's bytes** (`5f210f766`,
+   `6d27bb0ae`, `572681657`, `a0edee10e`; INV-LOCK-15). The write
+   core published a new extent before the block's buffer was dirty;
+   lock-free walks of the extent tree met the write-back changing it (a
+   short read traced to the per-block lookup returning EIO); a buffer
+   was unhashed before its eviction wrote it. LTP dio_read read the
+   bytes of the file's earlier life. The three ways showed on the
+   intermediate kernels of the round; dio_read and `diostale` pass
+   now, and main's kernel passes `diostale` too. 11 assertions in
+   `kernel/src/tests/extent_tree_read.rs`.
+6. **The lists.** The round's list: 88 PASS, 10 FAIL, 27 EXECFAIL, 6 TCONF, 2 TIMEOUT, against 86 PASS, 11 FAIL and one stuck row on main's kernel. The full LTP list:
+   1144 PASS, 166 FAIL, 27 CRASH, 2 TIMEOUT, 3 EXECFAIL, 4 WARN, 449 TCONF against main's 1137, 172, 26, 3, 3, 5, 449; eight rows better, no worse row that is a defect.
+
+**Performance.** Tier 1 on the release kernel: 25 of the 26 rows in band on the first boot (banners 1, panics 0, TERM 8, tick 100/s on both CPUs, null 56 ns, read 383 ns, write 72 ns, nanosleep p99 1.066 ms); `op_clock_gettime_avg_ns` read 108 ns against 85.5 ± 17.1, and by the rerun-once rule Tier 1 was taken again and read 84 ns, in band. The rerun's own row out of band was `fork_per_s` at 0.03 against 0.07 ± 0.01, a count of one to four forks in the window, which the first boot read at 0.07; the rerun ran with one other session's virtual machine on the host. Tier 2, same host, this tree's release kernel beside main `8766d5125`'s, the boards with equal `p1_null` and `p1_clock` rows (0.040 to 0.050 and 0.060 µs): 25 of the 28 compared rows within 4 percent or better. The first pair read `p6_mkdrmdir` 66.965 against 46.035 µs, `p6_unlink` 21.520 against 13.144 µs and `p6_write_fsync` 6289 against 5874 µs; four more boards of this tree and three of main were taken in one time window, with boards of the trees after 7, 14, 17 and 18 commits between them. Medians over all boards: `p6_mkdrmdir` 41.5 against 43.5 µs, `p6_unlink` 12.2 against 11.1 µs (+9.5 percent, inside the 20 percent band), `p6_write_fsync` 6078 against 6117 µs; one kernel's own boards spread as wide (the tree after 14 commits read 27.7 and 49.7 µs on `p6_mkdrmdir`), and the points after 7 and 14 commits read lower than both (28.9 to 33.7 µs). The first board was an outlier, not a regression.
+
+**The gate.** Builds of x86_64 (debug and release), riscv64 and
+aarch64, each commit of the series on the three architectures (45
+builds); the minimal-system boots at 2G, 4G and 8G; the riscv64 boot
+check; the unit suite on x86_64 (3414 passed), riscv64
+(3526 passed) and aarch64 (3264 passed and 3 failed; the three failures are
+the `kprobe` argument capture tests that fail on main too).
+
+## Stack release and extent index key round (2026-12-19): a dead
+## task's stack is dropped nowhere, a block the allocator mapped is
+## found by every later lookup, and the cached size is not lowered by a
+## refresh from the disk (stack16 lane)
+
+Evidence: LTP fork13, ftest01, ftest05 and ftest07 alone and in the
+full list, before and after; the `kstackleak`, `exthole` and `ftlike`
+reproducers on the kernels before and after; the unit suites of the
+three architectures; the gate. Report:
+`docs/test/2026-12-19-stack-release-and-extent-index-key.md`.
+
+1. **A deferred release hands the object over and drops nothing**
+   (`490332b94`). The release of a dead task's stack waited in a queue
+   of at most 1024 entries for half a timer tick, and the oldest entry
+   fell out when the queue was full, with the stack and its five pages.
+   LTP fork13 forks and reaps 17,000 times a second: the arena (43,691
+   stacks, 854 MB) was gone in under three seconds, the test failed
+   with `clone-fail errno 12`, and every later test of the list ran
+   with 13 MB of free memory; ftest01, ftest05 and ftest07 read chunks
+   back as zeros on main by this. The release has the reference's shape
+   (CONFIG_VMAP_STACK: `call_rcu`, a queue without a cap, a reaper on a
+   wait queue). fork13: 1,000,000 forks TPASS in six boots (54 s),
+   MemFree after it 918,928 to 965,760 kB against 13,304 kB before.
+   `kstackleak` (60,000 forks as fast as possible): 855,244 kB lost on
+   the kernel before, 244 kB now (debug kernel) and 1,520 kB (release
+   kernel); paced at 5,000 forks a second the kernel before loses the
+   whole arena in 60,000 forks.
+2. **A block the allocator mapped is found by every later lookup**
+   (`135da8148`). A write into a hole left of every index key of a
+   tree with a leaf level went to the first leaf's first slot, and the
+   index entry above kept its old key: the lookup answered "hole" for
+   that block for good, and the file read zeros once the page had left
+   the cache. The index key is corrected after the insert as the
+   reference corrects it, at every depth. `exthole`: the three hole
+   blocks and a block in front of a tree of 1500 extents read as zeros
+   on the kernel before and read back now; the host passes. LTP
+   ftest01, ftest05 and ftest07: FAIL on main in the full list, PASS
+   now. `ftlike` with a child holding 900 MB: the chunk a child had
+   just written read back as zeros at step 78 in every run before, and
+   passes now in five runs (three with five children, two with one child reading every written chunk back).
+3. **The cached size leads the disk size or equals it** (`64dcfe566`).
+   The write core's tail copied the disk inode's size into the cached
+   inode; under memory exhaustion a write-through stored a size below
+   the file's end ("after writing chunk 64 the size is 1017856, the end
+   of the file is 0xf9000"). The cached size is the larger of the two;
+   only a truncate lowers it.
+4. **The lists.** The full LTP list on main's scan image with main's runner: 1144 PASS, 166 FAIL, 27 CRASH, 2 TIMEOUT, 3 EXECFAIL, 4 WARN, 449 TCONF against main's 1137, 172, 26, 3, 3, 5, 449. ftest01, ftest03, ftest04, ftest05, ftest07 and ftest08 FAIL to PASS, getrusage04 FAIL to PASS, msgstress01 WARN to PASS; fanotify13 is killed by the wall clock on both kernels, and send02 fails in main's scans as well and passes alone four times of four.
+
+**Performance.** Tier 1 on the release kernel: 25 of the 26 rows in band on the first boot (banners 1, panics 0, TERM 8, tick 100/s on both CPUs, null 56 ns, read 383 ns, write 72 ns, nanosleep p99 1.066 ms); `op_clock_gettime_avg_ns` read 108 ns against 85.5 ± 17.1, and by the rerun-once rule Tier 1 was taken again and read 84 ns, in band. The rerun's own row out of band was `fork_per_s` at 0.03 against 0.07 ± 0.01, a count of one to four forks in the window, which the first boot read at 0.07; the rerun ran with one other session's virtual machine on the host. Tier 2, same host, this tree's release kernel beside main `8766d5125`'s, the boards with equal `p1_null` and `p1_clock` rows (0.040 to 0.050 and 0.060 µs): 25 of the 28 compared rows within 4 percent or better. The first pair read `p6_mkdrmdir` 66.965 against 46.035 µs, `p6_unlink` 21.520 against 13.144 µs and `p6_write_fsync` 6289 against 5874 µs; four more boards of this tree and three of main were taken in one time window, with boards of the trees after 7, 14, 17 and 18 commits between them. Medians over all boards: `p6_mkdrmdir` 41.5 against 43.5 µs, `p6_unlink` 12.2 against 11.1 µs (+9.5 percent, inside the 20 percent band), `p6_write_fsync` 6078 against 6117 µs; one kernel's own boards spread as wide (the tree after 14 commits read 27.7 and 49.7 µs on `p6_mkdrmdir`), and the points after 7 and 14 commits read lower than both (28.9 to 33.7 µs). The first board was an outlier, not a regression.
+
+**The gate.** Builds of x86_64 (debug and release), riscv64 and
+aarch64, the three kernel commits on the three architectures each; the
+minimal-system boots at 2G, 4G and 8G; the riscv64 boot check; the
+reproducers 27 times; the unit suite on x86_64 (3414 passed),
+riscv64 (3526 passed) and aarch64 (3264 passed and 3 failed; the three
+failures are the `kprobe` argument capture tests that fail on main
+too); LTP's full list against main's scan of the same image and the
+same runner; Tier 1 and Tier 2 of the performance gate on the release
+kernel with the board of main's release kernel beside it; thirty boots
+of the stock OH image.

@@ -4,6 +4,35 @@ This document records important changes and fixes to the Rux kernel.
 
 ## [Unreleased]
 
+### 2026-12-19: a dead task's kernel stack was dropped at high fork rates (LTP fork13), and a write left of every index key of an extent tree was never found again (LTP ftest01, ftest05, ftest07 in the full list)
+
+Four commits on the round of the day before: `490332b94`,
+`135da8148`, `64dcfe566`, `adbcc9746`. Report:
+`docs/test/2026-12-19-stack-release-and-extent-index-key.md`.
+
+- The release of a dead task's stack waited in a queue of at most 1024
+  entries for half a timer tick; the oldest entry fell out when the
+  queue was full, with its stack and its five pages. LTP fork13 forks
+  and reaps 17,000 times a second: the arena (43,691 stacks, 854 MB)
+  was gone in under three seconds and every later test of the list ran
+  with 13 MB of free memory. The release has the reference's shape now
+  (`kernel/src/mm/vmap_stack.rs`): the stack goes through `call_rcu`,
+  the callback pushes it to a queue without a cap, and the reaper
+  sleeps on a wait queue. fork13: 1,000,000 forks TPASS in 54 s;
+  `kstackleak` loses 855,244 kB on the kernel before and 244 kB now.
+- `ext4_ext_insert_written` put a new extent into the covering leaf of
+  a tree with a leaf level and left the index entry above at its old
+  key; a lookup of a block left of every key is a hole, so the extent
+  was never found again. `ext4_ext_correct_indexes` lowers the key, as
+  the reference's does (`kernel/src/fs/ext4/extent.rs`). The `exthole`
+  probe reproduces it without memory pressure.
+- The write core's tail copied the disk inode's size into the cached
+  inode and could lower it below the file's end; the cached size is the
+  larger of the two now (`kernel/src/fs/ext4/file.rs`).
+- The full LTP list on main's scan image with main's runner: 1144 PASS, 166 FAIL, 27 CRASH, 2 TIMEOUT, 3 EXECFAIL, 4 WARN, 449 TCONF against main's 1137, 172, 26, 3, 3, 5, 449; ftest01, ftest03, ftest04, ftest05, ftest07 and ftest08 pass now. The unit suites: x86_64 3414 passed, riscv64 3526, aarch64 3264 (the three known `kprobe` argument capture tests fail).
+- Tier 1 25 of 26 rows in band on the first boot, clock_gettime 108 ns against a band to 102.6 (84 ns on the rerun, in band; the rerun's one row out of band was `fork_per_s` at 0.03, a row that counts one to four forks in the window); Tier 2 beside main on the same host: 25 of 28 rows within 4 percent or better, `p6_mkdrmdir` 41.5 against 43.5 µs, `p6_unlink` 12.2 against 11.1 µs and `p6_write_fsync` 6078 against 6117 µs as medians of the reruns.
+- Thirty boots of the stock OH image on the release kernel: 29 of 30 reached the lock screen (24 at 10.1 s, 1 at 10.0 s, 4 at 8.0 s after the kernel's first line), with no panic and no slow start. Every boot of the series has `usb_host` segfault four times between 1.8 s and 2.0 s (a NULL pointer in `DdkListenerMgrAdd`: its listener list had not been initialized); in 29 the fifth instance comes up. In boot 27 it did not, the boot never completed and the animation stayed. The same four segfaults are in the series of 2026-12-15 on a kernel without these rounds; the crash is an open item, and so is the one boot in thirty that does not recover from it.
+
 ### 2026-12-18: mmap published a file mapping without its file, SIGCHLD's default disposition read as SIG_IGN, and a segfault storm could park a CPU
 
 Eight commits, `f33cd0055`, `ec83d7a1c`, `1ad90edb0`, `df5924305`,
@@ -84,6 +113,58 @@ Five commits, `759132c6f`, `b491d46ea`, `80c239de4`, `e93b271a3` and
   commits built, against the last accepted run's 1129, 181, 26, 3 and
   449. kmsg01 is better in both; getrusage04 and select02, which are
   intermittent, moved once each.
+
+### 2026-12-18: a truncate and a write-back did not wait for each other (LTP ftest01, ftest05, ftest07), and a direct read reached the device before a write-back's new bytes (LTP dio_read)
+
+Sixteen commits, `38852fc91` to `511cdf3d6`. Report:
+`docs/test/2026-12-18-truncate-writeback-and-direct-read.md`.
+
+- A write-back read the file's size outside EXT4_BIG_LOCK. A truncate
+  that ran before the write freed the blocks, and the write took its
+  page for an extension: a block allocated where the freed one was and
+  the file grown back to the page's end. The write-back has an entry
+  of its own that cuts the range at the file's current end under the
+  lock, and stops at the first page that is no longer the file's
+  (`fs/ext4/file.rs`).
+- A truncate stored its new size in the inode table and the VFS inode,
+  not in the cached copy of the on-disk inode; the delayed-allocation
+  guard saw dirty pages beyond the new size and raised the cached size
+  back. The truncate stores all three (`fs/ext4/mod.rs`).
+- A flush keeps a frame in write-back until it has written it, and a
+  truncate or a punch waits for the write-backs of the file before it
+  takes the big lock; the flush engine collects under the lock. The
+  flush takes a frame's dirty bit when it collects the page, a write
+  into a frame under write-back sets it again, and a retired frame is
+  not revived under a flush. fsync, msync(MS_SYNC), sync_file_range,
+  a direct read's pre-flush and sync(2) wait for the write-backs in
+  flight (`fs/page_cache.rs`, `fs/ext4/file.rs`, `syscall/file.rs`,
+  `syscall/memory.rs`). Unit tests:
+  `kernel/src/tests/page_cache_writeback.rs` (28).
+- LOOP_SET_FD and LOOP_CLR_FD took a sleeping mutex under the loop
+  device's binding spinlock; LTP writev03 ended in
+  `DEADLOCK: spinlock stuck`. The management ioctls run under the big
+  lock (`drivers/loop_dev.rs`, INV-LOCK-13).
+- A direct read returned the bytes of a block's earlier life in three
+  ways: the write core published a new extent before the block's
+  buffer was dirty; lock-free walks of the extent tree met a
+  write-back changing it (a short read traced to a lookup returning
+  EIO); a buffer was unhashed before the eviction wrote it. The buffer
+  is made dirty first, a walk is validated against the tree's writers
+  (`TREE_STATE`, `TreeWrite`, `tree_read`; INV-LOCK-15), and the
+  eviction writes the victim while it is still hashed
+  (`fs/ext4/extent.rs`, `fs/bio.rs`). Unit tests:
+  `kernel/src/tests/extent_tree_read.rs` (11). The `diostale` probe is
+  in the archive.
+- The `ftlike` reproducer: 3, 4, 4 and 5 of 5 children failing in four runs on main, PASS in eight runs on the debug kernel and five on the release kernel: three children on one CPU, five on two, eight, and with a child holding 900 MB after.
+  `diostale`: one chunk PASS on main and 5 of 5 runs PASS after;
+  four chunks PASS in two runs and 5 of 5 runs PASS.
+- The unit suites: x86_64 3414 passed, riscv64 3526
+  passed, aarch64 3264 passed and 3 failed.
+- The targeted list of the round: 88 PASS, 10 FAIL, 27 EXECFAIL, 6 TCONF, 2 TIMEOUT against 86 PASS, 11 FAIL and 1 stuck row (POISON) on the same list on
+  main. The full LTP list: 1144 PASS, 166 FAIL, 27 CRASH, 2 TIMEOUT, 3 EXECFAIL, 4 WARN, 449 TCONF against the last accepted
+  run's 1137, 172, 26, 3, 3, 5 and 449. Eight rows better (ftest01, ftest03, ftest04, ftest05, ftest07, ftest08, getrusage04, msgstress01); the two worse rows (fanotify13, send02) are not defects of the round.
+- Performance: Tier 1 25 of 26 rows in band on the first boot, clock_gettime 108 ns against a band to 102.6 (84 ns on the rerun, in band; the rerun's one row out of band was `fork_per_s` at 0.03, a row that counts one to four forks in the window); Tier 2 beside main on the same host: 25 of 28 rows within 4 percent or better, the three slower rows of the first pair (`p6_mkdrmdir`, `p6_unlink`, `p6_write_fsync`) at 41.5 against 43.5, 12.2 against 11.1 and 6078 against 6117 µs as medians of the reruns.
+- Thirty boots of the stock OH image: 29 of 30 reached the lock screen (24 at 10.1 s, 1 at 10.0 s, 4 at 8.0 s after the kernel's first line), with no panic and no slow start. Every boot of the series has `usb_host` segfault four times between 1.8 s and 2.0 s (a NULL pointer in `DdkListenerMgrAdd`: its listener list had not been initialized); in 29 the fifth instance comes up. In boot 27 it did not, the boot never completed and the animation stayed. The same four segfaults are in the series of 2026-12-15 on a kernel without these rounds; the crash is an open item, and so is the one boot in thirty that does not recover from it.
 
 ### 2026-12-17: remap_file_pages kept a removed shared memory segment alive, and the ext4 instance registry stopped at eight filesystems
 
