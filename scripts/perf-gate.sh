@@ -206,7 +206,10 @@ EOF
 }
 
 # ---- preflight: sequential boots, at most this script's own QEMU ----
-foreign=$(pgrep -c qemu-system 2>/dev/null || echo 0)
+# pgrep -c prints 0 and exits 1 when it finds none: the former `|| echo 0`
+# appended a second zero, and the comparison below read "0<newline>0".
+foreign=$(pgrep -c qemu-system 2>/dev/null || true)
+foreign=${foreign:-0}
 if [ "$SKIP_BOOT" = "0" ] && [ "${foreign:-0}" -ge "${GATE_MAX_FOREIGN:-2}" ]; then
     echo "refusing to boot: $foreign foreign QEMUs already running (host capacity)" >&2
     exit 3
