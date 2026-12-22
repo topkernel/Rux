@@ -378,12 +378,18 @@ fn spawn(
 /// switches per execution, on top of every switch at a scheduling point
 /// and at a block. Without a bound loom's default is unbounded, and
 /// these scenarios do not finish.
+///
+/// `LOOM_MAX_PREEMPTIONS` in the environment replaces the three (loom
+/// reads it into the builder's `preemption_bound` field, which is a
+/// field, not a method).
 const PREEMPTIONS: usize = 3;
 
 fn model(f: impl Fn() + Sync + Send + 'static) {
-    loom::model::Builder::new()
-        .preemption_bound(Some(PREEMPTIONS))
-        .check(f);
+    let mut builder = loom::model::Builder::new();
+    if builder.preemption_bound.is_none() {
+        builder.preemption_bound = Some(PREEMPTIONS);
+    }
+    builder.check(f);
 }
 
 /// `rounds` cycles as task `pid`.
