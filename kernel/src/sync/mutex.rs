@@ -2,844 +2,232 @@
 //!
 //! Copyright (c) 2026 Fei Wang
 //!
-//! Sleeping mutex — the coarse-lock primitive (reference recipe).
+//! Sleeping mutex: the reference kernel's `struct mutex`
+//! (kernel/locking/mutex.c), with the two additions this kernel needs:
+//! recursion by the owner, and the hand-over to an RT-class waiter with
+//! its priority inheritance.
 //!
-//! This is the kernel's mutex for locks that may be held across blocking
-//! I/O (VFS_MUTATION_LOCK, EXT4_BIG_LOCK). It follows the reference
-//! kernel's locking discipline (see run notes of the fix-lostpark lane,
-//! "Design review vs the reference kernel"):
+//! # Shape
 //!
-//! - Rule 0: a lock that may be held across blocking I/O is a MUTEX,
-//!   not a spinlock. Holders of this lock may sleep in virtio I/O for
-//!   milliseconds at a time; waiters therefore park on a wait queue
-//!   instead of spinning preempt-disabled (a preempt-disabled spinner
-//!   cannot be preempted to run the holder — the LTP r2 WEDGE family).
-//! - Rule 1: spinlocks never sleep. The only spinlock here is the
-//!   internal `state` word, held for a few instructions and never
-//!   across I/O.
-//! - Rule 2: the sleeping slowpath is queue-based and wake-safe:
-//!   `prepare_to_wait` registers the waiter and sets its sleep state,
-//!   the park site is the waiter's OWN `schedule()`, and release wakes
-//!   the queue head (FIFO, wake-one handoff). No bare yield exists
-//!   anywhere in the acquire.
+//! One word, `owner`, holds the owner's pid and the flag bits:
+//! - `FLAG_WAITERS`: the wait list is not empty; an unlock has to look
+//!   at it.
+//! - `FLAG_HANDOFF`: the first waiter asked for the lock. The next
+//!   unlock does not free the lock; it makes that waiter the owner.
+//! - `FLAG_PICKUP`: the lock is that waiter's and it has not taken it
+//!   yet; no other caller can take it in between.
+//!
+//! A waiter adds itself to the end of the wait list under `wait_lock`,
+//! sets its sleep state and only then tries the lock. An unlock that
+//! finds `FLAG_WAITERS` set takes `wait_lock` and wakes the first
+//! waiter, or with `FLAG_HANDOFF` set, makes it the owner first. Both
+//! sides hold `wait_lock` for the list, so every waiter is either on
+//! the list with its sleep state set, where the unlock finds it, or
+//! still trying the lock itself. A free lock never has a sleeping
+//! waiter.
+//!
+//! Until 2026-12-19 the unlock handed a wake to one waiter of a wait
+//! queue while a waiter count kept later callers out. A release at a
+//! nested level woke the first waiter for nothing; when the outer
+//! release fell into the moment in which that waiter was off the
+//! queue, the wake was dropped and the count parked every later caller
+//! behind the free lock (LTP ftest01, ftest02 and ftest05 stopped the
+//! scan that way; docs/test/2026-12-19-sleep-mutex-handoff.md). The
+//! reference has no such window, and neither has this shape.
 //!
 //! # Context restrictions
 //!
-//! **NOT usable from interrupt context.** A waiter must be able to call
-//! `schedule()`; hardirq/softirq/NMI context may never sleep. Two
-//! defensive degradations are kept from the fs-era implementation
-//! (behavioral compatibility):
-//!   - no current task (very early boot, secondary harts): degrade to
-//!     pure spinning — single-CPU boot paths, the holder is on this CPU;
-//!   - preempt_count != 0 (caller inside a spinlock section — a lock
-//!     ordering bug): degrade to pure spinning rather than refuse, but
-//!     this path must never be reached deliberately; a task that holds
-//!     a spinlock and then acquires a sleeping mutex violates the
-//!     hierarchy in docs/architecture/lock-ordering.md.
-//!
-//! # Fairness (R84/R85 history, preserved)
-//!
-//! Wake-one alone is not a handoff: a fresh fast-path caller can barge
-//! past a woken-but-not-yet-scheduled waiter indefinitely under KVM's
-//! .so page-fault churn (the b139 starvation: 10+ s D-state waiters
-//! while holders cycled). The acquire therefore gates fresh sleepable
-//! callers on a waiters count (parked tasks + unspent wake tokens),
-//! the woken waiter spends its token as unconditional ownership
-//! (reference mutex HANDOFF in miniature), and an orphaned handoff
-//! (wake dropped on an empty queue) is recovered through a handoff
-//! epoch plus an anti-starvation self-wake timer. All of this is
-//! bounded-latency insurance: in normal operation tokens flow FIFO and
-//! the overrides never fire.
+//! **NOT usable from interrupt context.** A waiter has to be able to
+//! call `schedule()`; hardirq/softirq/NMI context may never sleep.
+//! Two degradations are kept for callers that cannot sleep:
+//!   - no current task (very early boot): the acquire spins;
+//!   - preempt_count != 0 (the caller is inside a spinlock section, a
+//!     lock-ordering bug; docs/architecture/lock-ordering.md): the
+//!     acquire spins instead of refusing, so the section is not left
+//!     half done. This must never be reached deliberately.
 //!
 //! # Recursion
 //!
-//! Recursive per task (owner pid + depth): a loop device backed by a
-//! file on another ext4 instance re-enters ext4 from inside the block
-//! layer while holding the big lock, so nested acquire by the SAME
-//! task is legal and the outermost guard releases.
+//! Recursive by owner: a loop device backed by a file on another ext4
+//! instance re-enters ext4 from inside the block layer while holding
+//! the big lock, so a nested acquire by the SAME task is legal and the
+//! outermost guard releases. The reference's mutex is not recursive;
+//! `depth` is this kernel's addition.
+//!
+//! # RT-class waiters
+//!
+//! `new_rt` locks take part in the kernel PI chain
+//! (sync/futex_pi.rs): an RT-class waiter registers with the owner's
+//! PI state when it parks, and an unlock hands the lock to the
+//! highest-priority RT-class waiter when one is queued (the reference's
+//! rtmutex mark_wakeup_next_waiter), to the first waiter otherwise.
 //!
 //! # Lock-ordering position
 //!
-//! This primitive sits OUTSIDE the spinlock hierarchy: it is taken in
-//! syscall/task context, may be nested inside another SleepMutex
-//! (VFS_MUTATION_LOCK -> EXT4_BIG_LOCK is the sanctioned order), and
-//! everything it protects is above the state spinlock. It must never
-//! be taken while holding any spinlock.
+//! `wait_lock` is taken in syscall/task context only, is never held
+//! across `schedule()`, and is taken before the run queue lock (the
+//! wake of the chosen waiter runs under it: a queued waiter cannot
+//! leave the list or exit while the lock is held). No run-queue path
+//! takes `wait_lock`. `owner` and `depth` are plain atomics.
 #![forbid(unsafe_code)]
 
-use crate::process::wait::WaitQueueHead;
+use core::ptr;
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+
+use crate::process::task::{SchedPolicy, Task, TaskState};
+use crate::sync::edges::{wait_link_tail, wait_next, wait_task, wait_unlink};
 use crate::sync::spinlock::Spinlock;
 
-struct SleepMutexState {
-    locked: bool,
-    owner: u32,
-    depth: u32,
-    /// Jiffies stamp of the outermost acquire — with the waiters'
-    /// tripwire below it names a holder that never releases (a leaked
-    /// lock after a synchronous kill inside the critical section parks
-    /// every later user in D-state forever).
-    acquired_at: u64,
-    /// R84 fairness: tasks parked on `wait` PLUS tasks holding an
-    /// unspent release() wake token. A task enters the count when it
-    /// first registers on the queue and leaves it in the same critical
-    /// section in which it takes the lock (token spend or sole-waiter
-    /// take). While nonzero, the fair fast path refuses fresh sleepable
-    /// acquirers.
-    waiters: u32,
-    /// R85: orphaned-handoff epoch. release() hands the lock to ONE
-    /// waiter via wake_up_one; when the queue is empty at that moment
-    /// (every counted waiter is mid-loop between finish_wait and its
-    /// next prepare_to_wait) the wake is dropped and the lock sits FREE
-    /// behind a nonzero `waiters` with nobody left to wake it. Each such
-    /// drop bumps this epoch: a waiter whose registration snapshot of the
-    /// epoch predates the bump may take the free lock at its
-    /// re-check, so an orphaned handoff is recovered by the FIRST
-    /// mid-loop waiter to re-register.
-    handoff_epoch: u64,
-    /// R6 (rt mode only): RT-class waiters currently parked with a PI
-    /// entry registered (advisory trigger for the hi-priority handoff
-    /// wake and the boost routing — the PI state's own waiter list is
-    /// the authoritative set; drift here can only ever fall back to
-    /// the plain FIFO wake, never corrupt state).
+/// The wait list is not empty (the reference's MUTEX_FLAG_WAITERS).
+const FLAG_WAITERS: usize = 1;
+/// The first waiter asked for the lock (MUTEX_FLAG_HANDOFF).
+const FLAG_HANDOFF: usize = 2;
+/// The lock was handed to a waiter that has not taken it yet
+/// (MUTEX_FLAG_PICKUP).
+const FLAG_PICKUP: usize = 4;
+/// The owner has no task: a boot-time context, which the reference
+/// never has. A pid of zero without this bit is the free lock.
+const FLAG_UNNAMED: usize = 8;
+/// The three bits the wait list owns; they leave with the last waiter.
+const QUEUE_FLAGS: usize = FLAG_WAITERS | FLAG_HANDOFF | FLAG_PICKUP;
+const FLAGS: usize = QUEUE_FLAGS | FLAG_UNNAMED;
+const PID_SHIFT: usize = 8;
+
+#[inline]
+fn word(pid: u32) -> usize {
+    (pid as usize) << PID_SHIFT
+}
+
+#[inline]
+fn owner_pid(owner: usize) -> u32 {
+    (owner >> PID_SHIFT) as u32
+}
+
+#[inline]
+fn is_owned(owner: usize) -> bool {
+    owner & !FLAGS != 0 || owner & FLAG_UNNAMED != 0
+}
+
+/// What one round of the lock's try does with the owner word it read.
+enum Step {
+    /// Exchange the word for this one. `taken` tells whether the caller
+    /// owns the lock afterwards; if not, only the hand-off bit was
+    /// demanded.
+    Exchange { word: usize, taken: bool },
+    /// The owner entered a nested section.
+    Recurse,
+    /// This caller cannot take the lock now.
+    Fail,
+}
+
+/// What one round of the unlock does with the owner word it read.
+enum Unlock {
+    /// Exchange the word for this one (the owner's pid is gone); then
+    /// stop, or go to the wait list when it is not empty.
+    Release { word: usize, waiters: bool },
+    /// The first waiter asked for the lock: leave the word alone and
+    /// go to the wait list.
+    Handoff,
+}
+
+/// What one try of the lock ended in.
+enum Taken {
+    /// The caller owns the lock from now on: it was free, or it was
+    /// handed over.
+    Owned,
+    /// The owner entered a nested section.
+    Recursed,
+}
+
+/// A queued waiter. It lives on the waiting task's kernel stack for as
+/// long as it is queued (INV-SY-9, sync/unsafe.rs).
+pub(crate) struct MutexWaiter {
+    pub(crate) task: *mut Task,
+    pub(crate) next: *mut MutexWaiter,
+    pub(crate) prev: *mut MutexWaiter,
+}
+
+/// The reference's `wait_list`, with the one count the RT hand-over
+/// needs. Under `wait_lock`.
+pub(crate) struct WaitList {
+    pub(crate) first: *mut MutexWaiter,
+    pub(crate) last: *mut MutexWaiter,
+    /// RT-class waiters parked with a PI entry (rt mode).
     rt_waiters: u32,
 }
 
-/// Outcome of one optimistic_probe round (see optimistic_probe).
-enum OptimisticProbe {
-    /// Acquired (free+unwaited fast path or recursion) — guard inside.
-    Acquired(SleepMutexGuard),
-    /// Holder is on-CPU: optimistic spinning is profitable.
-    Spin,
-    /// Holder off-CPU / handoff window: queue instead of spinning.
-    Stop,
-}
-
-/// Sleeping mutex for coarse, I/O-holding serialization (see the module
-/// doc). All users are `static`s, hence the `&'static self` API.
-pub struct SleepMutex {
-    /// The lock word + bookkeeping. Held only for a few instructions at
-    /// a time (never across I/O) — a genuine spinlock per rule 1.
-    state: Spinlock<SleepMutexState>,
-    /// Tasks blocked while another task holds the mutex (the holder may
-    /// sleep in block I/O for a long time).
-    wait: WaitQueueHead,
-    /// Diagnostic name — used verbatim in the stall/census prints
-    /// (e.g. "EXT4-BIGLOCK-STALL"); keep stable, logs parse them.
-    name: &'static str,
-    /// Whether fsw (fs-write census) notes fire on acquire/contend.
-    /// True only for the ext4 big lock so its counters stay comparable
-    /// across the perf gate; other instances do not pollute them.
-    fsw_notes: bool,
-    /// R6 rt-mutex mode: RT-class waiters join the kernel PI chain
-    /// (owner boost + hi-priority handoff) through the shared PI
-    /// engine (kernel-keyed states in sync/futex_pi.rs). All-CFS
-    /// contention is byte-for-byte the R84/R85 behavior — the mode
-    /// only adds the boost and changes WHICH waiter a release wakes
-    /// when an RT-class waiter is queued.
-    rt: bool,
-}
-
-impl SleepMutex {
-    /// A waiter parked longer than this may take a free lock at the
-    /// registration re-check even with other waiters queued: bounded-
-    /// latency self-heal so the gate itself can never strand a free
-    /// lock behind a stuck count.
-    pub const fn new(name: &'static str, fsw_notes: bool) -> Self {
+impl WaitList {
+    const fn new() -> Self {
         Self {
-            state: Spinlock::new(SleepMutexState {
-                locked: false,
-                owner: 0,
-                depth: 0,
-                acquired_at: 0,
-                waiters: 0,
-                handoff_epoch: 0,
-                rt_waiters: 0,
-            }),
-            wait: WaitQueueHead::new(),
-            name,
-            fsw_notes,
-            rt: false,
+            first: ptr::null_mut(),
+            last: ptr::null_mut(),
+            rt_waiters: 0,
         }
     }
 
-    /// R6: rt-mutex mode constructor — the locks that need PI
-    /// semantics (the plan's "convert ONLY the locks that need PI"):
-    /// RT-class waiters boost the owner through the shared PI engine
-    /// and releases hand off to the highest-priority waiter (reference
-    /// rt_mutex mark_wakeup_next_waiter). See the module doc for the
-    /// divergence record: NO nice-floor boosts and NO spinlock-tree
-    /// conversion — only FIFO waiters of RT class arm the chain.
-    pub const fn new_rt(name: &'static str, fsw_notes: bool) -> Self {
-        let mut s = Self::new(name, fsw_notes);
-        s.rt = true;
-        s
+    fn first(&self) -> *mut MutexWaiter {
+        self.first
     }
 
-    /// Try to take the lock / recurse into it, UNGATED: a free lock goes
-    /// to whoever asks. Caller must NOT hold the state spinlock.
-    ///
-    /// R84: this is not the general acquire. It survives for exactly the
-    /// callers the queue cannot serve: the non-sleeping spinner in
-    /// lock() (no task context or preempt_count != 0 — it cannot
-    /// register on the waitqueue, so gating it would livelock it behind
-    /// a queue that never drains under load).
-    ///
-    /// The recursion arm requires `locked`: `owner == 0` also names the
-    /// FREE state, and a pid-0 caller (get_current_pid() with no
-    /// current task — the very contexts the degrade path serves) would
-    /// otherwise "recurse into" a momentarily free lock during a
-    /// handoff window (depth=1 on locked=false; the bogus guard's later
-    /// release can then free a lock another task genuinely holds).
-    /// Found by the S-1 loom harness (kernel/verify mutex_loom.rs).
-    fn try_acquire_or_recurse(&'static self, pid: u32) -> Option<SleepMutexGuard> {
-        let mut st = self.state.lock();
-        if !st.locked {
-            st.locked = true;
-            st.owner = pid;
-            st.depth = 1;
-            st.acquired_at = crate::drivers::timer::get_jiffies();
-            Some(SleepMutexGuard { lock: self })
-        } else if st.locked && st.owner == pid {
-            st.depth += 1;
-            Some(SleepMutexGuard { lock: self })
-        } else {
-            None
-        }
+    fn is_empty(&self) -> bool {
+        self.first.is_null()
     }
 
-    /// R84 fairness: the acquire for fresh sleepable callers. Identical
-    /// to try_acquire_or_recurse except a FREE lock is only taken when
-    /// no waiter is parked and no wake token is outstanding
-    /// (`waiters == 0`) — everyone else must queue. This is what stops
-    /// the barging: without it, any task on another CPU could take the
-    /// just-released lock during the scheduling window of the waiter
-    /// that release() had woken, and under KVM's .so-page-fault churn
-    /// the bargers never stopped.
-    ///
-    /// The recursion arm requires `locked` for the same reason as in
-    /// try_acquire_or_recurse: lock() runs its adaptive fair-try BEFORE
-    /// the can_sleep check, so a pid-0 no-task caller reaches this arm;
-    /// gated on the free branch (waiters > 0), it must be refused, not
-    /// "recursed" into the free lock via the owner == 0 alias.
-    fn try_acquire_or_recurse_fair(&'static self, pid: u32) -> Option<SleepMutexGuard> {
-        let mut st = self.state.lock();
-        if !st.locked && st.waiters == 0 {
-            st.locked = true;
-            st.owner = pid;
-            st.depth = 1;
-            st.acquired_at = crate::drivers::timer::get_jiffies();
-            Some(SleepMutexGuard { lock: self })
-        } else if st.locked && st.owner == pid {
-            st.depth += 1;
-            Some(SleepMutexGuard { lock: self })
-        } else {
-            None
+    fn count(&self) -> usize {
+        let mut n = 0;
+        let mut p = self.first;
+        while !p.is_null() {
+            n += 1;
+            p = wait_next(p);
         }
+        n
     }
 
-    /// Optimistic-spin probe (one state-lock section + owner on-CPU
-    /// check). Reference discipline: mutex_optimistic_spin only spins
-    /// while the OWNER IS RUNNING on a CPU (mutex_spin_on_owner reads
-    /// owner->on_cpu); the moment the holder is descheduled the
-    /// reference stops spinning and queues. Spinning against an
-    /// off-CPU holder is pure waste — and worse than waste under a
-    /// convoy: on a 2-CPU box with 5-6 contenders on VFS_MUTATION_LOCK
-    /// / EXT4_BIG_LOCK (ftest03 shape), spinners burning their whole
-    /// optimistic budget per round starve the very holder whose
-    /// critical section gates everyone (measured: 10 probe iterations
-    /// 14s -> ~95s, 7x, LTP ftest03 census FAIL via the 30s budget
-    /// TERM -> child TBROK unlink exits).
-    ///
-    /// Outcomes:
-    /// - `Acquired`: the fair try succeeded (free+unwaited, or
-    ///   recursion) — same gates as try_acquire_or_recurse_fair.
-    /// - `Spin`: lock held by ANOTHER task that is on-CPU right now —
-    ///   optimistic spinning is profitable, keep going.
-    /// - `Stop`: stop spinning and queue — holder off-CPU (or its task
-    ///   is gone), or the lock is free behind counted waiters (the R84
-    ///   handoff window: a fresh caller must not take it, so there is
-    ///   nothing to spin FOR).
-    fn optimistic_probe(&'static self, pid: u32) -> OptimisticProbe {
-        // One locked section: the fair-try gates + owner snapshot.
-        let owner_pid = {
-            let mut st = self.state.lock();
-            if !st.locked && st.waiters == 0 {
-                st.locked = true;
-                st.owner = pid;
-                st.depth = 1;
-                st.acquired_at = crate::drivers::timer::get_jiffies();
-                return OptimisticProbe::Acquired(SleepMutexGuard { lock: self });
-            } else if st.locked && st.owner == pid {
-                st.depth += 1;
-                return OptimisticProbe::Acquired(SleepMutexGuard { lock: self });
-            } else if !st.locked {
-                // Free behind counted waiters: the handoff window. The
-                // fair gate refuses us; the woken token holder is on its
-                // way. Spinning here only burns the CPU it needs.
-                return OptimisticProbe::Stop;
-            }
-            st.owner
-        };
-        // Holder task on-CPU? Pinned lookup keeps the Task alive across
-        // the read (a racing release+exit would otherwise free it).
-        let t = crate::process::pid_hash::pid_hash_lookup_pinned(owner_pid);
-        if t.is_null() {
-            // Owner pid unresolvable (exiting / hash moment): cannot
-            // prove spinning is profitable — queue. The R77 stall
-            // tripwire separately watches a dead-owner leak.
-            return OptimisticProbe::Stop;
-        }
-        let on_cpu = crate::sched::edges::task_shared(t)
-            .ti_on_cpu
-            .load(core::sync::atomic::Ordering::Acquire);
-        crate::process::task::Task::task_put(t);
-        if on_cpu {
-            OptimisticProbe::Spin
-        } else {
-            OptimisticProbe::Stop
-        }
-    }
-
-    /// R84 fairness: spend the release() handoff token. The woken
-    /// waiter takes a FREE lock unconditionally and leaves the waiter
-    /// count in the same critical section — the count keeps covering the
-    /// token holder for the whole wake-to-take window, which is what
-    /// holds fresh callers at the gate until ownership has actually
-    /// changed hands. A held lock or a lost race against another token
-    /// holder returns None: the caller re-parks and keeps its count.
-    ///
-    /// The recursion arm requires `locked` (same owner == 0 alias as
-    /// the other acquires; see try_acquire_or_recurse).
-    fn try_acquire_wake_token(&'static self, pid: u32) -> Option<SleepMutexGuard> {
-        let mut st = self.state.lock();
-        if st.locked && st.owner == pid {
-            st.depth += 1;
-            Some(SleepMutexGuard { lock: self })
-        } else if !st.locked {
-            if st.waiters > 0 {
-                st.waiters -= 1;
-            }
-            st.locked = true;
-            st.owner = pid;
-            st.depth = 1;
-            st.acquired_at = crate::drivers::timer::get_jiffies();
-            Some(SleepMutexGuard { lock: self })
-        } else {
-            None
-        }
-    }
-
-    /// Acquire (sleep on contention, recursive per task).
-    ///
-    /// NOT for interrupt context (see module doc); syscall/task context
-    /// only. Returns a guard that releases on drop (outermost only).
-    pub fn lock(&'static self) -> SleepMutexGuard {
-        match self.lock_inner(false) {
-            Some(g) => g,
-            // Unkillable acquisition: the only abort path is the
-            // killable one below — unreachable here by construction.
-            None => unreachable!("lock_inner(false) never aborts"),
-        }
-    }
-
-    /// Killable acquisition (the reference's mutex_lock_killable /
-    /// rwsem_down_write_killable family): identical to `lock`, but the
-    /// park honors a pending fatal signal — a waiter whose SIGKILL is
-    /// pending aborts the wait and returns None instead of parking
-    /// forever. The abort is SAFE by construction: the waiter never
-    /// held the mutex, so there is no critical section to unwind; the
-    /// waiter count is left in the registration critical section; a
-    /// dropped wake token is recovered by the remaining waiters'
-    /// registration re-checks (waiters == 1 / handoff epoch, on their
-    /// own wake iterations). Normal signals do NOT
-    /// abort (the park only re-checks on a wake); only SIGKILL does —
-    /// matching signal_pending_state(TASK_KILLABLE).
-    ///
-    /// oh-launch round 3: this is the foundation-wedge escape. A member
-    /// SIGKILLed by exec's de_thread (or exit_group) while blocked in
-    /// open(O_CREAT) on VFS_MUTATION_LOCK used to park UNINTERRUPTIBLE
-    /// forever — signal_wake_up DID wake it, but the loop had no fatal
-    /// arm and just re-parked — so the member never reached do_exit,
-    /// the group never drained, and the exec'ing leader parked in
-    /// de_thread forever (the 150 s foundation freeze, 3/3 boots).
-    pub fn lock_killable(&'static self) -> Option<SleepMutexGuard> {
-        self.lock_inner(true)
-    }
-
-    fn lock_inner(&'static self, killable: bool) -> Option<SleepMutexGuard> {
-        let pid = crate::process::current_pid();
-        if self.fsw_notes {
-            crate::debug::fsw::note_biglock();
-        }
-
-        // Adaptive optimistic spin (reference mutex discipline): the
-        // reference kernel's mutex_optimistic_spin / osq spins with a
-        // generous budget while the holder is on-CPU, only falling to
-        // the wait queue when need_resched fires, the budget ends, or
-        // the HOLDER LEAVES THE CPU (mutex_spin_on_owner reads
-        // owner->on_cpu every round). Our 4×64 budget (~100ns total)
-        // fell through to the queue on nearly every SMP ping-pong
-        // contention — the ctx-switch cost regression (0.73→1.85µs)
-        // traced here. The holder-on-CPU guard is load-bearing: without
-        // it the ftest03 convoy (5-6 tasks on the fs biglocks, 2 CPUs,
-        // ms-long sections through jbd2) had spinners burning their
-        // full budget against descheduled holders — starving the very
-        // holder that gates everyone (10 probe iterations 14s -> ~95s,
-        // 7x; LTP census FAIL via the 30s budget TERM). The R84 fair
-        // gate is preserved inside the probe; need_resched still breaks
-        // out immediately.
-        'outer: for _ in 0..100 {
-            match self.optimistic_probe(pid) {
-                OptimisticProbe::Acquired(g) => return Some(g),
-                // Holder off-CPU / handoff window: spinning is waste —
-                // queue now (reference: mutex_spin_on_owner false).
-                OptimisticProbe::Stop => break 'outer,
-                OptimisticProbe::Spin => {}
-            }
-            for _ in 0..64 {
-                core::hint::spin_loop();
-                // Break the optimistic spin the moment the scheduler
-                // wants us (reference: mutex_can_spin_on_owner checks
-                // need_resched before each retry; we check per inner
-                // batch, matching the reference's granularity).
-                if crate::sched::need_resched() {
-                    break 'outer;
+    /// The waiter an unlock hands the lock to: with `rt` set, the
+    /// highest-priority RT-class waiter when one is queued (first in
+    /// list order among equals); the first waiter otherwise. The second
+    /// element tells whether an RT-class waiter was chosen.
+    fn next_owner(&self, rt: bool) -> (*mut MutexWaiter, bool) {
+        if rt && self.rt_waiters > 0 {
+            let mut best: *mut MutexWaiter = ptr::null_mut();
+            let mut best_prio = 0u32;
+            let mut p = self.first;
+            while !p.is_null() {
+                let t = crate::sched::edges::task_shared(wait_task(p));
+                let is_rt = matches!(t.policy(), SchedPolicy::Fifo | SchedPolicy::Rr);
+                if is_rt && (best.is_null() || t.rt_priority() > best_prio) {
+                    best = p;
+                    best_prio = t.rt_priority();
                 }
+                p = wait_next(p);
+            }
+            if !best.is_null() {
+                return (best, true);
             }
         }
-
-        // Contended for real. If we have no task context (early boot /
-        // IRQ) we cannot sleep — degrade to pure spin (see module doc:
-        // IRQ-context use is a bug; this is a defensive fallback). A
-        // task that holds a spinlock (preempt_count != 0) cannot sleep
-        // EITHER: __schedule's preempt discipline refuses to switch it
-        // out, so the wait-then-schedule loop below degenerates into a
-        // hot retry loop whose dequeue_if_enqueued hammers the GRQ lock
-        // and starves the other CPUs' timer ticks (the sendmsg02
-        // stall-quiet wedge). Spin instead: interrupts stay enabled,
-        // the scheduler is never touched, and whichever CPU runs the
-        // holder can still take its ticks and release us.
-        let can_sleep = crate::sched::current().is_some()
-            && crate::interrupt::preempt::preempt_count() == 0;
-        if self.fsw_notes {
-            crate::debug::fsw::note_biglock_contend();
-        }
-        let cur = match crate::sched::current() {
-            Some(t) if can_sleep => t,
-            _ => {
-                loop {
-                    if let Some(g) = self.try_acquire_or_recurse(pid) {
-                        return Some(g);
-                    }
-                    for _ in 0..64 {
-                        core::hint::spin_loop();
-                    }
-                }
-            }
-        };
-
-        // R84 waiter bookkeeping:
-        //  counted      <=> st.waiters already includes us (we are on the
-        //                   queue or hold an unspent wake token); the count
-        //                   is entered once at first registration and left
-        //                   in the same critical section as a take.
-        //  woken_retry  <=> schedule() just returned: the release() that
-        //                   woke us spent its one handoff token on us.
-        let mut counted = false;
-        let mut woken_retry = false;
-        // R6 rt mode: our PI waiter entry (kernel-keyed state index +
-        // waiter index) once the first park commits; cleared by
-        // rt_leave on every acquire exit below.
-        let mut pi_q: Option<(usize, usize)> = None;
-
-        loop {
-            // KILLABLE ABORT (mutex_lock_killable shape): a waiter whose
-            // SIGKILL is pending leaves the queue instead of re-parking —
-            // the reference's signal_pending_state(TASK_KILLABLE) arm in
-            // __mutex_lock_common's wait loop. Cleanup mirrors the take
-            // paths: leave the waiter count under the state lock (when
-            // counted), finish_wait removes the entry. A wake token we
-            // held is dropped on exit — the remaining waiters'
-            // registration re-checks recover the free lock (a waiter
-            // alone in the queue takes it; several waiters re-derive the
-            // dropped-handoff epoch). Runs BEFORE the handoff spend so
-            // an aborting waiter never takes a lock it will immediately
-            // drop.
-            if killable && crate::signal::fatal_signal_pending() {
-                if counted {
-                    let mut st = self.state.lock();
-                    if st.waiters > 0 {
-                        st.waiters -= 1;
-                    }
-                }
-                self.wait.finish_wait(cur);
-                if self.rt {
-                    self.rt_leave(&mut pi_q);
-                }
-                return None;
-            }
-            if woken_retry {
-                // Handoff: the free lock is ours if it is still free.
-                // Losing it means another token holder won the race or a
-                // spurious wake — fall through and re-park like any
-                // contender (our count stays).
-                if let Some(g) = self.try_acquire_wake_token(pid) {
-                    counted = false;
-                    if self.rt {
-                        self.rt_leave(&mut pi_q);
-                    }
-                    return Some(g);
-                }
-                woken_retry = false;
-            }
-            if let Some(g) = self.try_acquire_or_recurse_fair(pid) {
-                if self.rt {
-                    self.rt_leave(&mut pi_q);
-                }
-                return Some(g);
-            }
-            // Register on the wait queue BEFORE re-checking the state
-            // (R7-B6b discipline): any release() that pairs with this
-            // attempt finds us queued and hands its wake token to us.
-            // EXCLUSIVE + tail insert => FIFO, one wake per release.
-            // The state set here is the waiter's OWN sleep state, set
-            // immediately before its OWN schedule() below — reference
-            // rule 2's park-site ownership. Killable acquisitions park
-            // INTERRUPTIBLE (TASK_KILLABLE): signal_wake_up's kick then
-            // reaches the park and the loop-top fatal arm decides; a
-            // non-fatal wake is a spurious retry, same as any foreign
-            // wake (the loop re-parks). Unkillable acquisitions keep
-            // UNINTERRUPTIBLE — the reference's plain mutex_lock.
-            self.wait.prepare_to_wait(cur, true, killable);
-            // R85: snapshot the orphaned-handoff epoch BEFORE the
-            // registration critical section below — a release() that
-            // dropped its wake (empty queue) between this read and the
-            // re-check shows up as an epoch change, letting us take the
-            // free lock it stranded instead of parking past it.
-            let my_epoch = {
-                let st = self.state.lock();
-                st.handoff_epoch
-            };
-            // R7-B6b re-check (fairness-aware, R85): count ourselves
-            // under the state lock — once; re-parks keep the count — then
-            // take the free lock ONLY when no OTHER waiter/token exists
-            // (`waiters == 1`: us). That covers the release that raced
-            // our registration (its wake found an empty queue — nobody
-            // else can ever hand the lock out, so we must). R85 adds the
-            // epoch term: a handoff that was DROPPED (empty-queue release
-            // bumped the epoch after we registered) belongs to nobody —
-            // take the free lock now. Both arms run on loop iterations,
-            // i.e. on real wakes; there is no timer probing the lock
-            // behind the waiter's back (the reference's wait loop has the
-            // same shape: iterate on wakes, no periodic re-check).
-            {
-                let now = crate::drivers::timer::get_jiffies();
-                let mut st = self.state.lock();
-                if !counted {
-                    st.waiters += 1;
-                    counted = true;
-                }
-                // The recursion arm requires `locked` (owner == 0 also
-                // names the free state; see try_acquire_or_recurse).
-                let take = if st.locked && st.owner == pid {
-                    // Unreachable while parked (a counted waiter has not
-                    // taken the lock, so it cannot own it), kept so
-                    // recursion is honored on every path.
-                    st.waiters -= 1;
-                    counted = false;
-                    st.depth += 1;
-                    true
-                } else if !st.locked && (st.waiters == 1 || st.handoff_epoch != my_epoch) {
-                    st.waiters -= 1;
-                    counted = false;
-                    st.locked = true;
-                    st.owner = pid;
-                    st.depth = 1;
-                    st.acquired_at = now;
-                    true
-                } else {
-                    false
-                };
-                drop(st);
-                if take {
-                    self.wait.finish_wait(cur);
-                    // A concurrent release()'s wake_up_one may have seen
-                    // us queued+sleeping and enqueued us between the
-                    // registration and the acquire — undo it (the
-                    // per-class on_rq guards make it a no-op when we
-                    // were not actually enqueued). Mirrors Semaphore::down.
-                    crate::sched::dequeue_task(&*cur);
-                    if self.rt {
-                        self.rt_leave(&mut pi_q);
-                    }
-                    return Some(SleepMutexGuard { lock: self });
-                }
-            }
-            // R6 rt mode: register the PI waiter once, when the first
-            // park is committed (the registration re-check above said
-            // the lock is not ours). RT-class waiters only — CFS
-            // contention never touches the PI engine (the divergence
-            // record: kernel rt-mutexes boost for FIFO/RR waiters, no
-            // nice-floor churn on the fs big locks). Pool exhaustion
-            // degrades to an un-boosted park (rt_waiter_enter's None).
-            if self.rt && pi_q.is_none() {
-                let owner_pid = {
-                    let st = self.state.lock();
-                    st.owner
-                };
-                if let Some((si, wi)) = crate::sync::futex_pi::rt_waiter_enter(
-                    self as *const _ as usize,
-                    owner_pid,
-                    cur as *mut crate::process::task::Task,
-                ) {
-                    pi_q = Some((si, wi));
-                    let mut st = self.state.lock();
-                    st.rt_waiters += 1;
-                }
-            }
-            // Sleep until release() wakes us (UNINTERRUPTIBLE for plain
-            // lock(): sections protected by this lock are not signal-
-            // interruptible and the guard must be carried back out of the
-            // critical section; lock_killable() parks TASK_KILLABLE — see
-            // the prepare_to_wait note above).
-            //
-            crate::arch::cpu::restore_irq(true);
-            crate::sched::schedule();
-            self.wait.finish_wait(cur);
-            // Woken: the release() that issued this wake spent its handoff
-            // token on us — spend it at the top of the loop. (R85: a timer
-            // or foreign wake ALSO lands here with no token; the token
-            // spend fails or succeeds on lock state alone, so a spurious
-            // retry is harmless.)
-            woken_retry = true;
-        }
+        (self.first, false)
     }
+}
 
-    /// R6 rt mode: leave the kernel PI queue (the attempt acquired the
-    /// lock) and re-evaluate the boost chain upward (deboost of the
-    /// previous owner's boost from OUR departure).
-    fn rt_leave(&'static self, pi_q: &mut Option<(usize, usize)>) {
-        if let Some((si, wi)) = pi_q.take() {
-            crate::sync::futex_pi::rt_waiter_leave(
-                self as *const _ as usize,
-                si,
-                wi,
-            );
-            let mut st = self.state.lock();
-            st.rt_waiters = st.rt_waiters.saturating_sub(1);
-        }
-    }
-
-    /// RAII alias, mirroring the older `Mutex::guard()` spelling.
-    pub fn guard(&'static self) -> SleepMutexGuard {
-        self.lock()
-    }
-
-    fn release(&'static self) {
-        // Drop our nesting level FIRST, in every mode (the same order
-        // release_if_owner uses): the woken waiter spends a HANDOFF
-        // token through try_acquire_wake_token, which can only take a
-        // lock the state machine has already freed (!locked). The rt-r6
-        // landing ran the rt handoff BEFORE this section and returned
-        // early on success — the mutex stayed locked with owner = the
-        // departed releaser, the woken waiter's token spend failed
-        // forever, and the OH boot wedged deterministically behind the
-        // stuck lock (VFS-MUTATION-STALL holder growing, init blocked
-        // >120 s inside its provisioning mutation; oh-launch bisect
-        // 017bf556b..e9a0c1749, guilty commit 0b12e6e18).
-        {
-            let mut st = self.state.lock();
-            if st.depth > 0 {
-                st.depth -= 1;
-                if st.depth == 0 {
-                    st.locked = false;
-                    st.owner = 0;
-                }
-            }
-        }
-        // R6 rt mode: with RT-class waiters queued the handoff picks
-        // the HIGHEST-priority one (reference mark_wakeup_next_waiter)
-        // and routes the boost to it — the boost we held ends, the
-        // incoming owner inherits from the remaining chain. The lock is
-        // already free per the section above; the woken waiter takes it
-        // through the same token discipline as the FIFO handoff below.
-        // No RT waiter queued (or the wake was refused): fall through
-        // to the plain R84 FIFO-head wake, unchanged.
-        if self.rt {
-            let rtq = {
-                let st = self.state.lock();
-                st.rt_waiters
-            };
-            if rtq > 0 {
-                if let Some(wtask) = self.wait.wake_up_one_hiprio() {
-                    let wpid = crate::sched::edges::task_shared(
-                        wtask as *mut crate::process::task::Task,
-                    )
-                    .pid() as u32;
-                    crate::sync::futex_pi::rt_release_handoff(
-                        self as *const _ as usize,
-                        wpid,
-                    );
-                    return;
-                }
-            }
-        }
-        // Hand the lock to one waiter. R84: this wake is a HANDOFF
-        // token, not a retry hint — the woken waiter takes the free lock
-        // unconditionally in lock(), and try_acquire_or_recurse_fair
-        // keeps fresh callers queued behind it until the token is spent.
-        // Still done outside the state spinlock: the waker takes the
-        // waitqueue lock, the waiter's finish_wait takes it too — never
-        // both at once. Waking an empty queue is a no-op (an outstanding
-        // token holder takes the free lock on its own), so this is safe
-        // even without waiter accounting.
-        let woke = self.wait.wake_up_one();
-        if woke == 0 {
-            // R85: the handoff was DROPPED — the queue was empty, so
-            // every counted waiter is mid-loop between finish_wait and
-            // its next prepare_to_wait and the just-freed lock has no
-            // taker: the fresh-caller gate (waiters > 0) bars everyone
-            // else. Bump the orphaned-handoff epoch so the first
-            // mid-loop waiter to re-register takes the free lock at its
-            // re-check instead of parking past it. (No counted waiters
-            // at all: the bump is inert — nobody's registration snapshot
-            // can predate it.)
-            let mut st = self.state.lock();
-            if !st.locked && st.waiters > 0 {
-                st.handoff_epoch += 1;
-            }
-        }
-    }
-
-    /// R73 exit-path release: force-drop the lock when its owner dies.
-    ///
-    /// do_exit() does not unwind Rust guards — a task killed while inside
-    /// a critical section (signal during a slow TCG read, OOM kill,
-    /// abort) leaks the lock forever: every later user then spins or
-    /// sleeps on a dead owner. Called from do_exit only — the dying task
-    /// can no longer make forward progress in its critical section, so
-    /// dropping the lock is strictly better than stranding the whole
-    /// subsystem. Hand out exactly ONE retry token, same as release():
-    /// the woken waiter either takes the lock (and its later release()
-    /// hands the next token down the queue) or re-sleeps — a storm of
-    /// woken retryers is pointless load on the scheduler.
-    pub fn release_if_owner(&'static self, pid: u32) {
-        let was_held = {
-            let mut st = self.state.lock();
-            if st.locked && st.owner == pid {
-                if st.depth != 1 {
-                    crate::pr_err!(
-                        "{}: force-released at exit: pid {} depth {} (nested sections abandoned)",
-                        self.name,
-                        pid,
-                        st.depth
-                    );
-                }
-                st.locked = false;
-                st.owner = 0;
-                st.depth = 0;
-                true
-            } else {
-                false
-            }
-        };
-        if was_held {
-            // R6 rt mode: same hi-priority handoff + boost routing as
-            // release() — a dying owner's boost ends with it, the next
-            // (strongest) waiter takes over.
-            if self.rt {
-                let rtq = {
-                    let st = self.state.lock();
-                    st.rt_waiters
-                };
-                if rtq > 0 {
-                    if let Some(wtask) = self.wait.wake_up_one_hiprio() {
-                        let wpid = crate::sched::edges::task_shared(
-                            wtask as *mut crate::process::task::Task,
-                        )
-                        .pid() as u32;
-                        crate::sync::futex_pi::rt_release_handoff(
-                            self as *const _ as usize,
-                            wpid,
-                        );
-                        return;
-                    }
-                }
-            }
-            let woke = self.wait.wake_up_one();
-            if woke == 0 {
-                // R85: same dropped-handoff recovery as release().
-                let mut st = self.state.lock();
-                if !st.locked && st.waiters > 0 {
-                    st.handoff_epoch += 1;
-                }
-            }
-        }
-    }
-
-    /// Whether `pid` owns the lock, at any recursion depth. For the lock
-    /// order assertions that an entry function runs under this lock.
-    pub fn is_held_by(&self, pid: u32) -> bool {
-        let st = self.state.lock();
-        st.locked && st.owner == pid
-    }
-
-    /// Diagnostic snapshot (VW forensic instrumentation): (locked, owner,
-    /// depth, queued, woken-flagged). Called from the UART dump path (RX
-    /// IRQ context) — uses TRY-locks only: a blocking lock here would
-    /// self-deadlock against an interrupted holder on this CPU and wedge
-    /// the dump itself. queued=usize::MAX means "list lock busy".
-    pub fn vw_state(&'static self) -> (bool, u32, u32, usize, usize) {
-        let mut locked = false;
-        let mut owner = 0u32;
-        let mut depth = 0u32;
-        if let Some(st) = self.state.try_lock() {
-            locked = st.locked;
-            owner = st.owner;
-            depth = st.depth;
-        } else {
-            owner = u32::MAX; // state lock busy marker
-        }
-        let (queued, woken) = if let Some((t, w)) = self.wait.vw_queue_census_try() {
-            (t, w)
-        } else {
-            (usize::MAX, 0)
-        };
-        (locked, owner, depth, queued, woken)
-    }
-
-    /// R85 (b148 hunt): one SBI-console census line for the periodic
-    /// taskdump — the b148 wedge was invisible because nothing printed
-    /// the lock's own state (zero STALL prints while every service sat
-    /// D-parked). Try-locks only (taskdump context may be the watchdog);
-    /// busy locks print as '?' fields, never block.
-    pub fn dfx_census_line(&'static self) {
-        use crate::debug::taskdump::{taskdump_dec, taskdump_raw_line};
-        let (locked, owner, depth, waiters, epoch) = match self.state.try_lock() {
-            Some(st) => (st.locked, st.owner, st.depth, st.waiters, st.handoff_epoch),
-            None => (false, u32::MAX, 0, u32::MAX, u64::MAX),
-        };
-        let (queued, woken) = match self.wait.vw_queue_census_try() {
-            Some(v) => v,
-            None => (usize::MAX, 0),
-        };
-        taskdump_raw_line(self.name.as_bytes());
-        taskdump_raw_line(b"-CENSUS locked=");
-        taskdump_dec(locked as u64);
-        taskdump_raw_line(b" owner=");
-        taskdump_dec(owner as u64);
-        taskdump_raw_line(b" depth=");
-        taskdump_dec(depth as u64);
-        taskdump_raw_line(b" waiters=");
-        taskdump_dec(waiters as u64);
-        taskdump_raw_line(b" epoch=");
-        taskdump_dec(epoch);
-        taskdump_raw_line(b" queued=");
-        taskdump_dec(queued as u64);
-        taskdump_raw_line(b" wokenflag=");
-        taskdump_dec(woken as u64);
-        taskdump_raw_line(b"\n");
-    }
+/// Sleeping mutex (see the module doc). All users are `static`s, hence
+/// the `&'static self` API: a queued waiter is on its own stack, and
+/// the list it is linked into has to outlive it.
+pub struct SleepMutex {
+    /// The owner's pid and the FLAG_* bits: the reference's `owner`.
+    owner: AtomicUsize,
+    /// Nesting level of the owner. Only the owner writes it.
+    depth: AtomicU32,
+    /// The wait list: the reference's `wait_lock`.
+    wait_lock: Spinlock<WaitList>,
+    /// Diagnostic name, used verbatim in the census prints (for example
+    /// "EXT4-BIGLOCK"); keep it stable, logs parse it.
+    name: &'static str,
+    /// Whether the fs-write census notes fire on acquire and contention
+    /// (true for the ext4 big lock only, so its counters stay
+    /// comparable across the perf gate).
+    fsw_notes: bool,
+    /// RT hand-over and PI registration for RT-class waiters.
+    rt: bool,
 }
 
 /// Guard: releases on drop (outermost only).
@@ -850,5 +238,544 @@ pub struct SleepMutexGuard {
 impl Drop for SleepMutexGuard {
     fn drop(&mut self) {
         self.lock.release();
+    }
+}
+
+/// The calling task, or null where there is none.
+fn current_task() -> *mut Task {
+    match crate::sched::current() {
+        Some(t) => t as *mut Task,
+        None => ptr::null_mut(),
+    }
+}
+
+fn task_pid(task: *mut Task) -> u32 {
+    if task.is_null() {
+        0
+    } else {
+        crate::sched::edges::task_shared(task).pid()
+    }
+}
+
+impl SleepMutex {
+    pub const fn new(name: &'static str, fsw_notes: bool) -> Self {
+        Self {
+            owner: AtomicUsize::new(0),
+            depth: AtomicU32::new(0),
+            wait_lock: Spinlock::new(WaitList::new()),
+            name,
+            fsw_notes,
+            rt: false,
+        }
+    }
+
+    /// RT mode (see the module doc).
+    pub const fn new_rt(name: &'static str, fsw_notes: bool) -> Self {
+        let mut s = Self::new(name, fsw_notes);
+        s.rt = true;
+        s
+    }
+
+    /// The reference's `__mutex_trylock_common`. The first compare is
+    /// the reference's fast path: one exchange from the free word.
+    ///
+    /// - A free lock is taken.
+    /// - The owner re-enters (`Recursed`).
+    /// - With `FLAG_PICKUP` set, only the waiter the lock was handed to
+    ///   can take it; every other caller fails.
+    /// - With `handoff` set (the caller is the first waiter and could
+    ///   not take the lock) the `FLAG_HANDOFF` bit is demanded instead;
+    ///   the result is then `Err` with the owner word.
+    fn trylock(&self, pid: u32, handoff: bool) -> Result<Taken, usize> {
+        let mut owner = 0usize;
+        loop {
+            match Self::try_step(owner, pid, handoff) {
+                Step::Recurse => {
+                    self.depth.fetch_add(1, Ordering::Relaxed);
+                    return Ok(Taken::Recursed);
+                }
+                Step::Fail => return Err(owner),
+                Step::Exchange { word: new, taken } => {
+                    match self.owner.compare_exchange_weak(
+                        owner,
+                        new,
+                        Ordering::Acquire,
+                        Ordering::Relaxed,
+                    ) {
+                        Ok(_) => {
+                            if taken {
+                                self.depth.store(1, Ordering::Relaxed);
+                                return Ok(Taken::Owned);
+                            }
+                            return Err(owner);
+                        }
+                        Err(o) => owner = o,
+                    }
+                }
+            }
+        }
+    }
+
+    /// One round of the reference's `__mutex_trylock_common`, on the
+    /// owner word that was read (a pure function of it; mirrored by
+    /// kernel/verify/src/sync/mutex_model.rs).
+    ///
+    /// - A free lock is taken.
+    /// - The owner re-enters (`Recurse`).
+    /// - With `FLAG_PICKUP` set, only the waiter the lock was handed to
+    ///   can take it; every other caller fails.
+    /// - With `handoff` set (the caller is the first waiter and could
+    ///   not take the lock) the `FLAG_HANDOFF` bit is demanded instead:
+    ///   the exchange then leaves the owner in place and `taken` false.
+    fn try_step(owner: usize, pid: u32, handoff: bool) -> Step {
+        if (owner_pid(owner) == pid && pid != 0 && owner & FLAG_PICKUP == 0)
+            || (pid == 0 && owner & FLAG_UNNAMED != 0)
+        {
+            return Step::Recurse;
+        }
+        let mut flags = owner & FLAGS;
+        let mut task = owner & !FLAGS;
+        let mut taken = false;
+        if is_owned(owner) {
+            if flags & FLAG_PICKUP != 0 {
+                if task != word(pid) {
+                    return Step::Fail;
+                }
+                flags &= !FLAG_PICKUP;
+                taken = true;
+            } else if handoff {
+                if flags & FLAG_HANDOFF != 0 {
+                    return Step::Fail;
+                }
+                flags |= FLAG_HANDOFF;
+            } else {
+                return Step::Fail;
+            }
+        } else {
+            task = word(pid);
+            if pid == 0 {
+                flags |= FLAG_UNNAMED;
+            }
+            taken = true;
+        }
+        Step::Exchange { word: task | flags, taken }
+    }
+
+    /// One round of the reference's `__mutex_unlock_slowpath`, on the
+    /// owner word that was read (pure; mirrored by the model).
+    fn unlock_step(owner: usize) -> Unlock {
+        if owner & FLAG_HANDOFF != 0 {
+            return Unlock::Handoff;
+        }
+        Unlock::Release { word: owner & FLAG_WAITERS, waiters: owner & FLAG_WAITERS != 0 }
+    }
+
+    /// The reference's `__mutex_handoff`, one round: the word that
+    /// makes `pid` the owner (pure; mirrored by the model). Keeps
+    /// `FLAG_WAITERS`, clears `FLAG_HANDOFF`, sets `FLAG_PICKUP` for
+    /// the new owner.
+    fn handoff_step(owner: usize, pid: u32) -> usize {
+        let mut new = owner & FLAG_WAITERS | word(pid);
+        if pid != 0 {
+            new |= FLAG_PICKUP;
+        }
+        new
+    }
+
+    /// Whether `pid` owns the lock at the word `owner` (pure; mirrored
+    /// by the model).
+    fn owns(owner: usize, pid: u32) -> bool {
+        is_owned(owner) && owner_pid(owner) == pid
+    }
+
+    /// The reference's `owner_on_cpu`: whether the owner is running on
+    /// a CPU, which decides whether spinning for it is worth while.
+    /// The lookup pins the task for the read (a released owner may
+    /// exit).
+    fn owner_on_cpu(owner: usize) -> bool {
+        let pid = owner_pid(owner);
+        if pid == 0 {
+            return false;
+        }
+        let t = crate::process::pid_hash::pid_hash_lookup_pinned(pid);
+        if t.is_null() {
+            return false;
+        }
+        let on_cpu = crate::sched::edges::task_shared(t)
+            .ti_on_cpu
+            .load(Ordering::Acquire);
+        Task::task_put(t);
+        on_cpu
+    }
+
+    /// Whether `waiter` is at the head of the list (the reference's
+    /// `__mutex_waiter_is_first`; read under the wait lock here).
+    fn is_first(&self, waiter: &MutexWaiter) -> bool {
+        self.wait_lock.lock().first() == waiter as *const _ as *mut MutexWaiter
+    }
+
+    /// The reference's `mutex_optimistic_spin`: spin for the lock while
+    /// its owner is running on a CPU and this task need not reschedule.
+    /// The budget is the one measured before this shape (100 probes of
+    /// 64 pauses); the reference spins without a budget. With `first`
+    /// the caller is queued and spins only while it stays the first
+    /// waiter. Returns true when the lock was taken.
+    fn optimistic_spin(&self, pid: u32, first: Option<&MutexWaiter>) -> bool {
+        if first.is_none() && crate::sched::need_resched() {
+            return false;
+        }
+        'outer: for _ in 0..100 {
+            let owner = match self.trylock(pid, false) {
+                Ok(_) => return true,
+                Err(owner) => owner,
+            };
+            if !is_owned(owner) {
+                continue 'outer;
+            }
+            if !Self::owner_on_cpu(owner) || crate::sched::need_resched() {
+                return false;
+            }
+            if let Some(w) = first {
+                if !self.is_first(w) {
+                    return false;
+                }
+            }
+            for _ in 0..64 {
+                core::hint::spin_loop();
+                if crate::sched::need_resched() {
+                    return false;
+                }
+            }
+        }
+        false
+    }
+
+    /// Acquire (sleep on contention, recursive by owner). NOT for
+    /// interrupt context (see the module doc); syscall/task context
+    /// only. Returns a guard that releases on drop (outermost only).
+    pub fn lock(&'static self) -> SleepMutexGuard {
+        match self.lock_inner(false) {
+            Some(g) => g,
+            // Unkillable acquisition: the only abort path is the
+            // killable one below.
+            None => unreachable!("lock_inner(false) never aborts"),
+        }
+    }
+
+    /// Killable acquisition (the reference's mutex_lock_killable): the
+    /// park honors a pending fatal signal. A waiter that gets one while
+    /// it does not hold the lock leaves the wait list and returns None
+    /// instead of parking forever (oh-launch round 3: a member SIGKILLed
+    /// by exec's de_thread or exit_group while queued for the mutation
+    /// lock in open(O_CREAT) parked UNINTERRUPTIBLE and the group never
+    /// drained). The try of the lock comes before the signal check, as
+    /// in the reference: a waiter the lock was handed to takes it and
+    /// the caller runs on; the signal is delivered at the syscall exit.
+    pub fn lock_killable(&'static self) -> Option<SleepMutexGuard> {
+        self.lock_inner(true)
+    }
+
+    fn lock_inner(&'static self, killable: bool) -> Option<SleepMutexGuard> {
+        let cur = current_task();
+        let pid = task_pid(cur);
+        if self.fsw_notes {
+            crate::debug::fsw::note_biglock();
+        }
+
+        // A caller that cannot sleep spins for the lock (module doc):
+        // interrupts stay enabled, so whichever CPU runs the holder
+        // still takes its ticks.
+        if cur.is_null() || crate::interrupt::preempt::preempt_count() != 0 {
+            loop {
+                if self.trylock(pid, false).is_ok() {
+                    return Some(SleepMutexGuard { lock: self });
+                }
+                for _ in 0..64 {
+                    core::hint::spin_loop();
+                }
+            }
+        }
+
+        if self.trylock(pid, false).is_ok() || self.optimistic_spin(pid, None) {
+            return Some(SleepMutexGuard { lock: self });
+        }
+        if self.fsw_notes {
+            crate::debug::fsw::note_biglock_contend();
+        }
+
+        // Contended for real: queue (the reference's wait loop).
+        let t = crate::sched::edges::task_shared(cur);
+        let state = if killable {
+            TaskState::new(TaskState::INTERRUPTIBLE)
+        } else {
+            TaskState::new(TaskState::UNINTERRUPTIBLE)
+        };
+        let running = TaskState::new(TaskState::RUNNING);
+        let mut waiter = MutexWaiter {
+            task: cur,
+            next: ptr::null_mut(),
+            prev: ptr::null_mut(),
+        };
+        let mut pi_q: Option<(usize, usize)> = None;
+        let mut list = self.wait_lock.lock();
+        // After waiting to acquire the wait lock, try again.
+        if self.trylock(pid, false).is_ok() {
+            return Some(SleepMutexGuard { lock: self });
+        }
+        wait_link_tail(&mut list, &mut waiter);
+        if list.first() == &mut waiter as *mut MutexWaiter {
+            self.owner.fetch_or(FLAG_WAITERS, Ordering::Relaxed);
+        }
+        // RT mode: register with the owner's PI state when the first
+        // park is committed. RT-class waiters only; pool exhaustion
+        // degrades to a park without boost.
+        if self.rt && pi_q.is_none() {
+            let owner = owner_pid(self.owner.load(Ordering::Relaxed));
+            if let Some((si, wi)) =
+                crate::sync::futex_pi::rt_waiter_enter(self as *const _ as usize, owner, cur)
+            {
+                pi_q = Some((si, wi));
+                list.rt_waiters += 1;
+            }
+        }
+        t.set_state_mb(state);
+        loop {
+            // Once the wait lock is held, an unlock's hand-over is
+            // serialized against us: try the lock before the signal
+            // check, so a hand-over is picked up.
+            if self.trylock(pid, false).is_ok() {
+                break;
+            }
+            if killable && crate::signal::fatal_signal_pending() {
+                t.set_state(running);
+                wait_unlink(&mut list, &mut waiter);
+                if list.is_empty() {
+                    self.owner.fetch_and(!QUEUE_FLAGS, Ordering::Relaxed);
+                }
+                self.rt_leave(&mut list, &mut pi_q);
+                return None;
+            }
+            drop(list);
+            crate::arch::cpu::restore_irq(true);
+            crate::sched::schedule();
+            let first = self.is_first(&waiter);
+            // The order against an unlock is here (the reference's
+            // comment): this task either sees the unlock and acquires,
+            // or the unlock sees it asleep and wakes it.
+            t.set_state_mb(state);
+            if self.trylock(pid, first).is_ok() {
+                list = self.wait_lock.lock();
+                break;
+            }
+            if first && self.optimistic_spin(pid, Some(&waiter)) {
+                list = self.wait_lock.lock();
+                break;
+            }
+            list = self.wait_lock.lock();
+        }
+        t.set_state(running);
+        wait_unlink(&mut list, &mut waiter);
+        if list.is_empty() {
+            self.owner.fetch_and(!QUEUE_FLAGS, Ordering::Relaxed);
+        }
+        self.rt_leave(&mut list, &mut pi_q);
+        drop(list);
+        Some(SleepMutexGuard { lock: self })
+    }
+
+    /// Leave the PI queue (the waiter acquired the lock) and evaluate
+    /// the boost chain upward again.
+    fn rt_leave(&'static self, list: &mut WaitList, pi_q: &mut Option<(usize, usize)>) {
+        if let Some((si, wi)) = pi_q.take() {
+            crate::sync::futex_pi::rt_waiter_leave(self as *const _ as usize, si, wi);
+            list.rt_waiters = list.rt_waiters.saturating_sub(1);
+        }
+    }
+
+    /// RAII alias, mirroring the older `Mutex::guard()` spelling.
+    pub fn guard(&'static self) -> SleepMutexGuard {
+        self.lock()
+    }
+
+    /// The reference's `mutex_unlock`: the fast path is one exchange of
+    /// the plain owner word for the free word. A nested release only
+    /// drops one level and never wakes anybody.
+    fn release(&'static self) {
+        let pid = task_pid(current_task());
+        let depth = self.depth.load(Ordering::Relaxed);
+        if depth == 0 {
+            return;
+        }
+        if depth > 1 {
+            self.depth.store(depth - 1, Ordering::Relaxed);
+            return;
+        }
+        self.depth.store(0, Ordering::Relaxed);
+        let owner = match self
+            .owner
+            .compare_exchange_weak(
+                word(pid) | if pid == 0 { FLAG_UNNAMED } else { 0 },
+                0,
+                Ordering::Release,
+                Ordering::Relaxed,
+            ) {
+            Ok(_) => return,
+            // The word that was there.
+            Err(owner) => owner,
+        };
+        if owner_pid(owner) != pid || !is_owned(owner) {
+            panic!(
+                "SLEEPMUTEX-RELEASE-NOT-OWNER: pid {} drops a guard of {} held by pid {} (fix the caller: a task released a lock it does not own)",
+                pid,
+                self.name,
+                owner_pid(owner)
+            );
+        }
+        self.unlock_slowpath(owner);
+    }
+
+    /// The reference's `__mutex_unlock_slowpath`. The lock is released
+    /// before the wait lock is taken, so later callers can go on at
+    /// once; then the first waiter is woken, or with `FLAG_HANDOFF` set
+    /// made the owner.
+    fn unlock_slowpath(&'static self, mut owner: usize) {
+        loop {
+            match Self::unlock_step(owner) {
+                Unlock::Handoff => break,
+                Unlock::Release { word, waiters } => {
+                    match self.owner.compare_exchange_weak(
+                        owner,
+                        word,
+                        Ordering::Release,
+                        Ordering::Relaxed,
+                    ) {
+                        Ok(_) => {
+                            if waiters {
+                                break;
+                            }
+                            return;
+                        }
+                        Err(o) => owner = o,
+                    }
+                }
+            }
+        }
+        let rt_new_owner;
+        {
+            let list = self.wait_lock.lock();
+            let (next, rt_picked) = list.next_owner(self.rt);
+            if owner & FLAG_HANDOFF != 0 || rt_picked {
+                // The reference's __mutex_handoff: from now on the lock
+                // is the chosen waiter's; it clears FLAG_PICKUP when it
+                // takes it.
+                self.handoff(next);
+            }
+            // The wake runs under the wait lock: the waiter's node is
+            // on its stack and valid while it is queued.
+            rt_new_owner = if rt_picked {
+                Some(task_pid(wait_task(next)))
+            } else {
+                None
+            };
+            if !next.is_null() {
+                crate::sched::wake_up_process(wait_task(next));
+            }
+        }
+        if let Some(wpid) = rt_new_owner {
+            crate::sync::futex_pi::rt_release_handoff(self as *const _ as usize, wpid);
+        }
+    }
+
+    /// The reference's `__mutex_handoff`: give the lock to the waiter
+    /// `next`, or free it when no waiter is left. The caller holds the
+    /// wait lock.
+    fn handoff(&self, next: *mut MutexWaiter) {
+        let pid = if next.is_null() {
+            0
+        } else {
+            task_pid(wait_task(next))
+        };
+        let mut owner = self.owner.load(Ordering::Relaxed);
+        loop {
+            match self.owner.compare_exchange_weak(
+                owner,
+                Self::handoff_step(owner, pid),
+                Ordering::Release,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return,
+                Err(o) => owner = o,
+            }
+        }
+    }
+
+    /// do_exit()'s force-release (R73): do_exit does not unwind Rust
+    /// guards, so a task that dies inside a section would leave the
+    /// lock held forever. The dying owner cannot continue its section,
+    /// so dropping the lock is the better evil. Its nested sections are
+    /// abandoned wholesale.
+    pub fn release_if_owner(&'static self, pid: u32) {
+        let owner = self.owner.load(Ordering::Relaxed);
+        if !Self::owns(owner, pid) {
+            return;
+        }
+        let depth = self.depth.load(Ordering::Relaxed);
+        if depth != 1 {
+            crate::pr_err!(
+                "{}: force-released at exit: pid {} depth {} (nested sections abandoned)",
+                self.name,
+                pid,
+                depth
+            );
+        }
+        self.depth.store(0, Ordering::Relaxed);
+        self.unlock_slowpath(owner);
+    }
+
+    /// Whether `pid` owns the lock, at any recursion depth. For the
+    /// lock-order assertions that an entry function runs under it.
+    pub fn is_held_by(&self, pid: u32) -> bool {
+        Self::owns(self.owner.load(Ordering::Relaxed), pid)
+    }
+
+    /// Diagnostic snapshot: (held, owner pid, depth, queued waiters,
+    /// queue bits of the owner word: 1 waiters, 2 hand-off demanded,
+    /// 4 pick-up pending). Called from the UART dump path (RX IRQ
+    /// context), so the list is read through a try-lock: `usize::MAX`
+    /// means the wait lock was busy.
+    pub fn vw_state(&'static self) -> (bool, u32, u32, usize, usize) {
+        let owner = self.owner.load(Ordering::Relaxed);
+        let queued = match self.wait_lock.try_lock() {
+            Some(list) => list.count(),
+            None => usize::MAX,
+        };
+        (
+            is_owned(owner),
+            owner_pid(owner),
+            self.depth.load(Ordering::Relaxed),
+            queued,
+            owner & QUEUE_FLAGS,
+        )
+    }
+
+    /// One census line for the periodic task dump: the lock's own state
+    /// beside the task snapshot. Try-locks only, so it never blocks.
+    pub fn dfx_census_line(&'static self) {
+        use crate::debug::taskdump::{taskdump_dec, taskdump_raw_line};
+        let owner = self.owner.load(Ordering::Relaxed);
+        let queued = match self.wait_lock.try_lock() {
+            Some(list) => list.count(),
+            None => usize::MAX,
+        };
+        taskdump_raw_line(self.name.as_bytes());
+        taskdump_raw_line(b"-CENSUS locked=");
+        taskdump_dec(is_owned(owner) as u64);
+        taskdump_raw_line(b" owner=");
+        taskdump_dec(owner_pid(owner) as u64);
+        taskdump_raw_line(b" depth=");
+        taskdump_dec(self.depth.load(Ordering::Relaxed) as u64);
+        taskdump_raw_line(b" queued=");
+        taskdump_dec(queued as u64);
+        taskdump_raw_line(b"\n");
     }
 }

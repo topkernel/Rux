@@ -729,6 +729,71 @@ pub fn keyed_raw_unlock<K: crate::sync::lockkey::NestKey>(
 }
 
 // ===========================================================================
+// INV-SY-9: the sleeping mutex's wait list (the reference's wait_list
+// under wait_lock, kernel/locking/mutex.c; 2026-12-19). The caller
+// holds the mutex's wait_lock for every link, unlink and walk. A node
+// is a `MutexWaiter` on the waiting task's own kernel stack: it is
+// live while it is linked because a queued waiter is inside
+// SleepMutex::lock_inner (running its wait loop or parked there) and
+// unlinks only itself, under the same lock. `node` is freshly made and
+// not linked (link), or linked in this list (unlink); `first` and
+// `last` are null together or name live nodes of this list.
+// ===========================================================================
+
+/// Link `node` at the tail of `list` (the reference's list_add_tail).
+pub(crate) fn wait_link_tail(list: &mut crate::sync::mutex::WaitList, node: &mut crate::sync::mutex::MutexWaiter) {
+    let n = node as *mut crate::sync::mutex::MutexWaiter;
+    // SAFETY: INV-SY-9 — the caller holds wait_lock; the nodes named
+    // by `list.last` and `n` are live (see the contract above).
+    unsafe {
+        (*n).next = core::ptr::null_mut();
+        (*n).prev = list.last;
+        if list.last.is_null() {
+            list.first = n;
+        } else {
+            (*list.last).next = n;
+        }
+        list.last = n;
+    }
+}
+
+/// Unlink `node` from `list` (the reference's list_del).
+pub(crate) fn wait_unlink(list: &mut crate::sync::mutex::WaitList, node: &mut crate::sync::mutex::MutexWaiter) {
+    let n = node as *mut crate::sync::mutex::MutexWaiter;
+    // SAFETY: INV-SY-9 — the caller holds wait_lock; `n` is linked in
+    // `list`, so its neighbours are live nodes or the list's ends.
+    unsafe {
+        let prev = (*n).prev;
+        let next = (*n).next;
+        if prev.is_null() {
+            list.first = next;
+        } else {
+            (*prev).next = next;
+        }
+        if next.is_null() {
+            list.last = prev;
+        } else {
+            (*next).prev = prev;
+        }
+        (*n).next = core::ptr::null_mut();
+        (*n).prev = core::ptr::null_mut();
+    }
+}
+
+/// The node after `node` in its list; null at the end.
+pub(crate) fn wait_next(node: *mut crate::sync::mutex::MutexWaiter) -> *mut crate::sync::mutex::MutexWaiter {
+    // SAFETY: INV-SY-9 — `node` is a live queued waiter (the caller
+    // holds wait_lock and reached `node` from the list).
+    unsafe { (*node).next }
+}
+
+/// The task waiting at `node`.
+pub(crate) fn wait_task(node: *mut crate::sync::mutex::MutexWaiter) -> *mut Task {
+    // SAFETY: INV-SY-9 — same liveness as `wait_next`.
+    unsafe { (*node).task }
+}
+
+// ===========================================================================
 // Send/Sync commitments (moved verbatim from their home files by the
 // 2026-11-27 mainline consolidation; each carries its original SAFETY
 // note — the per-field lock/cell discipline arguments live with the
@@ -749,6 +814,11 @@ unsafe impl<T: ?Sized + Send> Sync for crate::sync::spinlock::Spinlock<T> {}
 // cannot exit (UNINTERRUPTIBLE), so entries never dangle.
 unsafe impl Send for crate::sync::rwsem::RwSemaphore {}
 unsafe impl Sync for crate::sync::rwsem::RwSemaphore {}
+// SAFETY: the sleeping mutex's wait list (INV-SY-9) is only accessed
+// through its wait_lock; its raw node pointers name waiters on their
+// own stacks, live while queued (a queued waiter cannot leave
+// lock_inner, so it cannot exit or be freed).
+unsafe impl Send for crate::sync::mutex::WaitList {}
 // SAFETY: Waiter is only ever accessed while the per-slot Spinlock is held,
 // serialising all reads and writes.  The `task` raw pointer is only
 // dereferenced by the waker after validating it is non-null.
