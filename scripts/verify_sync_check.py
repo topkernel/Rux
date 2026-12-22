@@ -278,16 +278,12 @@ MAPPINGS = [
         ],
     },
     {
-        # S-1 model-checking pilot: the extracted SleepMutex handoff
-        # state machine. The model (impl MutexState) mirrors the kernel
-        # transition bodies (impl SleepMutex) with environment hooks as
-        # parameters; `transforms` canonicalize those hooks plus the
-        # spinlock guard so the STATE LOGIC compares text-for-text.
-        # Signatures are stripped (parameter lists differ by design),
-        # whitespace is collapsed (wrap-insensitive). Inline regions
-        # cover the pieces the kernel keeps inside lock()/release()
-        # control flow. release_if_owner is mirrored but not compared
-        # (its guard+clears are pinned by unit tests instead).
+        # The sleeping mutex's protocol steps (kernel/locking/mutex.c's
+        # shape, 2026-12-19): the model (impl MutexState) mirrors the
+        # kernel's pure step functions (impl SleepMutex) text for text;
+        # the atomic exchange around each step is the kernel's, the
+        # harness's part is the model's. Signatures are stripped (the
+        # model's are private), whitespace is collapsed.
         "name": "sync/mutex_model",
         "verify": "kernel/verify/src/sync/mutex_model.rs",
         "kernel": "kernel/src/sync/mutex.rs",
@@ -298,54 +294,28 @@ MAPPINGS = [
         "collapse_ws": True,
         "check_new": False,
         "compare": [
-            "try_acquire_or_recurse",
-            "try_acquire_or_recurse_fair",
-            "try_acquire_wake_token",
+            "try_step",
+            "unlock_step",
+            "handoff_step",
+            "owns",
         ],
         "skip": [],
-        "transforms": [
-            (r'\s*let mut st = self\.state\.lock\(\);\s*\n?', '\n'),   # spinlock guard
-            (r'\s*let st = self\.state\.lock\(\);\s*\n?', '\n'),        # read-only guard
-            (r'crate::drivers::timer::get_jiffies\(\)', 'now'),          # jiffies env hook
-            (r'Some\(SleepMutexGuard \{ lock: self \}\)', 'true'),       # guard -> bool
-            (r'\bNone\b', 'false'),
-            (r'Self::ANTI_STARVE_JIFFIES', 'anti_starve'),               # bound -> param
-            (r'\bcounted\b', '*counted'),                                # loop local -> &mut param
-            (r'\bfirst_park\b', '*first_park'),
-            (r'\bst\.', 'self.'),                                        # state guard -> method self
-        ],
-        "regions": [
-            {
-                # lock()'s registration critical section (R7-B6b / R84/R85)
-                "fn": "register_and_recheck",
-                # lock() is a thin wrapper over lock_inner (the killable
-                # acquisition rework); the registration region lives in
-                # lock_inner's body.
-                "in_fn": "lock_inner",
-                "start": "let now = crate::drivers::timer::get_jiffies();",
-                "end": "drop(st);",
-                "post": [(r'\s*let now = now;\s*\n?', '\n'), (r';\s*$', '; take')],
-            },
-            {
-                # release()'s outermost-drop section. The end anchor
-                # stops at the rt-handoff block (oh-launch fix: the
-                # state machine now runs BEFORE the rt wake, matching
-                # release_if_owner's order); WHICH waiter a release
-                # wakes is mode behavior, not model state.
-                "fn": "release_outermost",
-                "in_fn": "release",
-                "start": "if st.depth > 0 {",
-                "end": "if self.rt {",
-                "post": [(r'\s*\}\s*$', '')],  # slice includes the wrapper close
-            },
-            {
-                # release()'s orphaned-handoff epoch bump (3 fixed lines)
-                "fn": "note_dropped_handoff",
-                "in_fn": "release",
-                "start": "if !st.locked && st.waiters > 0 {",
-                "lines": 3,
-            },
-        ],
+        "transforms": [],
+        "regions": [],
+    },
+    {
+        # The owner word's free helpers and flag constants of the same
+        # protocol (free functions on both sides).
+        "name": "sync/mutex_model_word",
+        "verify": "kernel/verify/src/sync/mutex_model.rs",
+        "kernel": "kernel/src/sync/mutex.rs",
+        "type": None,
+        "strip_signature": False,
+        "collapse_ws": False,
+        "check_new": False,
+        "compare": ["word", "owner_pid", "is_owned"],
+        "skip": [],
+        "transforms": [],
     },
     {
         "name": "arch/riscv64/pagetable",

@@ -2,14 +2,14 @@
 //!
 //! Copyright (c) 2026 Fei Wang
 //!
-//! loom interleaving harness over the extracted SleepMutex handoff state
-//! machine (mutex_model.rs) — the S-1 pilot target #1.
+//! loom interleaving harness over the extracted sleeping-mutex protocol
+//! (mutex_model.rs).
 //!
 //! # Run
 //!
 //! ```sh
 //! cd kernel/verify
-//! RUSTFLAGS="--cfg loom" cargo test --lib sync::mutex_loom
+//! RUSTFLAGS="--cfg loom" cargo test --features loom --lib sync::mutex_loom
 //! ```
 //!
 //! Compiled ONLY with `--cfg loom` (see sync/mod.rs); the plain cargo
@@ -17,567 +17,645 @@
 //!
 //! # Model (what is faithful, what is elided)
 //!
-//! The driver re-implements `SleepMutex::lock()`'s slow path and
-//! `release()` control flow around the SHARED, sync-checked
-//! `MutexState` transitions. Environment mapping:
+//! The driver re-implements the control flow of `SleepMutex::lock_inner`,
+//! `release`, `unlock_slowpath`, `handoff` and `release_if_owner`
+//! around the SHARED, sync-checked steps (`MutexState::try_step`,
+//! `unlock_step`, `handoff_step`, `owns`), checked with the shared
+//! invariant checker at every step. Environment mapping:
 //!
-//! - `state: Spinlock<SleepMutexState>`  -> `loom::sync::Mutex<MutexState>`
-//!   (loom explores interleavings at lock granularity; the internal
-//!   TTAS spinlock itself is covered separately by spinlock_test.rs).
-//! - `WaitQueueHead` (FIFO, exclusive, tail insert; wake marks the head
-//!   entry woken and wakes its task; the entry leaves at the woken
-//!   task's finish_wait) -> `queue: Mutex<VecDeque<pid>>` + one
-//!   `(Mutex<bool> woken, Condvar)` park slot per task. Popping on
-//!   wake is behaviorally equivalent for everything the mutex observes:
-//!   wake_up_one returns nonzero iff an un-woken entry existed, wake
-//!   order is head-first (FIFO), and finish_wait removes the entry if
-//!   still present. The kernel's W1 refused-wake / sc100 sticky-token
-//!   shapes are scheduler-level and cannot occur in the condvar model.
-//! - `schedule()` -> blocking on the park condvar; `get_jiffies()` ->
-//!   a model clock that advances by 1 on every read (time passes
-//!   arbitrarily between scheduling points).
-//! - The adaptive optimistic spin in `lock()` collapses to ONE fair
-//!   try (the spin is a performance retry of the identical predicate —
-//!   no protocol state involved; the holder-on-CPU guard of
-//!   optimistic_probe only decides whether to retry, and the
-//!   scheduler/owner liveness it samples is environment, not
-//!   protocol).
-//! - The R85 anti-starve self-wake timer (re-armed at every park,
-//!   deadline = park time + ANTI_STARVE_JIFFIES) is modeled PARTIALLY:
-//!   a park-time deadline check delivers the timer wake when other
-//!   threads have advanced the model clock past the deadline. The
-//!   residual gap: if every thread parks before any deadline, the
-//!   model clock freezes and loom reports a deadlock the kernel's
-//!   timer would have broken within 5 s. INTERPRETATION RULE for loom
-//!   deadlocks in this harness: a deadlock with the lock FREE and all
-//!   waiters parked is the designed bounded-latency state (see
-//!   scenario S3), NOT a kernel bug; planted scenario P1 (pre-R85)
-//!   differs precisely because neither the epoch NOR the timer
-//!   existed then.
+//! - `owner: AtomicUsize` -> `loom::sync::atomic::AtomicUsize`. Every
+//!   exchange is a scheduling point.
+//! - `wait_lock: Spinlock<WaitList>` -> `loom::sync::Mutex<VecDeque<u32>>`
+//!   (loom explores interleavings at lock granularity; the spinlock
+//!   itself is covered by spinlock_test.rs). The queue bits of the owner
+//!   word follow the list as in the kernel: set by the waiter that makes
+//!   the list non-empty, cleared by the one that empties it.
+//! - The task's sleep state, `set_state_mb`, `schedule()` and
+//!   `wake_up_process()` -> one state word and one condvar per task
+//!   (`Park`). `set_state_mb(sleeping)` writes sleeping; `schedule()`
+//!   blocks until the state is running; `wake_up_process` makes a
+//!   SLEEPING task running and leaves a running one alone (the kernel's
+//!   wake path refuses RUNNING targets). A wake that lands between a
+//!   sleeper's `set_state_mb` and its `schedule()` makes that
+//!   `schedule()` return at once, which is what the kernel's wake path
+//!   does for a target still linked on its run queue (the R42 arm of
+//!   wake_up_enqueue_opt).
+//! - The optimistic spin is elided: it retries the same try without
+//!   touching protocol state, and when it gives up the loop goes where
+//!   it goes here.
+//! - RT mode is elided (it changes WHICH waiter an unlock hands the lock
+//!   to; the hand-off itself is the same step).
+//! - No timer of any kind. A waiter is woken by an unlock or takes the
+//!   lock itself; loom fails the run when every thread is blocked, so a
+//!   free lock with a parked waiter is a failure here, not a bounded
+//!   stall.
 //!
 //! # Checked properties
 //!
-//! - INV-M1..M4 after every state critical section (mutex_model.rs).
-//! - INV-M5 token conservation: `state.waiters == #tasks whose waiter
-//!   loop holds counted=true`, asserted inside every state section.
-//! - Mutual exclusion at the scenario level (a shared in-section
-//!   counter asserted to be exactly 1 between lock and unlock).
-//! - Deadlock freedom: loom fails the run if every thread blocks with
-//!   no wake possible (the planted scenarios pin this detection).
+//! - INV-M0..M4 at every step (`step_violation`).
+//! - INV-M6 (liveness): no interleaving ends with the lock free and a
+//!   waiter parked: loom reports a deadlock, the scenarios end with
+//!   `assert_released` (owner word 0, no nesting level, empty list, no
+//!   sleeping task).
+//! - Mutual exclusion at the scenario level (a shared in-section counter
+//!   asserted to be exactly 1 between lock and unlock).
 //!
-//! # When the pre-R85 strand is reachable (found while writing P1)
+//! # The planted bug
 //!
-//! With only fair sleepable callers, the R84 gate makes a dropped
-//! handoff unreachable-as-a-strand: a counted task is queued whenever
-//! it is parked, so release()'s wake finds it; between finish_wait and
-//! the next prepare_to_wait (the mid-loop window) a release wakes
-//! nobody, but a lone mid-loop waiter is recovered by the `waiters == 1`
-//! term of the re-check. The strand needs TWO counted mid-loop waiters
-//! at once, and mid-loop waiters only exist if their token spend FAILED
-//! — which requires an UNGATED barger (the early-boot/IRQ-context
-//! spinner path) to re-take the free lock between the wake and the
-//! spend. Scenario P1 therefore includes a barging ungated spinner,
-//! mirroring the real system where that context class exists.
+//! `LegacyMutex` is the protocol the kernel had until 2026-12-19
+//! (`mutex_model::legacy`). The last scenario runs the shape that
+//! stranded the file system's big lock (an owner in a nested section and
+//! two contenders) on it and must end in the deadlock; the same shape
+//! on `LoomMutex` is the scenario before it and must be clean.
 
 #![cfg(loom)]
 
-use loom::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use loom::sync::{Arc, Condvar, Mutex};
+use loom::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use loom::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::collections::VecDeque;
 
-use super::mutex_model::{planted, MutexState};
+use super::mutex_model::{
+    legacy, representable, step_violation, word, MutexState, Step, Unlock, FLAG_HANDOFF, FLAG_WAITERS, QUEUE_FLAGS,
+};
 
-/// Scenario knobs. `proto` selects the transition set; the faithful
-/// set delegates to the shared MutexState (single line per method, so
-/// drift is impossible); planted sets use the mutated copies in
-/// mutex_model::planted (each marked with the bug it plants).
-pub struct Cfg {
-    /// ANTI_STARVE_JIFFIES analog; the clock advances 1/read, so a
-    /// small bound makes the override reachable inside a scenario.
-    pub anti_starve: u64,
-    pub proto: Proto,
+/// One task's sleep state and its park: the scheduler's part.
+struct Park {
+    /// True while the task's state is a sleeping one.
+    sleeping: Mutex<bool>,
+    cv: Condvar,
 }
 
-#[derive(Clone, Copy, PartialEq)]
-pub enum Proto {
-    /// Current kernel protocol (R84 gate + tokens, R85 epoch recovery).
-    Faithful,
-    /// P1 (b148 class): pre-R85 — no epoch bump on dropped handoff and
-    /// no epoch term in the re-check.
-    NoEpochRecovery,
-    /// P2: token spend forgets to leave the count (no waiters -= 1).
-    TokenSpendSkipsDecrement,
-    /// P4: re-park re-counts (the `if !counted` guard dropped).
-    ReparkRecounts,
+impl Park {
+    fn new() -> Self {
+        Self {
+            sleeping: Mutex::new(false),
+            cv: Condvar::new(),
+        }
+    }
+
+    /// `Task::set_state_mb` with a sleeping state.
+    fn set_sleeping(&self) {
+        *self.sleeping.lock().unwrap() = true;
+    }
+
+    /// `Task::set_state` with RUNNING, by the task itself.
+    fn set_running(&self) {
+        *self.sleeping.lock().unwrap() = false;
+    }
+
+    /// `schedule()`: returns once the state is running again.
+    fn schedule(&self) {
+        let mut sleeping = self.sleeping.lock().unwrap();
+        while *sleeping {
+            sleeping = self.cv.wait(sleeping).unwrap();
+        }
+    }
+
+    /// `wake_up_process()`: a sleeping task becomes running; a running
+    /// task is left alone.
+    fn wake(&self) {
+        let mut sleeping = self.sleeping.lock().unwrap();
+        *sleeping = false;
+        drop(sleeping);
+        self.cv.notify_all();
+    }
 }
 
-/// The modeled mutex. Park slots are pre-allocated; task ids are
-/// 0..tasks (loom has no stable thread-identity query across
-/// exploration, so the harness passes the id explicitly).
-pub struct LoomMutex {
-    state: Mutex<MutexState>,
+/// The kernel's sleeping mutex. Park slots are pre-allocated; the pids
+/// are 1..=tasks (loom has no stable thread-identity query across
+/// exploration, so the harness passes the pid explicitly; pid 0 is the
+/// caller without a task in the protocol, which no scenario uses).
+struct LoomMutex {
+    owner: AtomicUsize,
+    /// The owner's nesting level, one word per task (the kernel has one;
+    /// only the owner writes it).
+    depth: Vec<AtomicU32>,
+    /// `wait_lock` and the wait list.
     queue: Mutex<VecDeque<u32>>,
-    park: Vec<(Mutex<bool>, Condvar)>,
-    counted: Vec<AtomicBool>,
-    clock: Mutex<u64>,
-    cfg: Cfg,
+    tasks: Vec<Park>,
 }
 
 impl LoomMutex {
-    pub fn new(tasks: usize, cfg: Cfg) -> Self {
+    fn new(tasks: u32) -> Self {
         Self {
-            state: Mutex::new(MutexState::new()),
+            owner: AtomicUsize::new(0),
+            depth: (0..=tasks).map(|_| AtomicU32::new(0)).collect(),
             queue: Mutex::new(VecDeque::new()),
-            park: (0..tasks).map(|_| (Mutex::new(false), Condvar::new())).collect(),
-            counted: (0..tasks).map(|_| AtomicBool::new(false)).collect(),
-            clock: Mutex::new(0),
-            cfg,
+            tasks: (0..=tasks).map(|_| Park::new()).collect(),
         }
     }
 
-    fn now(&self) -> u64 {
-        let mut c = self.clock.lock().unwrap();
-        *c = c.wrapping_add(1);
-        *c
-    }
-
-    fn counted_total(&self) -> u32 {
-        self.counted.iter().filter(|f| f.load(Ordering::SeqCst)).count() as u32
-    }
-
-    /// Every state critical section goes through here: run the
-    /// transition (the closure MUST mirror any counted-flag change into
-    /// `self.counted` before returning), then assert INV-M1..M4 and
-    /// INV-M5 conservation. Safe to read all flags here: the protocol
-    /// only mutates a task's counted flag inside its own state section.
-    fn with_state<T>(&self, f: impl FnOnce(&mut MutexState) -> T) -> T {
-        let mut st = self.state.lock().unwrap();
-        let out = f(&mut st);
-        if let Some(inv) = st.invariant_violation() {
-            panic!(
-                "{} (locked={} owner={} depth={} waiters={})",
-                inv, st.locked, st.owner, st.depth, st.waiters
+    /// `SleepMutex::trylock`: `Ok(true)`, the caller owns the lock;
+    /// `Ok(false)`, it demanded the hand-off; `Err`, refused.
+    fn trylock(&self, pid: u32, handoff: bool) -> Result<bool, ()> {
+        let mut owner = 0;
+        loop {
+            assert!(
+                representable(owner) && step_violation(owner, pid, handoff).is_none(),
+                "owner {owner:#x} pid {pid} handoff {handoff}: {:?}",
+                step_violation(owner, pid, handoff)
             );
-        }
-        let live = self.counted_total();
-        assert_eq!(
-            st.waiters, live,
-            "INV-M5 token conservation: waiters={} but counted tasks={}",
-            st.waiters, live
-        );
-        out
-    }
-
-    /// Wait-queue wake_up_one: FIFO head, one wake. Returns woke count.
-    fn wake_up_one(&self) -> usize {
-        let pid = {
-            let mut q = self.queue.lock().unwrap();
-            match q.pop_front() {
-                Some(p) => p,
-                None => return 0,
+            match MutexState::try_step(owner, pid, handoff) {
+                Step::Recurse => {
+                    self.depth[pid as usize].fetch_add(1, Ordering::Relaxed);
+                    return Ok(true);
+                }
+                Step::Fail => return Err(()),
+                Step::Exchange { word, taken } => {
+                    match self
+                        .owner
+                        .compare_exchange(owner, word, Ordering::Acquire, Ordering::Relaxed)
+                    {
+                        Ok(_) => {
+                            if taken {
+                                self.depth[pid as usize].store(1, Ordering::Relaxed);
+                            }
+                            return Ok(taken);
+                        }
+                        Err(actual) => owner = actual,
+                    }
+                }
             }
-        };
-        let slot = &self.park[pid as usize];
-        let mut flag = slot.0.lock().unwrap();
-        *flag = true;
-        drop(flag);
-        slot.1.notify_all();
-        1
+        }
     }
 
-    /// finish_wait: remove our entry if still queued.
-    fn finish_wait(&self, pid: u32) {
-        self.queue.lock().unwrap().retain(|&p| p != pid);
+    /// Leave the wait list under its lock; the queue bits go with the
+    /// last waiter.
+    fn leave(&self, list: &mut MutexGuard<'_, VecDeque<u32>>, pid: u32) {
+        list.retain(|&p| p != pid);
+        if list.is_empty() {
+            self.owner.fetch_and(!QUEUE_FLAGS, Ordering::Relaxed);
+        }
     }
 
-    /// Clear a possibly-stale park flag: a wake_up_one may have popped
-    /// our entry and flagged us while we were between registration and
-    /// the take (the kernel undoes the spurious enqueue with
-    /// dequeue_task on the take path — see lock()'s `take` branch);
-    /// an uncleared flag would be consumed as a PHANTOM token on a
-    /// later park, spending a wake token this task never held and
-    /// stealing another waiter's count unit.
-    fn clear_stale_flag(&self, pid: u32) {
-        let mut flag = self.park[pid as usize].0.lock().unwrap();
-        *flag = false;
-    }
-
-    /// The slow-path acquire, mirroring SleepMutex::lock()'s waiter
-    /// loop (adaptive spin elided to one fair try — see module doc).
-    /// Returns true when the lock is HELD (fresh or recursive).
-    pub fn lock_held(&self, pid: u32) -> bool {
+    /// `SleepMutex::lock_inner`. With `kill`, `lock_killable`: the waiter
+    /// leaves the list when the flag is set. Returns whether the lock is
+    /// held.
+    fn lock_inner(&self, pid: u32, kill: Option<&AtomicBool>) -> bool {
+        if self.trylock(pid, false) == Ok(true) {
+            return true;
+        }
         {
-            let now = self.now();
-            if self.with_state(|st| st.try_acquire_or_recurse_fair(now, pid)) {
+            let mut list = self.queue.lock().unwrap();
+            if self.trylock(pid, false) == Ok(true) {
+                return true;
+            }
+            list.push_back(pid);
+            if list.front() == Some(&pid) {
+                self.owner.fetch_or(FLAG_WAITERS, Ordering::Relaxed);
+            }
+            self.tasks[pid as usize].set_sleeping();
+        }
+        loop {
+            {
+                let mut list = self.queue.lock().unwrap();
+                if self.trylock(pid, false) == Ok(true) {
+                    self.leave(&mut list, pid);
+                    self.tasks[pid as usize].set_running();
+                    return true;
+                }
+                if let Some(kill) = kill {
+                    if kill.load(Ordering::SeqCst) {
+                        self.tasks[pid as usize].set_running();
+                        self.leave(&mut list, pid);
+                        return false;
+                    }
+                }
+            }
+            self.tasks[pid as usize].schedule();
+            let first = {
+                let list = self.queue.lock().unwrap();
+                list.front() == Some(&pid)
+            };
+            self.tasks[pid as usize].set_sleeping();
+            if self.trylock(pid, first) == Ok(true) {
+                let mut list = self.queue.lock().unwrap();
+                self.leave(&mut list, pid);
+                self.tasks[pid as usize].set_running();
                 return true;
             }
         }
+    }
+
+    /// `SleepMutex::release`.
+    fn unlock(&self, pid: u32) {
+        let nesting = self.depth[pid as usize].load(Ordering::Relaxed);
+        if nesting == 0 {
+            return;
+        }
+        if nesting > 1 {
+            self.depth[pid as usize].store(nesting - 1, Ordering::Relaxed);
+            return;
+        }
+        self.depth[pid as usize].store(0, Ordering::Relaxed);
+        let owner = match self
+            .owner
+            .compare_exchange(word(pid), 0, Ordering::Release, Ordering::Relaxed)
+        {
+            Ok(_) => return,
+            Err(actual) => actual,
+        };
+        assert!(
+            MutexState::owns(owner, pid),
+            "SLEEPMUTEX-RELEASE-NOT-OWNER: pid {pid}, word {owner:#x}"
+        );
+        self.unlock_slowpath(owner);
+    }
+
+    /// `SleepMutex::unlock_slowpath`. The first waiter is woken, and
+    /// with the hand-off demanded made the owner.
+    fn unlock_slowpath(&self, mut owner: usize) {
+        loop {
+            match MutexState::unlock_step(owner) {
+                Unlock::Handoff => break,
+                Unlock::Release { word, waiters } => {
+                    match self
+                        .owner
+                        .compare_exchange(owner, word, Ordering::Release, Ordering::Relaxed)
+                    {
+                        Ok(_) => {
+                            if !waiters {
+                                return;
+                            }
+                            break;
+                        }
+                        Err(actual) => owner = actual,
+                    }
+                }
+            }
+        }
+        let list = self.queue.lock().unwrap();
+        let next = list.front().copied();
+        if owner & FLAG_HANDOFF != 0 {
+            self.handoff(next.unwrap_or(0));
+        }
+        if let Some(next) = next {
+            self.tasks[next as usize].wake();
+        }
+    }
+
+    /// `SleepMutex::handoff`.
+    fn handoff(&self, pid: u32) {
+        let mut owner = self.owner.load(Ordering::Relaxed);
+        loop {
+            match self.owner.compare_exchange(
+                owner,
+                MutexState::handoff_step(owner, pid),
+                Ordering::Release,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return,
+                Err(actual) => owner = actual,
+            }
+        }
+    }
+
+    /// `SleepMutex::release_if_owner` (do_exit).
+    fn exit_release(&self, pid: u32) {
+        let owner = self.owner.load(Ordering::Relaxed);
+        if !MutexState::owns(owner, pid) {
+            return;
+        }
+        self.depth[pid as usize].store(0, Ordering::Relaxed);
+        self.unlock_slowpath(owner);
+    }
+
+    /// The lock and every task are back where they started.
+    fn assert_released(&self) {
+        assert_eq!(self.owner.load(Ordering::SeqCst), 0, "the owner word is not clean");
+        for (i, d) in self.depth.iter().enumerate() {
+            assert_eq!(d.load(Ordering::SeqCst), 0, "pid {i} keeps a nesting level");
+        }
+        assert!(self.queue.lock().unwrap().is_empty(), "a waiter is left on the list");
+        for (i, t) in self.tasks.iter().enumerate() {
+            assert!(!*t.sleeping.lock().unwrap(), "pid {i} is left sleeping");
+        }
+    }
+}
+
+fn lock(m: &LoomMutex, pid: u32) {
+    assert!(m.lock_inner(pid, None), "lock() must return with the lock held");
+}
+
+fn in_section(crit: &AtomicUsize) {
+    let n = crit.fetch_add(1, Ordering::SeqCst) + 1;
+    assert_eq!(n, 1, "mutual exclusion violated: {n} tasks in the section");
+    let n = crit.fetch_sub(1, Ordering::SeqCst) - 1;
+    assert_eq!(n, 0, "mutual exclusion violated: {n} tasks in the section");
+}
+
+/// One lock/unlock cycle with the mutual-exclusion assertion.
+fn cycle(m: &LoomMutex, crit: &AtomicUsize, pid: u32) {
+    lock(m, pid);
+    in_section(crit);
+    m.unlock(pid);
+}
+
+/// A nested section: the shape of the file system's big lock, whose
+/// helpers take the lock again inside.
+fn nested(m: &LoomMutex, crit: &AtomicUsize, pid: u32) {
+    lock(m, pid);
+    in_section(crit);
+    lock(m, pid);
+    in_section(crit);
+    m.unlock(pid);
+    m.unlock(pid);
+}
+
+fn spawn(
+    m: &Arc<LoomMutex>,
+    crit: &Arc<AtomicUsize>,
+    f: impl FnOnce(&LoomMutex, &AtomicUsize) + Send + 'static,
+) -> loom::thread::JoinHandle<()> {
+    let m = m.clone();
+    let crit = crit.clone();
+    loom::thread::Builder::new()
+        .spawn(move || f(&m, &crit))
+        .unwrap()
+}
+
+/// The preemption bound of every scenario: up to three involuntary
+/// switches per execution, on top of every switch at a scheduling point
+/// and at a block. Without a bound loom's default is unbounded, and
+/// these scenarios do not finish.
+const PREEMPTIONS: usize = 3;
+
+fn model(f: impl Fn() + Sync + Send + 'static) {
+    loom::model::Builder::new()
+        .preemption_bound(Some(PREEMPTIONS))
+        .check(f);
+}
+
+/// `rounds` cycles as task `pid`.
+fn rounds(m: &LoomMutex, crit: &AtomicUsize, pid: u32, rounds: usize) {
+    for _ in 0..rounds {
+        cycle(m, crit, pid);
+    }
+}
+
+/// S1: two tasks, one round each, through the full wait loop.
+#[test]
+fn two_tasks_one_round() {
+    model(|| {
+        let m = Arc::new(LoomMutex::new(2));
+        let crit = Arc::new(AtomicUsize::new(0));
+        let a = spawn(&m, &crit, |m, c| cycle(m, c, 1));
+        let b = spawn(&m, &crit, |m, c| cycle(m, c, 2));
+        a.join().unwrap();
+        b.join().unwrap();
+        m.assert_released();
+    });
+}
+
+/// S1b: the holder comes round again. After its first unlock the woken
+/// waiter may not have run yet: the holder may take the free lock ahead
+/// of it, and the waiter, first in the list, must then demand the
+/// hand-off and get the lock from the holder's second unlock.
+#[test]
+fn holder_retakes_ahead_of_the_woken_waiter() {
+    model(|| {
+        let m = Arc::new(LoomMutex::new(2));
+        let crit = Arc::new(AtomicUsize::new(0));
+        let a = spawn(&m, &crit, |m, c| rounds(m, c, 1, 2));
+        let b = spawn(&m, &crit, |m, c| cycle(m, c, 2));
+        a.join().unwrap();
+        b.join().unwrap();
+        m.assert_released();
+    });
+}
+
+/// S2: three tasks, one round each.
+#[test]
+fn three_tasks_one_round() {
+    model(|| {
+        let m = Arc::new(LoomMutex::new(3));
+        let crit = Arc::new(AtomicUsize::new(0));
+        let a = spawn(&m, &crit, |m, c| cycle(m, c, 1));
+        let b = spawn(&m, &crit, |m, c| cycle(m, c, 2));
+        let d = spawn(&m, &crit, |m, c| cycle(m, c, 3));
+        a.join().unwrap();
+        b.join().unwrap();
+        d.join().unwrap();
+        m.assert_released();
+    });
+}
+
+/// S3: an owner in a nested section and two contenders, one round each.
+/// This is the shape that stranded the big lock in the old protocol (the
+/// scenario `legacy_nested_release_strands` below).
+#[test]
+fn nested_section_with_two_contenders() {
+    model(|| {
+        let m = Arc::new(LoomMutex::new(3));
+        let crit = Arc::new(AtomicUsize::new(0));
+        let a = spawn(&m, &crit, |m, c| nested(m, c, 1));
+        let b = spawn(&m, &crit, |m, c| cycle(m, c, 2));
+        let d = spawn(&m, &crit, |m, c| cycle(m, c, 3));
+        a.join().unwrap();
+        b.join().unwrap();
+        d.join().unwrap();
+        m.assert_released();
+    });
+}
+
+/// S4: a task holding a nested section "dies" (do_exit's force-release
+/// at nesting level 2); the contender must still get the lock.
+#[test]
+fn recursion_and_exit_release() {
+    model(|| {
+        let m = Arc::new(LoomMutex::new(2));
+        let crit = Arc::new(AtomicUsize::new(0));
+        let a = spawn(&m, &crit, |m, c| {
+            lock(m, 1);
+            lock(m, 1);
+            in_section(c);
+            m.exit_release(1);
+        });
+        let b = spawn(&m, &crit, |m, c| cycle(m, c, 2));
+        a.join().unwrap();
+        b.join().unwrap();
+        m.assert_released();
+    });
+}
+
+/// S5: a caller that cannot sleep (the no-task degradation: a bare try
+/// loop) beside a sleeper. It may take the lock ahead of the woken
+/// waiter; the first waiter's demand must still get it through.
+#[test]
+fn non_sleeping_spinner_plus_a_sleeper() {
+    model(|| {
+        let m = Arc::new(LoomMutex::new(2));
+        let crit = Arc::new(AtomicUsize::new(0));
+        let spinner = spawn(&m, &crit, |m, c| {
+            for _ in 0..3 {
+                if m.trylock(2, false) == Ok(true) {
+                    in_section(c);
+                    m.unlock(2);
+                }
+                loom::thread::yield_now();
+            }
+        });
+        let a = spawn(&m, &crit, |m, c| cycle(m, c, 1));
+        spinner.join().unwrap();
+        a.join().unwrap();
+        m.assert_released();
+    });
+}
+
+/// S6: a killable waiter is killed while it is queued, beside a holder.
+/// The lock must come out clean whichever way the killed waiter leaves
+/// (with the lock, or without it).
+#[test]
+fn killable_waiter_leaves_the_queue() {
+    model(|| {
+        let m = Arc::new(LoomMutex::new(3));
+        let crit = Arc::new(AtomicUsize::new(0));
+        let kill = Arc::new(AtomicBool::new(false));
+        let a = spawn(&m, &crit, |m, c| cycle(m, c, 1));
+        let kb = kill.clone();
+        let b = spawn(&m, &crit, move |m, c| {
+            if m.lock_inner(2, Some(&kb)) {
+                in_section(c);
+                m.unlock(2);
+            }
+        });
+        let kc = kill.clone();
+        let d = spawn(&m, &crit, move |m, c| {
+            loom::thread::yield_now();
+            kc.store(true, Ordering::SeqCst);
+        });
+        a.join().unwrap();
+        b.join().unwrap();
+        d.join().unwrap();
+        m.assert_released();
+    });
+}
+
+// ==================== The planted bug: the protocol until 2026-12-19 ====================
+
+/// The protocol the kernel had (`mutex_model::legacy`): the wait queue
+/// of the old `release`, its wake at every nesting level, and the
+/// hand-off epoch. The park is the scheduler's part as above.
+struct LegacyMutex {
+    st: Mutex<legacy::TokenMutexState>,
+    /// The old wait queue: FIFO, exclusive; a wake pops the first entry.
+    queue: Mutex<VecDeque<u32>>,
+    tasks: Vec<Park>,
+}
+
+impl LegacyMutex {
+    fn new(tasks: u32) -> Self {
+        Self {
+            st: Mutex::new(legacy::TokenMutexState::new()),
+            queue: Mutex::new(VecDeque::new()),
+            tasks: (0..=tasks).map(|_| Park::new()).collect(),
+        }
+    }
+
+    /// `SleepMutex::lock_inner` as it was: the token spend after a wake,
+    /// the fair try, `prepare_to_wait`, the registration with the epoch
+    /// snapshot, then the park.
+    fn lock_held(&self, pid: u32) -> bool {
+        if self.st.lock().unwrap().try_acquire_or_recurse_fair(pid) {
+            return true;
+        }
         let mut counted = false;
         let mut woken_retry = false;
-        let mut first_park = 0u64;
         loop {
             if woken_retry {
-                // Handoff: the free lock is ours if still free.
-                let now = self.now();
-                let pid2 = pid;
-                let got = self.with_state(|st| {
-                    let got = match self.cfg.proto {
-                        Proto::TokenSpendSkipsDecrement => {
-                            planted::try_acquire_wake_token_no_decrement(st, now, pid2)
-                        }
-                        _ => st.try_acquire_wake_token(now, pid2),
-                    };
-                    if got {
-                        counted = false;
-                        self.counted[pid2 as usize].store(false, Ordering::SeqCst);
-                    }
-                    got
-                });
-                if got {
-                    self.clear_stale_flag(pid);
+                if self.st.lock().unwrap().try_acquire_wake_token(pid) {
                     return true;
                 }
                 woken_retry = false;
             }
-            {
-                let now = self.now();
-                if self.with_state(|st| st.try_acquire_or_recurse_fair(now, pid)) {
-                    debug_assert!(!counted);
-                    self.clear_stale_flag(pid);
-                    return true;
-                }
-            }
-            // prepare_to_wait: register on the queue (FIFO tail).
-            self.queue.lock().unwrap().push_back(pid);
-            // Snapshot the orphaned-handoff epoch BEFORE the
-            // registration critical section.
-            let my_epoch = self.state.lock().unwrap().handoff_epoch;
-            // Registration + fairness-aware re-check (R7-B6b / R84/R85).
-            let now = self.now();
-            let pid2 = pid;
-            let take = self.with_state(|st| {
-                let take = match self.cfg.proto {
-                    Proto::Faithful | Proto::TokenSpendSkipsDecrement => st
-                        .register_and_recheck(
-                            now,
-                            pid2,
-                            &mut counted,
-                            my_epoch,
-                            &mut first_park,
-                            self.cfg.anti_starve,
-                        ),
-                    Proto::NoEpochRecovery => planted::register_and_recheck_no_epoch(
-                        st,
-                        now,
-                        pid2,
-                        &mut counted,
-                        my_epoch,
-                        &mut first_park,
-                        self.cfg.anti_starve,
-                    ),
-                    Proto::ReparkRecounts => planted::register_and_recheck_recount(
-                        st,
-                        now,
-                        pid2,
-                        &mut counted,
-                        my_epoch,
-                        &mut first_park,
-                        self.cfg.anti_starve,
-                    ),
-                };
-                self.counted[pid2 as usize].store(counted, Ordering::SeqCst);
-                take
-            });
-            if take {
-                self.finish_wait(pid);
-                self.clear_stale_flag(pid);
+            if self.st.lock().unwrap().try_acquire_or_recurse_fair(pid) {
                 return true;
             }
-            // R85 anti-starve self-wake timer, modeled: the kernel arms
-            // `add_timer_wakeup(now + ANTI_STARVE_JIFFIES, pid)` before
-            // EVERY schedule() (re-armed on each re-park), so a waiter
-            // stranded with no waker is re-woken within the bound and
-            // its woken_retry token spend takes a free lock
-            // unconditionally. The condvar model cannot wake a parked
-            // task on a clock deadline, so the timer is modeled at park
-            // time: if the deadline (this iteration's recheck time +
-            // bound) has provably passed — other threads advanced the
-            // model clock past it — the wake already fired: iterate
-            // with woken_retry instead of parking. Residual model gap
-            // (documented false-positive class): when the deadline has
-            // NOT passed and every other thread terminates, loom
-            // reports a deadlock the kernel's timer would have broken
-            // within ANTI_STARVE_JIFFIES (5 s) — a loom deadlock with
-            // the lock free and all waiters parked must be checked
-            // against this before being called a kernel bug (this is
-            // exactly how the planted P1 scenario's pre-R85 wedge
-            // differs from a real one).
-            {
-                let now2 = self.now();
-                if now2.wrapping_sub(now) > self.cfg.anti_starve {
-                    self.finish_wait(pid);
-                    self.clear_stale_flag(pid);
-                    woken_retry = true;
-                    continue;
-                }
+            // prepare_to_wait.
+            self.queue.lock().unwrap().push_back(pid);
+            self.tasks[pid as usize].set_sleeping();
+            let my_epoch = self.st.lock().unwrap().handoff_epoch;
+            let take = {
+                let mut st = self.st.lock().unwrap();
+                let mut c = counted;
+                let take = st.register_and_recheck(pid, &mut c, my_epoch);
+                counted = c;
+                take
+            };
+            if take {
+                self.queue.lock().unwrap().retain(|&p| p != pid);
+                self.tasks[pid as usize].set_running();
+                return true;
             }
-            // schedule(): park until wake_up_one flags us.
-            {
-                let slot = &self.park[pid as usize];
-                let mut flag = slot.0.lock().unwrap();
-                while !*flag {
-                    flag = slot.1.wait(flag).unwrap();
-                }
-                *flag = false;
+            // The detector. In this protocol only an owner's release
+            // wakes a waiter, and a fresh caller is gated while any
+            // waiter is counted: a waiter that parks behind a FREE lock
+            // is never woken again (the anti-starve timer that used to
+            // bound this was removed on 2026-12-11).
+            if !self.st.lock().unwrap().locked {
+                let st = self.st.lock().unwrap();
+                panic!(
+                    "STRAND: waiter {pid} parks behind a free lock (counted waiters {}, hand-off epoch {} snapshot {})",
+                    st.waiters, st.handoff_epoch, my_epoch
+                );
             }
-            self.finish_wait(pid);
+            self.tasks[pid as usize].schedule();
+            // finish_wait.
+            self.queue.lock().unwrap().retain(|&p| p != pid);
             woken_retry = true;
         }
     }
 
-    /// The UNGATED acquire (lock()'s no-task / preempt-count degraded
-    /// spinner): a free lock goes to whoever asks, gate ignored.
-    pub fn ungated_try(&self, pid: u32) -> bool {
-        let now = self.now();
-        self.with_state(|st| st.try_acquire_or_recurse(now, pid))
-    }
-
-    /// release(): outermost drop frees, then hands one token down; a
-    /// dropped handoff (empty queue) bumps the epoch.
-    pub fn unlock(&self, pid: u32) {
-        self.with_state(|st| st.release_outermost());
-        let woke = self.wake_up_one();
-        if woke == 0 {
-            match self.cfg.proto {
-                Proto::NoEpochRecovery => { /* P1: pre-R85 release skipped the bump */ }
-                _ => self.with_state(|st| st.note_dropped_handoff()),
-            }
-        }
-    }
-
-    /// do_exit()'s release_if_owner + one handoff token. Note: a task
-    /// killed while PARKED in the waiter loop leaks its count unit by
-    /// design (bounded-latency insurance — anti-starve recovers); this
-    /// driver cannot express killing a parked thread, so scenarios use
-    /// exit_release only from holding context.
-    pub fn exit_release(&self, pid: u32) {
-        let was_held = self.with_state(|st| st.release_if_owner(pid));
-        if was_held {
-            let _ = self.wake_up_one();
+    /// `SleepMutex::release` as it was: one nesting level less, then
+    /// `wake_up_one` at EVERY level; a wake that finds the queue empty
+    /// moves the hand-off epoch.
+    fn unlock(&self, pid: u32) {
+        self.st.lock().unwrap().release_outermost();
+        let woken = self.queue.lock().unwrap().pop_front();
+        match woken {
+            Some(first) => self.tasks[first as usize].wake(),
+            None => self.st.lock().unwrap().note_dropped_handoff(),
         }
     }
 }
 
-// ==================== Scenarios (current protocol: must be clean) ====================
-
-/// A worker: `rounds` lock/unlock cycles with a mutual-exclusion
-/// assertion inside the critical section.
-fn worker_body(m: &LoomMutex, crit: &AtomicUsize, pid: u32, rounds: usize) {
-    for _ in 0..rounds {
-        assert!(m.lock_held(pid), "lock() must return held");
-        {
-            let n = crit.fetch_add(1, Ordering::SeqCst) + 1;
-            assert_eq!(n, 1, "mutual exclusion violated: {} tasks in section", n);
-            let n = crit.fetch_sub(1, Ordering::SeqCst) - 1;
-            assert_eq!(n, 0, "mutual exclusion violated: {} tasks in section", n);
-        }
-        m.unlock(pid);
-    }
-}
-
-fn spawn_workers(m: &Arc<LoomMutex>, crit: &Arc<AtomicUsize>, ids: &[u32], rounds: usize) {
-    let mut joins = Vec::new();
-    for &pid in ids {
-        let m = m.clone();
-        let crit = crit.clone();
-        joins.push(
-            loom::thread::Builder::new()
-                .spawn(move || worker_body(&m, &crit, pid, rounds))
-                .unwrap(),
-        );
-    }
-    for j in joins {
-        j.join().unwrap();
-    }
-}
-
-/// S1: two tasks ping-pong the lock through the full slow path.
-/// Pure fair protocol (anti-starve disabled: no takeover taker exists),
-/// so deadlock-freedom here is a real property of the gate + token +
-/// epoch core — no timer interpretation needed.
+/// The strand of 2026-12-19 in the old protocol. The owner is in a
+/// nested section; its inner release wakes the first contender for
+/// nothing, the outer release finds the queue empty, and a contender
+/// that registers between the moved epoch and the woken one's
+/// registration makes both park behind the free lock. The model refuses
+/// to park behind a free lock and names the state instead; this test
+/// PASSES when loom reaches that interleaving.
 #[test]
-fn loom_mutex_two_tasks_clean() {
-    loom::model(|| {
-        let m = Arc::new(LoomMutex::new(2, Cfg { anti_starve: u64::MAX, proto: Proto::Faithful }));
-        let crit = Arc::new(AtomicUsize::new(0));
-        spawn_workers(&m, &crit, &[0, 1], 2);
-    });
-}
-
-/// S2: three contending tasks. loom found (S-1 pilot) that with THREE
-/// or more waiters the pure gate+token+epoch protocol has strand
-/// interleavings the epoch term cannot cover (the bump lands before
-/// the mid-loop waiter re-registers; a second waiter registering in
-/// between kills the sole-waiter term): both park against a FREE lock
-/// with the epoch spent. In the kernel the R85 anti-starve timer
-/// bounds exactly this class (<= ANTI_STARVE_JIFFIES, the documented
-/// bounded-latency insurance) — S1 shows two-task contention is
-/// strand-free without it. The modeled timer must keep S2 clean.
-#[test]
-fn loom_mutex_three_tasks_clean() {
-    loom::model(|| {
-        let m = Arc::new(LoomMutex::new(3, Cfg { anti_starve: 3, proto: Proto::Faithful }));
-        let crit = Arc::new(AtomicUsize::new(0));
-        spawn_workers(&m, &crit, &[0, 1, 2], 2);
-    });
-}
-
-/// S3: sleepers plus an UNGATED spinner (the no-task degradation path
-/// in lock()) — the context class the pre-R85 wedge needed. The
-/// spinner may barge past the gate by design; the invariants,
-/// conservation, and mutual exclusion must still hold.
-///
-/// loom found here (S-1 pilot, first session) that the R85 epoch
-/// recovery alone does not cover every interleaving: when a barger
-/// takes the free lock inside a woken waiter's pop-to-spend window,
-/// the subsequent release's empty-queue epoch bump can land BEFORE the
-/// mid-loop waiter re-registers, and a second waiter registering in
-/// between kills the sole-waiter term — both then park against a FREE
-/// lock with the epoch term spent (`my_epoch == epoch`). A SINGLE
-/// well-timed barge suffices (it need only race the pop-to-spend
-/// window once); repeated barging just widens it. In the kernel this
-/// state is recovered by the R85 anti-starve self-wake timer (re-armed
-/// at every park; wake -> token spend takes the free lock
-/// unconditionally), so the lock stalls at most ANTI_STARVE_JIFFIES
-/// (5 s) — the documented bounded-latency insurance, not a deadlock.
-/// The modeled timer (park-time deadline check) keeps this scenario
-/// clean ONLY with a small bound: a bound larger than the clock gap
-/// between a waiter's recheck and its park check lets the strand
-/// through as the documented residual model gap — NOT a kernel bug.
-/// A failure here means either a regression of the epoch/timer rescue
-/// or that gap; check the trace (lock free + all waiters parked = the
-/// designed bounded state).
-#[test]
-fn loom_mutex_spinner_plus_sleepers_clean() {
-    loom::model(|| {
-        let m = Arc::new(LoomMutex::new(3, Cfg { anti_starve: 3, proto: Proto::Faithful }));
-        let crit = Arc::new(AtomicUsize::new(0));
-        let ms = m.clone();
-        let barger = loom::thread::Builder::new()
-            .spawn(move || {
-                // bounded, like the kernel's degrade-to-spin loop
-                for _ in 0..4 {
-                    if ms.ungated_try(2) {
-                        ms.unlock(2);
-                    }
-                    loom::thread::yield_now();
-                }
-            })
-            .unwrap();
-        spawn_workers(&m, &crit, &[0, 1], 2);
-        barger.join().unwrap();
-    });
-}
-
-/// S4: nested acquire (recursion) plus the do_exit force-release: a
-/// task holding depth 2 "exits"; the other must still acquire.
-#[test]
-fn loom_mutex_recursion_and_exit_release_clean() {
-    loom::model(|| {
-        let m = Arc::new(LoomMutex::new(2, Cfg { anti_starve: 8, proto: Proto::Faithful }));
+#[should_panic(expected = "STRAND: waiter")]
+fn legacy_nested_release_strands() {
+    model(|| {
+        let m = Arc::new(LegacyMutex::new(3));
         let ma = m.clone();
         let a = loom::thread::Builder::new()
             .spawn(move || {
-                assert!(ma.lock_held(0));
-                assert!(ma.lock_held(0)); // recursive
-                ma.exit_release(0); // do_exit inside the nested section
+                assert!(ma.lock_held(1));
+                assert!(ma.lock_held(1));
+                ma.unlock(1);
+                ma.unlock(1);
             })
             .unwrap();
         let mb = m.clone();
-        let crit = Arc::new(AtomicUsize::new(0));
         let b = loom::thread::Builder::new()
-            .spawn(move || worker_body(&mb, &crit, 1, 1))
+            .spawn(move || {
+                assert!(mb.lock_held(2));
+                mb.unlock(2);
+            })
+            .unwrap();
+        let mc = m.clone();
+        let c = loom::thread::Builder::new()
+            .spawn(move || {
+                assert!(mc.lock_held(3));
+                mc.unlock(3);
+            })
             .unwrap();
         a.join().unwrap();
         b.join().unwrap();
-    });
-}
-
-/// S5: anti-starve override exercised with a small bound and a barging
-/// ungated spinner: a waiter that loses its token to the barger must
-/// still take the free lock once past the bound.
-#[test]
-fn loom_mutex_anti_starve_override_clean() {
-    loom::model(|| {
-        let m = Arc::new(LoomMutex::new(2, Cfg { anti_starve: 2, proto: Proto::Faithful }));
-        let crit = Arc::new(AtomicUsize::new(0));
-        let ms = m.clone();
-        let barger = loom::thread::Builder::new()
-            .spawn(move || {
-                for _ in 0..3 {
-                    if ms.ungated_try(1) {
-                        ms.unlock(1);
-                    }
-                    loom::thread::yield_now();
-                }
-            })
-            .unwrap();
-        spawn_workers(&m, &crit, &[0], 1);
-        barger.join().unwrap();
-    });
-}
-
-// ==================== Planted bugs (detection demos) ====================
-
-/// P1 (the b148 pre-R85 class): with no epoch recovery, a dropped
-/// handoff strands the free lock behind the fairness gate and parked
-/// waiters have no waker (the anti-starve timer is not modeled —
-/// pre-R85 had neither). The barging ungated spinner creates the two
-/// mid-loop waiters the strand needs (see the module doc's reachability
-/// note). loom must report the deadlock; this test PASSES when the
-/// harness catches it.
-#[test]
-#[should_panic]
-fn loom_mutex_planted_no_epoch_recovery_is_caught() {
-    loom::model(|| {
-        let m = Arc::new(LoomMutex::new(3, Cfg { anti_starve: u64::MAX, proto: Proto::NoEpochRecovery }));
-        let crit = Arc::new(AtomicUsize::new(0));
-        let ms = m.clone();
-        let barger = loom::thread::Builder::new()
-            .spawn(move || {
-                for _ in 0..4 {
-                    if ms.ungated_try(2) {
-                        ms.unlock(2);
-                    }
-                    loom::thread::yield_now();
-                }
-            })
-            .unwrap();
-        spawn_workers(&m, &crit, &[0, 1], 2);
-        barger.join().unwrap();
-    });
-}
-
-/// P2: a token spend that forgets `waiters -= 1` breaks INV-M5 in the
-/// very section that spends the token.
-#[test]
-#[should_panic(expected = "INV-M5")]
-fn loom_mutex_planted_token_skip_decrement_is_caught() {
-    loom::model(|| {
-        let m = Arc::new(LoomMutex::new(2, Cfg { anti_starve: u64::MAX, proto: Proto::TokenSpendSkipsDecrement }));
-        let crit = Arc::new(AtomicUsize::new(0));
-        spawn_workers(&m, &crit, &[0, 1], 2);
-    });
-}
-
-/// P4: re-park re-counting (the `if !counted` guard dropped) inflates
-/// `waiters` against the task view — INV-M5 fires.
-#[test]
-#[should_panic(expected = "INV-M5")]
-fn loom_mutex_planted_repark_recount_is_caught() {
-    loom::model(|| {
-        let m = Arc::new(LoomMutex::new(2, Cfg { anti_starve: u64::MAX, proto: Proto::ReparkRecounts }));
-        let crit = Arc::new(AtomicUsize::new(0));
-        spawn_workers(&m, &crit, &[0, 1], 2);
+        c.join().unwrap();
     });
 }
