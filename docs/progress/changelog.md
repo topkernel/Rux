@@ -83,6 +83,33 @@ round (2026-12-23)" in `docs/architecture/safety-and-performance.md`.
   against 1144 on main; every worse item rerun alone on both kernels
   passes on both or stalls on both); Tier 1 in band on the isolated
   rerun.
+### 2026-12-19: a wake was held back by the wakee's measured wait (LTP starvation), the pid of the scheduler syscalls was read in 64 bits (LTP sched_getparam03, sched_setparam04, sched_rr_get_interval03), a kprobe context gave 0 as the first argument on aarch64, and the records of an exec image named a file the fault could not read (madvise(MADV_DONTNEED) on a page of the program's own image)
+
+Six commits on main `45b2e3222`: `95a1ff594`, `72ecef46e`, `8f0766bb9`,
+`c95174443`, `e8dc39e1d` and `2f153389a`. Report:
+`docs/test/2026-12-19-wakeup-preemption-pid-width-kprobe-and-image-records.md`.
+
+- A fair-class wakee that had last run less than one wakeup granularity
+  earlier was never poked in on a busy CPU, and ran only when its
+  incumbent reached a scheduling point in its favor: a parent pinned
+  with the child that signals it handled 40 signals a second, 73,766
+  with the vruntime comparison alone (`sched/sched.rs`; divergence D-14
+  is closed). LTP starvation passes.
+- `pid_t` is read in 32 bits by seven scheduler syscalls: -1 passed
+  zero-extended is EINVAL, not ESRCH (`syscall/sched.rs`).
+- A kprobe program attached to a static site read 0 as its first
+  argument on aarch64: the fire filled the entries of the arguments
+  it was not given with (0, 0), and offset 0 is `x0` there; the pc
+  also went to the slot of `sp`. The offsets of the context are
+  now checked against the trap frame of each architecture
+  (`bpf/kprobe.rs`); the three kprobe unit tests that failed on
+  aarch64 pass.
+- A loadable segment of an exec image is a file record over its file
+  data and an anonymous record over the rest, and the fault paths read
+  a file record through the file it keeps (`process/exec.rs`,
+  `arch/unsafe.rs`). A page of the program's own image dropped by
+  madvise(MADV_DONTNEED) comes back from the file, no longer as a zero
+  page.
 
 ### 2026-12-19: usb_host of the stock OH image segfaulted in every boot; the kernel had no HDF io-service devices
 

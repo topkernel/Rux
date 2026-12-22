@@ -117,6 +117,21 @@ Rules:
    file with such an id. Suite test `ext4 owner ids above 65535`:
    the conversion, two inodes of the image as bytes, chown and create
    on the root filesystem with the inode table slot read back.
+10. A constant that names the place of a field in a structure is
+    derived from the structure or checked against it by a test that
+    reads the structure's own type, on every architecture; and an
+    entry that stands for "none" is not a place the structure uses.
+    Incident (2026-12-19, `kernel/src/bpf/kprobe.rs`): the table of
+    the kprobe context kept the program counter of aarch64 at
+    `31 * 8`, the slot of the stack pointer in the trap frame, and a
+    static fire handed the builder of the context six (offset,
+    value) entries with the unused ones at (0, 0); offset 0 is `x0`
+    on aarch64, so every program attached to a static site read 0
+    as its first argument. The unit tests of the table repeated the
+    offset of x86_64 and one offset for "the other architectures",
+    and could see neither. The table is now compared with
+    `offset_of!` on `PtRegs` of each architecture, and one fire is
+    read back by a program for its pc and two arguments.
 
 Review for:
 - [ ] Does any diff add/modify a struct that feeds container_of? If
@@ -142,6 +157,10 @@ Review for:
       structure that the format splits (ext4 owner and group ids,
       block count, file size): does it go through the one conversion,
       and does a test use a value that needs every part?
+- [ ] A constant that names a field's place in a structure: is it
+      checked with `offset_of!` on the structure's type on every
+      architecture, and is an entry that stands for none distinct
+      from every place the structure uses (rule 10)?
 
 ## 2. Memory safety and ownership
 
@@ -414,6 +433,20 @@ Review for:
       entry be dropped (a cap, a time box)? If the producer can outrun
       the consumer, does the release have the reference's shape
       (rule 18)?
+19. A record of a mapping names where a fault reads its pages, and the
+    fault paths take it from there. The segment of an exec image is two
+    records, as the reference's `elf_map` and `set_brk` are: the pages
+    that hold the segment's file data are a file record that keeps the
+    file, the rest is an anonymous record. Incident (2026-12-19,
+    `kernel/src/process/exec.rs`, `kernel/src/arch/unsafe.rs`): one
+    file record covered the whole segment and was read through a
+    descriptor number it did not carry, so a page of the program's own
+    image dropped by madvise(MADV_DONTNEED) came back as a zero page,
+    and the next call into a discarded text page faulted (probe
+    `selfdiscard`).
+- [ ] Any record typed as file-backed: does the fault find its file
+      where the record keeps it, and is every part of a segment that is
+      not file data an anonymous record (rule 19)?
 
 ## 3. Concurrency and lock discipline
 
@@ -1030,6 +1063,19 @@ Rules:
     read the calling task alone here. `Task::thread_group_ticks` walks
     the ring from the leader, where the members that left deposited
     their time.
+12. A wake that found no idle CPU is decided by the comparison of the
+    wakee with the tasks it may displace, never by how long the wakee
+    waited. A gate on the measured wait holds back a wakee that ran
+    recently, and the wakee then runs only when its incumbent reaches a
+    scheduling point in its favor: two tasks that wake each other on
+    one CPU do not get there. Incident (2026-12-19, divergence D-14,
+    closed): the gate was one wakeup granularity of measured wait; a
+    parent pinned on one CPU with the child that signals it handled 40
+    signals a second and 73,766 with the comparison alone (probe
+    `sigrate`), and LTP starvation was killed by its time limit on
+    every run. A change to the wakeup decision is measured on a pinned
+    sender and receiver pair, on LTP starvation, and on the context
+    switch and pipe rows of pbench.
 
 Review for:
 - [ ] Any path that re-links a task, rewrites a current slot or
@@ -1051,6 +1097,10 @@ Review for:
       already terminal: taken with preemption off (rule 10)?
 - [ ] Any timer or accounting change: one tick per interrupt on the
       task, and a group quantity read from the ring (rule 11)?
+- [ ] Any wakeup path that declines to poke a CPU on a condition the
+      wakee cannot influence: measured on a pinned sender and receiver
+      pair, on LTP starvation, and on the context switch and pipe rows
+      (rule 12)?
 
 ## 5. Syscall and ABI conformance
 
@@ -2099,6 +2149,16 @@ Rules:
 - [ ] A component of the image that fails: is every node, file and
       directory it opens by name in the image's configuration listed
       and present on the running system (rule 59)?
+60. A fixed-width argument is read at its width. `pid_t` is 32 bits;
+    the negative-pid check of seven scheduler syscalls read the whole
+    64-bit register, and a caller passing -1 the way a raw `syscall()`
+    does, zero-extended to 0x00000000ffffffff, was not seen as
+    negative: the lookup of pid 4294967295 answered ESRCH where the
+    reference and the ABI answer EINVAL (LTP sched_getparam03,
+    sched_setparam04 and sched_rr_get_interval03, 2026-12-19,
+    `kernel/src/syscall/sched.rs`).
+- [ ] Any argument read wider than its type: a 32-bit int, `pid_t` or
+      `uid_t` taken through `as i64` on the register (rule 60)?
 
 ## 6. Error handling and panic discipline
 
@@ -2440,6 +2500,14 @@ Review for:
 - [ ] A model that leaves out a mode (rt, killable, nesting, a caller
       that cannot sleep): is the mode's control flow the same as the
       modeled one's at every step, or only its data (rule 19)?
+20. A probe's expectation is the reference's behavior, read on the
+    host kernel before a difference is called a defect. The byte past
+    a segment's file data inside its last page reads as the file's
+    byte again after a discard on the reference too (the zeros written
+    at exec are a private copy); the first form of `selfdiscard`
+    expected a zero there (2026-12-19).
+- [ ] A probe that reports a difference: run on the host kernel, and
+      is the expected value the reference's (rule 20)?
 
 ## 10. Build, images, and runtime infrastructure
 

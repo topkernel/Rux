@@ -7642,3 +7642,92 @@ write 70 ns, nanosleep-1ms p99 1.045 ms. Tier 2 (microseconds):
 rows that take the file system's big lock by name (`p6_mkdrmdir`,
 `p6_unlink`) read 16 and 4 percent higher on this one pair, which
 single boards do not resolve.
+## Wakeup preemption, pid width, kprobe context and image records
+## round (2026-12-19): a wakee held back by its measured wait, a pid
+## read in 64 bits, a kprobe context that lost its first argument on
+## aarch64, and an exec image whose records the fault could not read
+## (ltp-starve, ltp-small and ltp-exec lanes)
+
+Evidence: LTP starvation and the scheduler and sleep families (120
+tests) alone, twice each, on main, on the kernel with the wakeup gate
+removed and on the kernel with the reference's rule in its place; the
+probe `sigrate`; six Tier 2 boards, two per kernel, on a host without
+another session's virtual machine; LTP sched_getparam03, sched_setparam04
+and sched_rr_get_interval03 alone; the probe `selfdiscard` on the host
+kernel, on main and on the kernel of this round; the exec, fork, clone,
+mmap, madvise, mprotect, mremap, mincore, msync, brk, ptrace and mlock
+families (195 tests); the unit suites of the three architectures, the
+three kprobe tests of aarch64 failing on main and passing here; six
+boots of the stock OH image beside six of main; the gate. Report:
+`docs/test/2026-12-19-wakeup-preemption-pid-width-kprobe-and-image-records.md`.
+
+1. **A wakeup is decided by the comparison of the wakee with the tasks
+   it may displace (`95a1ff594`).** A wakee that had last run less than
+   one wakeup granularity earlier was never poked in on a busy CPU and
+   ran only when its incumbent reached a scheduling point in its
+   favor: a parent and the child that signals it, pinned on one CPU,
+   exchanged 40 signals a second and 73,766 with the comparison alone;
+   LTP starvation was killed by its time limit on every run and passes.
+   The reference's present rule was measured in the same experiment
+   and not taken: `p2_ctxsw` 0.195 µs against 0.155 and 0.165 µs,
+   `p5a_pipe` 0.330 and 0.381 µs against 0.301 µs, on two boards each.
+   Divergence D-14 is closed.
+2. **A fixed-width argument is read at its width (`72ecef46e`).** The
+   negative-pid check of seven scheduler syscalls read the 64-bit
+   register; -1 passed zero-extended by a raw `syscall()` was taken as
+   pid 4294967295 and answered ESRCH where the reference answers EINVAL
+   (LTP sched_getparam03, sched_setparam04, sched_rr_get_interval03).
+3. **A table of offsets into the trap frame is checked against the
+   frame (`8f0766bb9`).** The kprobe context of aarch64 put the pc in
+   the slot of `sp`, and a static fire handed its builder the entries
+   of the arguments it was not given as (0, 0), which is `x0` on
+   aarch64: every program attached to a static site read 0 as its
+   first argument, and the unit tests, which read the argument at
+   the offset of another architecture, failed three rows on aarch64
+   from the day the port landed. The table is now compared with
+   `offset_of!` on `PtRegs` of each architecture and a program reads
+   back the pc and two arguments of one fire.
+4. **A record of a mapping names where its pages are read
+   (`c95174443`, `e8dc39e1d`).** One file record covered a whole
+   segment of an exec image, and the fault paths read a file record
+   only through a descriptor number, which an exec image does not
+   carry: a page of the program's own image dropped by
+   madvise(MADV_DONTNEED) came back as a zero page, and the next call
+   into a discarded text page faulted (probe `selfdiscard`). The
+   segment is a file record over its file data and an anonymous record
+   over the rest, as the reference's `elf_map` and `set_brk`; the fault
+   reads the file record through the file it keeps. The probe's four
+   checks print the same on this kernel as on the host kernel.
+
+**Performance.** Tier 1 on the default release kernel, 26 of 26 rows in
+band: tick 100.0 a second, syscalls 8104 a second, null call 68 ns,
+clock_gettime 83 ns, read 393 ns, write 67 ns, nanosleep of 1 ms p99
+1.065 ms. Tier 2, pbench medians in µs against main `98626ae93` in
+three interleaved pairs with `p1_null` and `p1_clock` equal: no row
+slower in two pairs (`p2_ctxsw` 0.155, 0.165 and 0.150 against 0.155,
+0.175 and 0.165; fork and exec 77.9, 76.9 and 74.9 against 77.5, 73.8
+and 75.0; write and fsync 6326, 6332 and 6748 against 5831, 6141 and
+5902). Same-rig A/B of the wakeup rule on one CPU holding both sides
+of a signal round trip (`sigrate`): 40 signals a second with the gate,
+73,766 with the comparison alone. The gate was taken twice more
+after main moved by kernel changes of other lanes; on the last base,
+`45b2e3222`, in six interleaved pairs with the kernel of that main:
+`p2_ctxsw` 0.140 to 0.165 against 0.170 to 0.180 µs, fork and exec 72.7
+to 77.6 against 73.0 to 83.4 µs, no row slower in two pairs.
+
+**The gate.** Builds of the three architectures; the unit suites x86_64
+3500 of 3500, riscv64 3601 of 3601, aarch64 3330 of 3330; the probe
+`selfdiscard` on the debug and on the release kernel; the full LTP list
+1148 PASS, 161 FAIL, 26 CRASH, 3 TIMEOUT, 3 EXECFAIL, 4 WARN, 1 POISON,
+449 TCONF against round 7's 1147, 162, 26, 3, 3, 5, 0, 449; Tier 1 and
+Tier 2 as above; six boots of the stock OH image beside six of main,
+12 of 12 at the lit screen. On the last base, `45b2e3222`, the tree
+merged: the unit suites x86_64 3529 of 3529, riscv64 3630 of 3630,
+aarch64 3359 of 3359; the full LTP list 1151 PASS, 150 FAIL, 26 CRASH,
+2 TIMEOUT, 3 EXECFAIL, 4 WARN, 0 POISON, 459 TCONF against main's own
+scan of the same main (1147, 163, 26, 3, 3, 4, 0, 449), nothing worse;
+Tier 1 26 of 26 on the rerun (clock_gettime 82 ns; 107 ns on the first
+boot); nine boots of the stock OH image beside nine of main's kernel,
+8 and 9 at the lit screen, the one other boot of the class the OH
+stability patrol works on (a boot that stays at the logo); over the
+three passes of the gate, 21 boots beside 21, 20 and 21.

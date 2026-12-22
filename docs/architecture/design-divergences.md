@@ -738,6 +738,28 @@ for tasks whose producers hold the CPU across their pick.
 **Guard.** Perf-gate scheduling domain: pbench P2 context-switch and
 P5 IPC medians within band; census (TERM 8±2 / REFUSED 32±4); the
 ipcdisc battery's drain-shape discriminators.
+
+**Closed (2026-12-19).** The gate is gone; the fair class ends a wake
+with the vruntime comparison alone (`check_cfs_preempt`: the wakee
+preempts when it is more than one wakeup granularity ahead of a task
+it is allowed to displace). The entry had stopped meeting its second
+condition: a wakee that had last run less than one granularity earlier
+was never poked in, and ran only when its incumbent reached a
+scheduling point in its favor. On one CPU that holds both sides of a
+signal round trip the parent handled 40 signals a second and 73,766
+with the comparison alone (probe `sigrate`: 200,000 deliveries ran
+into the probe's 30 s limit, 2.7 s without the gate), and LTP
+`starvation` was killed by its time limit on every run and passes on
+both runs without it. The rule the reference applies today
+(`pick_eevdf(cfs_rq) == pse`) was measured in the same experiment: it
+passes `starvation` as well and costs 18 to 26 percent on `p2_ctxsw`
+and 10 to 27 percent on `p5a_pipe` over two boards each, which is the
+preemption per record this entry was written to avoid. Two boards of
+the comparison alone are flat against the main kernel on all 29 rows
+but the filesystem rows, which vary by 43 to 56 percent between two
+boards of the main kernel itself (`p2_ctxsw` 0.155 and 0.150 µs
+against 0.155 and 0.165 µs, `p5a_pipe` 0.301 µs against 0.301 µs).
+Report: `docs/test/2026-12-19-wakeup-preemption-pid-width-kprobe-and-image-records.md`.
 ---
 
 ## D-16: Deferred-free timer ring (wall-clock stand-in for deferred reclamation)
