@@ -2627,16 +2627,18 @@ pub fn vw_report(tag: &str) {
     // EXT4 big lock census first (VW forensic): the f05rep2 wedge leaves
     // children D-sleeping while the virtio rings are fully drained.
     {
-        let (locked, owner, depth, queued, woken) =
+        let (locked, owner, depth, queued, flags) =
             crate::fs::ext4::EXT4_BIG_LOCK.vw_state();
+        // flags: the queue bits of the owner word (1 waiters, 2 hand-off
+        // demanded, 4 pick-up pending).
         crate::pr_err!(
-            "VW-EXT4LOCK {} locked={} owner={} depth={} queued={} wokenflag={}",
+            "VW-EXT4LOCK {} locked={} owner={} depth={} queued={} flags={}",
             tag,
             locked,
             owner,
             depth,
             queued,
-            woken
+            flags
         );
     }
     // PLIC delivery state (the riscv-hang wedge hunt): distinguish
