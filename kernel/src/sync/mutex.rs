@@ -12,15 +12,17 @@
 //! One word, `owner`, holds the owner's pid and the flag bits:
 //! - `FLAG_WAITERS`: the wait list is not empty; an unlock has to look
 //!   at it.
-//! - `FLAG_HANDOFF`: the first waiter asked for the lock. The next
-//!   unlock does not free the lock; it makes that waiter the owner.
+//! - `FLAG_HANDOFF`: a waiter asked for the lock (the first one, or on
+//!   an `rt` lock an RT-class one). The next unlock does not free the
+//!   lock; it makes the waiter it picks the owner.
 //! - `FLAG_PICKUP`: the lock is that waiter's and it has not taken it
 //!   yet; no other caller can take it in between.
 //!
 //! A waiter adds itself to the end of the wait list under `wait_lock`,
 //! sets its sleep state and only then tries the lock. An unlock that
-//! finds `FLAG_WAITERS` set takes `wait_lock` and wakes the first
-//! waiter, or with `FLAG_HANDOFF` set, makes it the owner first. Both
+//! finds `FLAG_WAITERS` set takes `wait_lock` and wakes the waiter it
+//! picks (the first one, on an `rt` lock the highest-priority RT-class
+//! one), or with `FLAG_HANDOFF` set, makes it the owner first. Both
 //! sides hold `wait_lock` for the list, so every waiter is either on
 //! the list with its sleep state set, where the unlock finds it, or
 //! still trying the lock itself. A free lock never has a sleeping
@@ -58,9 +60,17 @@
 //!
 //! `new_rt` locks take part in the kernel PI chain
 //! (sync/futex_pi.rs): an RT-class waiter registers with the owner's
-//! PI state when it parks, and an unlock hands the lock to the
-//! highest-priority RT-class waiter when one is queued (the reference's
-//! rtmutex mark_wakeup_next_waiter), to the first waiter otherwise.
+//! PI state when it parks, and an unlock picks the highest-priority
+//! RT-class waiter when one is queued (the reference's rtmutex
+//! mark_wakeup_next_waiter), the first waiter otherwise. The pick is
+//! the waiter the unlock wakes and routes the boost to. The lock itself
+//! changes hands only the way written above: the woken waiter takes the
+//! free lock, or, when a caller got there first, it asks for the
+//! hand-off like the first waiter and that caller's unlock makes it the
+//! owner. An unlock never hands the lock over after releasing it: from
+//! the release to the wait lock another caller may hold it, and
+//! rewriting that caller's word put two tasks inside the section at
+//! once (the OH image, 2026-12-23).
 //!
 //! # Lock-ordering position
 //!
@@ -106,6 +116,14 @@ fn owner_pid(owner: usize) -> u32 {
 #[inline]
 fn is_owned(owner: usize) -> bool {
     owner & !FLAGS != 0 || owner & FLAG_UNNAMED != 0
+}
+
+/// Whether the task is RT-class (FIFO or RR policy). On an `rt` lock
+/// such a waiter is the one an unlock picks (`next_owner`), and it asks
+/// for the hand-off itself (`lock_inner`).
+#[inline]
+fn is_rt_class(t: &Task) -> bool {
+    matches!(t.policy(), SchedPolicy::Fifo | SchedPolicy::Rr)
 }
 
 /// What one round of the lock's try does with the owner word it read.
@@ -183,10 +201,12 @@ impl WaitList {
         n
     }
 
-    /// The waiter an unlock hands the lock to: with `rt` set, the
-    /// highest-priority RT-class waiter when one is queued (first in
-    /// list order among equals); the first waiter otherwise. The second
-    /// element tells whether an RT-class waiter was chosen.
+    /// The waiter an unlock picks: with `rt` set, the highest-priority
+    /// RT-class waiter when one is queued (first in list order among
+    /// equals); the first waiter otherwise. The second element tells
+    /// whether an RT-class waiter was chosen. It is the waiter the
+    /// unlock wakes, and with `FLAG_HANDOFF` set the one it hands the
+    /// lock to.
     fn next_owner(&self, rt: bool) -> (*mut MutexWaiter, bool) {
         if rt && self.rt_waiters > 0 {
             let mut best: *mut MutexWaiter = ptr::null_mut();
@@ -194,8 +214,7 @@ impl WaitList {
             let mut p = self.first;
             while !p.is_null() {
                 let t = crate::sched::edges::task_shared(wait_task(p));
-                let is_rt = matches!(t.policy(), SchedPolicy::Fifo | SchedPolicy::Rr);
-                if is_rt && (best.is_null() || t.rt_priority() > best_prio) {
+                if is_rt_class(t) && (best.is_null() || t.rt_priority() > best_prio) {
                     best = p;
                     best_prio = t.rt_priority();
                 }
@@ -558,12 +577,18 @@ impl SleepMutex {
             drop(list);
             crate::arch::cpu::restore_irq(true);
             crate::sched::schedule();
+            // The hand-off is asked for by the first waiter, and on an
+            // rt lock by an RT-class waiter too (the one an unlock
+            // picks): whichever of them finds the lock taken after its
+            // wake makes the next unlock hand the lock over instead of
+            // releasing it to whoever comes first.
             let first = self.is_first(&waiter);
+            let handoff = first || (self.rt && is_rt_class(t));
             // The order against an unlock is here (the reference's
             // comment): this task either sees the unlock and acquires,
             // or the unlock sees it asleep and wakes it.
             t.set_state_mb(state);
-            if self.trylock(pid, first).is_ok() {
+            if self.trylock(pid, handoff).is_ok() {
                 list = self.wait_lock.lock();
                 break;
             }
@@ -631,14 +656,23 @@ impl SleepMutex {
                 owner_pid(owner)
             );
         }
-        self.unlock_slowpath(owner);
+        self.unlock_slowpath(owner, pid);
     }
 
-    /// The reference's `__mutex_unlock_slowpath`. The lock is released
-    /// before the wait lock is taken, so later callers can go on at
-    /// once; then the first waiter is woken, or with `FLAG_HANDOFF` set
-    /// made the owner.
-    fn unlock_slowpath(&'static self, mut owner: usize) {
+    /// The reference's `__mutex_unlock_slowpath`, run by the owner
+    /// `pid`. The lock is released before the wait lock is taken, so
+    /// later callers can go on at once; then the chosen waiter is woken,
+    /// or with `FLAG_HANDOFF` set made the owner. On an `rt` lock the
+    /// chosen waiter is the highest-priority RT-class one.
+    ///
+    /// The hand-over runs on the hand-off branch only. There the loop
+    /// below left the owner word in place, so it still names `pid` and
+    /// no other caller could take the lock in between. After the release
+    /// exchange the lock is free for whoever comes first, and a caller
+    /// that never queued may hold it by the time `wait_lock` is taken:
+    /// a hand-over there rewrote that caller's word and two tasks were
+    /// inside the section at once (the OH image, 2026-12-23).
+    fn unlock_slowpath(&'static self, mut owner: usize, pid: u32) {
         loop {
             match Self::unlock_step(owner) {
                 Unlock::Handoff => break,
@@ -664,11 +698,14 @@ impl SleepMutex {
         {
             let list = self.wait_lock.lock();
             let (next, rt_picked) = list.next_owner(self.rt);
-            if owner & FLAG_HANDOFF != 0 || rt_picked {
+            if owner & FLAG_HANDOFF != 0 {
                 // The reference's __mutex_handoff: from now on the lock
                 // is the chosen waiter's; it clears FLAG_PICKUP when it
-                // takes it.
-                self.handoff(next);
+                // takes it. An RT-class pick without the hand-off
+                // demanded is only the waiter this unlock wakes; it takes
+                // the free lock, or demands the hand-off like the first
+                // waiter (lock_inner).
+                self.handoff(next, pid);
             }
             // The wake runs under the wait lock: the waiter's node is
             // on its stack and valid while it is queued.
@@ -688,8 +725,11 @@ impl SleepMutex {
 
     /// The reference's `__mutex_handoff`: give the lock to the waiter
     /// `next`, or free it when no waiter is left. The caller holds the
-    /// wait lock.
-    fn handoff(&self, next: *mut MutexWaiter) {
+    /// wait lock. The reference warns here when the word does not name
+    /// the releasing task or a hand-over is still pending; this kernel
+    /// checks it where it is used: a word of another task would hand
+    /// over a lock `releaser` does not hold.
+    fn handoff(&self, next: *mut MutexWaiter, releaser: u32) {
         let pid = if next.is_null() {
             0
         } else {
@@ -697,6 +737,16 @@ impl SleepMutex {
         };
         let mut owner = self.owner.load(Ordering::Relaxed);
         loop {
+            if !Self::owns(owner, releaser) || owner & FLAG_PICKUP != 0 {
+                panic!(
+                    "SLEEPMUTEX-HANDOFF-NOT-OWNER: {} is handed to pid {} by pid {}, but the owner word is {:#x} (pid {})",
+                    self.name,
+                    pid,
+                    releaser,
+                    owner,
+                    owner_pid(owner)
+                );
+            }
             match self.owner.compare_exchange_weak(
                 owner,
                 Self::handoff_step(owner, pid),
@@ -729,7 +779,7 @@ impl SleepMutex {
             );
         }
         self.depth.store(0, Ordering::Relaxed);
-        self.unlock_slowpath(owner);
+        self.unlock_slowpath(owner, pid);
     }
 
     /// Whether `pid` owns the lock, at any recursion depth. For the

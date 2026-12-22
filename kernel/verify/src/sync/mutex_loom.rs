@@ -43,8 +43,13 @@
 //! - The optimistic spin is elided: it retries the same try without
 //!   touching protocol state, and when it gives up the loop goes where
 //!   it goes here.
-//! - RT mode is elided (it changes WHICH waiter an unlock hands the lock
-//!   to; the hand-off itself is the same step).
+//! - RT mode is modeled by its control flow: `rt` and each task's RT
+//!   priority are inputs (the kernel has `SleepMutex::rt` and the task's
+//!   policy). On an `rt` lock an unlock picks the queued waiter with the
+//!   highest RT priority when there is one (`WaitList::next_owner`), the
+//!   first waiter otherwise, and an RT-class waiter asks for the hand-off
+//!   like the first one. The priority inheritance (sync/futex_pi.rs) is
+//!   elided: it changes priorities, not the protocol.
 //! - No timer of any kind. A waiter is woken by an unlock or takes the
 //!   lock itself; loom fails the run when every thread is blocked, so a
 //!   free lock with a parked waiter is a failure here, not a bounded
@@ -58,15 +63,31 @@
 //!   `assert_released` (owner word 0, no nesting level, empty list, no
 //!   sleeping task).
 //! - Mutual exclusion at the scenario level (a shared in-section counter
-//!   asserted to be exactly 1 between lock and unlock).
+//!   asserted to be exactly 1 between lock and unlock) and at every take
+//!   (no other task is between its take and the start of its release,
+//!   `LoomMutex::taken`): the counter misses the second owner of a lock
+//!   that was handed over twice when the first one leaves the section
+//!   before the second enters it.
 //!
-//! # The planted bug
+//! # The planted bugs
 //!
 //! `LegacyMutex` is the protocol the kernel had until 2026-12-19
-//! (`mutex_model::legacy`). The last scenario runs the shape that
-//! stranded the file system's big lock (an owner in a nested section and
-//! two contenders) on it and must end in the deadlock; the same shape
-//! on `LoomMutex` is the scenario before it and must be clean.
+//! (`mutex_model::legacy`). Its scenario runs the shape that stranded
+//! the file system's big lock (an owner in a nested section and two
+//! contenders) on it and must end in the deadlock; the same shape on
+//! `LoomMutex` is the scenario before it and must be clean.
+//!
+//! `LoomMutex` also has the shape of 2026-12-22, the first day of the
+//! reference shape (`handover_after_release`): on an rt lock an unlock
+//! handed the lock to the RT-class waiter it had picked also after the
+//! release. Between the release and the wait lock a caller that never
+//! queued could take the free lock; the hand-over then rewrote that
+//! caller's word, the woken waiter took the lock as well, and two tasks
+//! were inside the section. The OH image hit it on about every second
+//! boot. The scenario `rt_handover_after_release_makes_two_owners` runs
+//! an RT-class waiter beside such a caller on that shape and passes
+//! when a take finds another task's guard (`two owners`); the same shape
+//! on the fixed lock is `rt_waiter_with_a_barger` and must be clean.
 
 #![cfg(loom)]
 
@@ -75,7 +96,8 @@ use loom::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::collections::VecDeque;
 
 use super::mutex_model::{
-    legacy, representable, step_violation, word, MutexState, Step, Unlock, FLAG_HANDOFF, FLAG_WAITERS, QUEUE_FLAGS,
+    legacy, representable, step_violation, word, MutexState, Step, Unlock, FLAG_HANDOFF, FLAG_PICKUP, FLAG_WAITERS,
+    QUEUE_FLAGS,
 };
 
 /// One task's sleep state and its park: the scheduler's part.
@@ -133,16 +155,87 @@ struct LoomMutex {
     /// `wait_lock` and the wait list.
     queue: Mutex<VecDeque<u32>>,
     tasks: Vec<Park>,
+    /// `SleepMutex::rt`: an unlock picks the queued waiter with the
+    /// highest RT priority, and an RT-class waiter asks for the
+    /// hand-off.
+    rt: bool,
+    /// Each task's RT priority; 0 is a task that is not RT-class.
+    rt_prio: Vec<u32>,
+    /// The shape of 2026-12-22 (module doc): an rt unlock also handed
+    /// the lock over to the waiter it had picked after the release, an
+    /// RT-class waiter did not ask for the hand-off, and neither the
+    /// hand-over nor the release checked whose word it read (the two
+    /// checks are part of the fix).
+    handover_after_release: bool,
+    /// The harness's own guard: 1 from the task's take of the lock to
+    /// the end of its release. Only the protocol steps decide who owns
+    /// the lock; this only records who was told so.
+    holds: Vec<AtomicU32>,
 }
 
 impl LoomMutex {
     fn new(tasks: u32) -> Self {
+        Self::shape(tasks, false, None, false)
+    }
+
+    /// An `rt` lock (`SleepMutex::new_rt`) with `rt_prio` as the RT
+    /// priority of each task, in the fixed shape.
+    fn new_rt(tasks: u32, rt_prio: Vec<u32>) -> Self {
+        Self::shape(tasks, true, Some(rt_prio), false)
+    }
+
+    fn shape(tasks: u32, rt: bool, rt_prio: Option<Vec<u32>>, handover_after_release: bool) -> Self {
+        let rt_prio = rt_prio.unwrap_or_else(|| vec![0; tasks as usize + 1]);
+        assert_eq!(rt_prio.len(), tasks as usize + 1);
         Self {
             owner: AtomicUsize::new(0),
             depth: (0..=tasks).map(|_| AtomicU32::new(0)).collect(),
             queue: Mutex::new(VecDeque::new()),
             tasks: (0..=tasks).map(|_| Park::new()).collect(),
+            rt,
+            rt_prio,
+            handover_after_release,
+            holds: (0..=tasks).map(|_| AtomicU32::new(0)).collect(),
         }
+    }
+
+    /// A take makes `pid` the only task the lock was given to since the
+    /// last release: the mutual-exclusion invariant, checked at the
+    /// take. The kernel's word does not carry the guards of tasks that
+    /// were made owners by mistake, which is why this is counted here.
+    fn taken(&self, pid: u32) {
+        for (i, h) in self.holds.iter().enumerate() {
+            if i != pid as usize && h.load(Ordering::SeqCst) != 0 {
+                panic!("two owners: pid {i} holds the lock, pid {pid} takes it");
+            }
+        }
+        self.holds[pid as usize].store(1, Ordering::SeqCst);
+    }
+
+    /// `WaitList::next_owner`: with `rt` set the queued waiter with the
+    /// highest RT priority when there is one (the first among equals),
+    /// the first waiter otherwise; and whether that was an RT-class one.
+    fn next_owner(&self, list: &VecDeque<u32>) -> (Option<u32>, bool) {
+        if self.rt {
+            let mut best: Option<u32> = None;
+            for &p in list {
+                if self.rt_prio[p as usize] > 0
+                    && best.is_none_or(|b| self.rt_prio[p as usize] > self.rt_prio[b as usize])
+                {
+                    best = Some(p);
+                }
+            }
+            if let Some(best) = best {
+                return (Some(best), true);
+            }
+        }
+        (list.front().copied(), false)
+    }
+
+    /// The hand-off is asked for by the first waiter, and on an rt lock
+    /// by an RT-class waiter too (not in the shape of 2026-12-22).
+    fn asks_handoff(&self, pid: u32, first: bool) -> bool {
+        first || (self.rt && !self.handover_after_release && self.rt_prio[pid as usize] > 0)
     }
 
     /// `SleepMutex::trylock`: `Ok(true)`, the caller owns the lock;
@@ -169,6 +262,7 @@ impl LoomMutex {
                         Ok(_) => {
                             if taken {
                                 self.depth[pid as usize].store(1, Ordering::Relaxed);
+                                self.taken(pid);
                             }
                             return Ok(taken);
                         }
@@ -228,7 +322,8 @@ impl LoomMutex {
                 list.front() == Some(&pid)
             };
             self.tasks[pid as usize].set_sleeping();
-            if self.trylock(pid, first) == Ok(true) {
+            let handoff = self.asks_handoff(pid, first);
+            if self.trylock(pid, handoff) == Ok(true) {
                 let mut list = self.queue.lock().unwrap();
                 self.leave(&mut list, pid);
                 self.tasks[pid as usize].set_running();
@@ -237,7 +332,10 @@ impl LoomMutex {
         }
     }
 
-    /// `SleepMutex::release`.
+    /// `SleepMutex::release`. The kernel checks that the word that made
+    /// the exchange fail still names `pid` (the shape of 2026-12-22 did
+    /// not: on the OH image its first sign was a task finding another
+    /// task's word, or a free one, at its release).
     fn unlock(&self, pid: u32) {
         let nesting = self.depth[pid as usize].load(Ordering::Relaxed);
         if nesting == 0 {
@@ -248,6 +346,10 @@ impl LoomMutex {
             return;
         }
         self.depth[pid as usize].store(0, Ordering::Relaxed);
+        // The release begins: until the word stops naming `pid` nobody
+        // else can take the lock, so the guard ends here and not at the
+        // return (the woken waiter may take the lock before it).
+        self.holds[pid as usize].store(0, Ordering::SeqCst);
         let owner = match self
             .owner
             .compare_exchange(word(pid), 0, Ordering::Release, Ordering::Relaxed)
@@ -256,15 +358,17 @@ impl LoomMutex {
             Err(actual) => actual,
         };
         assert!(
-            MutexState::owns(owner, pid),
+            self.handover_after_release || MutexState::owns(owner, pid),
             "SLEEPMUTEX-RELEASE-NOT-OWNER: pid {pid}, word {owner:#x}"
         );
-        self.unlock_slowpath(owner);
+        self.unlock_slowpath(owner, pid);
     }
 
-    /// `SleepMutex::unlock_slowpath`. The first waiter is woken, and
-    /// with the hand-off demanded made the owner.
-    fn unlock_slowpath(&self, mut owner: usize) {
+    /// `SleepMutex::unlock_slowpath`, by the owner `pid`. The waiter it
+    /// picks is woken, and with the hand-off demanded made the owner. In
+    /// the shape of 2026-12-22 an RT-class pick was made the owner also
+    /// after the release exchange, when the lock is no longer `pid`'s.
+    fn unlock_slowpath(&self, mut owner: usize, pid: u32) {
         loop {
             match MutexState::unlock_step(owner) {
                 Unlock::Handoff => break,
@@ -285,19 +389,29 @@ impl LoomMutex {
             }
         }
         let list = self.queue.lock().unwrap();
-        let next = list.front().copied();
-        if owner & FLAG_HANDOFF != 0 {
-            self.handoff(next.unwrap_or(0));
+        let (next, rt_picked) = self.next_owner(&list);
+        let next = next.unwrap_or(0);
+        if owner & FLAG_HANDOFF != 0 || (self.handover_after_release && rt_picked) {
+            self.handoff(next, pid);
         }
-        if let Some(next) = next {
+        if next != 0 {
             self.tasks[next as usize].wake();
         }
     }
 
-    /// `SleepMutex::handoff`.
-    fn handoff(&self, pid: u32) {
+    /// `SleepMutex::handoff`, run by the releasing task `releaser`. The
+    /// kernel checks that the word still names the releaser and that no
+    /// hand-over is pending (the shape of 2026-12-22 did not).
+    fn handoff(&self, pid: u32, releaser: u32) {
         let mut owner = self.owner.load(Ordering::Relaxed);
         loop {
+            if !self.handover_after_release
+                && (!MutexState::owns(owner, releaser) || owner & FLAG_PICKUP != 0)
+            {
+                panic!(
+                    "SLEEPMUTEX-HANDOFF-NOT-OWNER: pid {releaser} hands the lock to pid {pid}, word {owner:#x}"
+                );
+            }
             match self.owner.compare_exchange(
                 owner,
                 MutexState::handoff_step(owner, pid),
@@ -317,7 +431,8 @@ impl LoomMutex {
             return;
         }
         self.depth[pid as usize].store(0, Ordering::Relaxed);
-        self.unlock_slowpath(owner);
+        self.holds[pid as usize].store(0, Ordering::SeqCst);
+        self.unlock_slowpath(owner, pid);
     }
 
     /// The lock and every task are back where they started.
@@ -325,6 +440,9 @@ impl LoomMutex {
         assert_eq!(self.owner.load(Ordering::SeqCst), 0, "the owner word is not clean");
         for (i, d) in self.depth.iter().enumerate() {
             assert_eq!(d.load(Ordering::SeqCst), 0, "pid {i} keeps a nesting level");
+        }
+        for (i, h) in self.holds.iter().enumerate() {
+            assert_eq!(h.load(Ordering::SeqCst), 0, "pid {i} keeps its guard");
         }
         assert!(self.queue.lock().unwrap().is_empty(), "a waiter is left on the list");
         for (i, t) in self.tasks.iter().enumerate() {
@@ -534,6 +652,104 @@ fn killable_waiter_leaves_the_queue() {
         b.join().unwrap();
         d.join().unwrap();
         m.assert_released();
+    });
+}
+
+// ==================== RT mode ====================
+
+/// S7: an rt lock. The owner (1, not RT-class), an RT-class waiter (2)
+/// and a third caller (3), one round each. The unlock picks 2. A caller
+/// may take the free lock between the release exchange and the wait
+/// lock; 2 then asks for the hand-off and gets the lock from that
+/// caller's unlock. Nobody is ever inside the section with it, the
+/// hand-over finds the releaser's word every time, and the lock comes
+/// out clean.
+#[test]
+fn rt_waiter_with_a_barger() {
+    model(|| {
+        let m = Arc::new(LoomMutex::new_rt(3, vec![0, 0, 10, 0]));
+        let crit = Arc::new(AtomicUsize::new(0));
+        let a = spawn(&m, &crit, |m, c| cycle(m, c, 1));
+        let b = spawn(&m, &crit, |m, c| cycle(m, c, 2));
+        let d = spawn(&m, &crit, |m, c| cycle(m, c, 3));
+        a.join().unwrap();
+        b.join().unwrap();
+        d.join().unwrap();
+        m.assert_released();
+    });
+}
+
+/// S7b: the same three tasks on the rt lock, the owner in a nested
+/// section (the shape of the file system's big lock).
+#[test]
+fn rt_waiter_with_a_barger_and_a_nested_owner() {
+    model(|| {
+        let m = Arc::new(LoomMutex::new_rt(3, vec![0, 0, 10, 0]));
+        let crit = Arc::new(AtomicUsize::new(0));
+        let a = spawn(&m, &crit, |m, c| nested(m, c, 1));
+        let b = spawn(&m, &crit, |m, c| cycle(m, c, 2));
+        let d = spawn(&m, &crit, |m, c| cycle(m, c, 3));
+        a.join().unwrap();
+        b.join().unwrap();
+        d.join().unwrap();
+        m.assert_released();
+    });
+}
+
+/// S8: an rt lock, the owner in a nested section, an RT-class waiter (2)
+/// asking killably, and a third task (3) that kills it when it first
+/// gets to run and then takes a round itself. The killed waiter may
+/// have asked for the hand-off, or may be the one a hand-over was
+/// pending for; the lock must still come out clean and given to a task
+/// that is queued.
+#[test]
+fn rt_killable_waiter_leaves_the_queue() {
+    model(|| {
+        let m = Arc::new(LoomMutex::new_rt(3, vec![0, 0, 10, 0]));
+        let crit = Arc::new(AtomicUsize::new(0));
+        let kill = Arc::new(AtomicBool::new(false));
+        let a = spawn(&m, &crit, |m, c| nested(m, c, 1));
+        let kb = kill.clone();
+        let b = spawn(&m, &crit, move |m, c| {
+            if m.lock_inner(2, Some(&kb)) {
+                in_section(c);
+                m.unlock(2);
+            }
+        });
+        let kc = kill.clone();
+        let d = spawn(&m, &crit, move |m, c| {
+            loom::thread::yield_now();
+            kc.store(true, Ordering::SeqCst);
+            cycle(m, c, 3);
+        });
+        a.join().unwrap();
+        b.join().unwrap();
+        d.join().unwrap();
+        m.assert_released();
+    });
+}
+
+// ==================== The planted bug of 2026-12-22 ====================
+
+/// The hand-over after the release (module doc) on an rt lock: the owner
+/// (1) releases with the RT-class waiter (2) queued; between the release
+/// exchange and the wait lock the third caller (3) takes the free lock;
+/// the unlock still makes 2 the owner, and 2's take finds 3's guard.
+/// This test PASSES when loom reaches that interleaving
+/// (`rt_waiter_with_a_barger` is the same three tasks on the fixed
+/// shape).
+#[test]
+#[should_panic(expected = "two owners")]
+fn rt_handover_after_release_makes_two_owners() {
+    model(|| {
+        let m = Arc::new(LoomMutex::shape(3, true, Some(vec![0, 0, 10, 0]), true));
+        let crit = Arc::new(AtomicUsize::new(0));
+        let a = spawn(&m, &crit, |m, c| cycle(m, c, 1));
+        let b = spawn(&m, &crit, |m, c| cycle(m, c, 2));
+        let d = spawn(&m, &crit, |m, c| cycle(m, c, 3));
+        a.join().unwrap();
+        b.join().unwrap();
+        d.join().unwrap();
     });
 }
 

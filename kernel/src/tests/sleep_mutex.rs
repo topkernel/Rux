@@ -1,5 +1,6 @@
 //! The sleeping mutex (sync/mutex.rs): the owner word, nesting, the wait
-//! list, the killable acquire and do_exit's force-release.
+//! list, the killable acquire, do_exit's force-release and the hand-over
+//! to an RT-class waiter.
 //!
 //! Regression (LTP ftest01/ftest02, until 2026-12-19, about 3 boots in
 //! 100): the protocol before this one handed a wake "token" to one
@@ -28,7 +29,8 @@
 //! the loom harness (mutex_loom.rs) runs every interleaving of these
 //! shapes. The rounds here exercise the same paths on the real
 //! scheduler: the wake of the first waiter, its hand-off demand when a
-//! contender takes the lock ahead of it, and the pick-up.
+//! contender takes the lock ahead of it, the pick-up, and on an rt lock
+//! the pick of the RT-class waiter.
 
 use core::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
 
@@ -61,6 +63,17 @@ const ROUNDS: u32 = 60;
 /// Rounds each contender finished, for the reason of a timed-out run.
 static PROGRESS: [AtomicU32; CONTENDERS as usize] =
     [const { AtomicU32::new(0) }; CONTENDERS as usize];
+
+// The rt hand-over check: the roles talk through these.
+/// The lock an unlock picks the RT-class waiter for (`new_rt`).
+static RT_LOCK: SleepMutex = SleepMutex::new_rt("ut-sleepmutex-rt", false);
+/// The round the holder has taken the lock for.
+static RT_HOLDER_ROUND: AtomicU32 = AtomicU32::new(0);
+/// The rounds the holder and the RT-class waiter finished.
+static RT_ROUNDS: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+const RT_ROUNDS_WANTED: u32 = 300;
+/// The RT priority of the RT-class waiter while it waits.
+const RT_PRIO: u32 = 10;
 
 // The killable check: the roles talk through these.
 static HOLDER_HAS_IT: AtomicU32 = AtomicU32::new(0);
@@ -122,6 +135,10 @@ fn reset() {
     AFTER_GAVE_UP.store(0, Ordering::Release);
     for p in PROGRESS.iter() {
         p.store(0, Ordering::Release);
+    }
+    RT_HOLDER_ROUND.store(0, Ordering::Release);
+    for r in RT_ROUNDS.iter() {
+        r.store(0, Ordering::Release);
     }
 }
 
@@ -474,6 +491,162 @@ fn killable_check(
     }
 }
 
+/// The rt hand-over check: the lock an unlock picks the RT-class waiter
+/// for, beside a caller that is at the lock whenever it comes free.
+/// Regression (the OH image, 2026-12-22 to 2026-12-23): an unlock made
+/// the RT-class waiter it had picked the owner also after releasing the
+/// lock. A caller that took the free lock between the release and the
+/// wait lock kept running as a second owner, and one of the two found
+/// the other's word at its release. The roles repeat that shape: the
+/// holder lets go once a waiter is queued, the third caller takes and
+/// releases the lock in a loop, and the RT-class waiter must come
+/// through in every round. The waiter is FIFO only from its ask to its
+/// take: a FIFO thread waiting for its round would keep the processor
+/// from the holder. The interleaving itself is the loom scenario
+/// `rt_waiter_with_a_barger`.
+extern "C" fn rt_role_fn(arg: *mut core::ffi::c_void) -> i32 {
+    let me = arg as u32;
+    match me {
+        0 => {
+            for round in 1..=RT_ROUNDS_WANTED {
+                let held = RT_LOCK.lock();
+                RT_HOLDER_ROUND.store(round, Ordering::Release);
+                if !spin_until(ROLE_BOUND_JIFFIES, || RT_LOCK.vw_state().3 >= 1) {
+                    fault(0, 1);
+                }
+                drop(held);
+                if !spin_until(ROLE_BOUND_JIFFIES, || {
+                    RT_ROUNDS[1].load(Ordering::Acquire) == round
+                }) {
+                    fault(0, 2);
+                }
+                RT_ROUNDS[0].store(round, Ordering::Release);
+            }
+        }
+        1 => {
+            let self_task: *mut crate::process::task::Task = match crate::sched::current() {
+                Some(t) => t as *mut crate::process::task::Task,
+                None => {
+                    fault(1, 1);
+                    DONE.fetch_add(1, Ordering::Release);
+                    return 0;
+                }
+            };
+            for round in 1..=RT_ROUNDS_WANTED {
+                if !spin_until(ROLE_BOUND_JIFFIES, || {
+                    RT_HOLDER_ROUND.load(Ordering::Acquire) == round
+                }) {
+                    fault(1, 1);
+                }
+                crate::sched::change_task_policy(
+                    self_task,
+                    crate::process::task::SchedPolicy::Fifo,
+                    RT_PRIO,
+                );
+                let held = RT_LOCK.lock();
+                crate::sched::change_task_policy(
+                    self_task,
+                    crate::process::task::SchedPolicy::Normal,
+                    0,
+                );
+                section_alone(&RT_LOCK, 1, 2);
+                drop(held);
+                RT_ROUNDS[1].store(round, Ordering::Release);
+            }
+        }
+        _ => {
+            while DONE.load(Ordering::Acquire) < 2 {
+                let held = RT_LOCK.lock();
+                section_alone(&RT_LOCK, 2, 1);
+                drop(held);
+                crate::sched::yield_cpu();
+            }
+        }
+    }
+    DONE.fetch_add(1, Ordering::Release);
+    0
+}
+
+/// The section check on `lock` for the thread `thread`: the caller owns
+/// the lock, and is inside alone. A failed check is recorded as
+/// `thread * 16 + check` (not the owner) or `check + 1` (not alone).
+fn section_alone(lock: &SleepMutex, thread: u32, check: u32) {
+    let pid = crate::process::current_pid();
+    if !lock.is_held_by(pid) {
+        fault(thread, check);
+    }
+    let inside = IN_SECTION.fetch_add(1, Ordering::SeqCst) + 1;
+    if inside != 1 {
+        fault(thread, check + 1);
+    }
+    MOST_IN_SECTION.fetch_max(inside, Ordering::SeqCst);
+    IN_SECTION.fetch_sub(1, Ordering::SeqCst);
+}
+
+/// The rt hand-over check: the three roles are started, the runner waits
+/// for all of them, then checks that every round reached the RT-class
+/// waiter and that nobody was inside the section with anybody else, and
+/// that the lock came out clean.
+fn rt_handover_check() {
+    const NAME: &str = "sleeping mutex: the rt hand-over with a caller at the lock, every round reached the RT-class waiter";
+    const NAME_AFTER: &str = "sleeping mutex: the lock is clean after the rt hand-over rounds";
+    let mut spawned = true;
+    for role in 0..3 {
+        let name: &'static str = match role {
+            0 => "ut-sleepmutex-rt-holder",
+            1 => "ut-sleepmutex-rt-waiter",
+            _ => "ut-sleepmutex-rt-caller",
+        };
+        spawned = spawned
+            && crate::process::kthread::kthread_run(rt_role_fn, role as *mut core::ffi::c_void, name)
+                .is_some();
+    }
+    if !spawned {
+        test_skip(NAME, "kthread spawn failed");
+        test_skip(NAME_AFTER, "kthread spawn failed");
+        return;
+    }
+    let finished = wait_for(3, 20 * crate::drivers::timer::HZ as u64);
+    let fault = FAULT.load(Ordering::Acquire);
+    let most = MOST_IN_SECTION.load(Ordering::SeqCst);
+    let rounds = [
+        RT_ROUNDS[0].load(Ordering::Acquire),
+        RT_ROUNDS[1].load(Ordering::Acquire),
+    ];
+    if finished && fault == 0 && most == 1 && rounds == [RT_ROUNDS_WANTED; 2] {
+        test_pass(NAME);
+    } else {
+        test_fail(
+            NAME,
+            &alloc::format!(
+                "finished={}/3 fault={} most_in_section={} rounds={:?} of {}",
+                DONE.load(Ordering::Acquire),
+                fault,
+                most,
+                rounds,
+                RT_ROUNDS_WANTED
+            ),
+        );
+    }
+    let (held, owner, depth, queued, flags) = RT_LOCK.vw_state();
+    if finished && !held && owner == 0 && depth == 0 && queued == 0 && flags == 0 {
+        test_pass(NAME_AFTER);
+    } else {
+        test_fail(
+            NAME_AFTER,
+            &alloc::format!(
+                "finished={}/3 rt lock: held={} owner={} depth={} queued={} flags={}",
+                DONE.load(Ordering::Acquire),
+                held,
+                owner,
+                depth,
+                queued,
+                flags
+            ),
+        );
+    }
+}
+
 pub fn test_sleep_mutex() {
     reset();
     alone("sleeping mutex: take, nesting, guard drops, killable take, release by a non-owner", 0);
@@ -505,4 +678,9 @@ pub fn test_sleep_mutex() {
         "sleeping mutex: the waiter behind the killed one gets the lock",
         (true, 1, 1, 1),
     );
+
+    // The rt hand-over beside a caller that is at the lock when it comes
+    // free.
+    reset();
+    rt_handover_check();
 }
