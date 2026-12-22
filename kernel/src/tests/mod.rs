@@ -300,6 +300,8 @@ pub mod gfp_zero;
 #[cfg(feature = "unit-test")]
 pub mod kmsg_read;
 #[cfg(feature = "unit-test")]
+pub mod sleep_mutex;
+#[cfg(feature = "unit-test")]
 pub mod buffer_state;
 #[cfg(feature = "unit-test")]
 pub mod file_buffer;
@@ -785,6 +787,10 @@ pub fn run_all_tests() {
         test_group_start("kmsg read");
         kmsg_read::test_kmsg_read();
     }
+
+    // The sleeping mutex (tests/sleep_mutex.rs): kernel threads take,
+    // nest, queue for and give up its lock; the runner only polls.
+    sleep_mutex::test_sleep_mutex();
 
     test_group_start("buffer_state");
     buffer_state::test_buffer_state();
