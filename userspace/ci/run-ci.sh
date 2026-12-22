@@ -4,10 +4,14 @@
 # standing mandates: one QEMU at a time (2026-12-04), no instrumented
 # kernel in the perf phase (2026-12-09), a one-key pass must END).
 #
-# Phases — each prints PASS/FAIL/SKIP; the exit code says the whole
-# pass: 0 = every gate phase passed, 1 = a gate phase failed,
+# Phases — each prints PASS/FAIL; the exit code says the whole pass:
+# 0 = every gate phase passed, 1 = a gate phase failed,
 # 2 = everything passed that ran but at least one phase SKIPped.
 #
+#   0. host     the host is fit for a pass: few enough other VMs,
+#               memory available, little swap in use, load in bound
+#               (CI_MAX_FOREIGN, CI_MIN_AVAIL_MB, CI_MAX_SWAP_USED_MB,
+#               CI_MAX_LOAD); otherwise nothing runs
 #   1. build    dual-arch kernel build: x86_64 release, then riscv64
 #   2. unit     the in-kernel unit suite, x86_64 + KVM (make test)
 #   3. bootreg  scripted boot regression: x86_64 KVM and riscv64 TCG
@@ -58,6 +62,38 @@ run_phase() { # run_phase <phase> <logfile> <command...>
 }
 
 echo "== ci pass $(date '+%m%d %H:%M:%S') kernel=$(git rev-parse --short HEAD) out=$OUT"
+
+# ---- 0. host --------------------------------------------------------------
+# The pass boots one VM at a time and judges timings. A host that is out
+# of memory hands the guest EIO from the device instead of a verdict
+# (2026-12-22: two suite runs read -5 from mkdir and from a flush while
+# 8.6 to 10.9 GB of swap were in use and the load was 22 to 28, with no
+# line in the kernel's log), and other VMs move the perf rows. Nothing
+# runs on a host past these bounds; each bound is an environment
+# variable of its name.
+CI_MAX_FOREIGN="${CI_MAX_FOREIGN:-2}"
+CI_MIN_AVAIL_MB="${CI_MIN_AVAIL_MB:-16384}"
+CI_MAX_SWAP_USED_MB="${CI_MAX_SWAP_USED_MB:-2048}"
+CI_MAX_LOAD="${CI_MAX_LOAD:-16.0}"
+meminfo_mb() { /usr/bin/awk -v k="$1" '$1==k":" {print int($2 / 1024)}' /proc/meminfo; }
+foreign=$(/usr/bin/grep -c '^qemu-system' <(ps -eo comm=) 2>/dev/null || true)
+avail=$(meminfo_mb MemAvailable)
+swap_used=$(( $(meminfo_mb SwapTotal) - $(meminfo_mb SwapFree) ))
+load=$(cut -d' ' -f1 /proc/loadavg)
+why=""
+[ "$foreign" -gt "$CI_MAX_FOREIGN" ] && why="$why foreign_qemus=$foreign>$CI_MAX_FOREIGN"
+[ "$avail" -lt "$CI_MIN_AVAIL_MB" ] && why="$why avail_mb=$avail<$CI_MIN_AVAIL_MB"
+[ "$swap_used" -gt "$CI_MAX_SWAP_USED_MB" ] && why="$why swap_used_mb=$swap_used>$CI_MAX_SWAP_USED_MB"
+if /usr/bin/awk -v l="$load" -v m="$CI_MAX_LOAD" 'BEGIN { exit !(l > m) }'; then
+    why="$why load1=$load>$CI_MAX_LOAD"
+fi
+if [ -n "$why" ]; then
+    verdict host FAIL "host not fit for a pass:$why"
+    echo "== ci summary: PASS=$PASS FAIL=$FAIL SKIP=$SKIP  ($(date +%T))"
+    echo "$(date +%m%d-%H:%M:%S)|ci|DONE|pass=$PASS fail=$FAIL skip=$SKIP commit=$(git rev-parse --short HEAD)" >> "$LEDGER"
+    exit 1
+fi
+verdict host PASS "foreign_qemus=$foreign avail_mb=$avail swap_used_mb=$swap_used load1=$load"
 
 # ---- 1. build ------------------------------------------------------------
 if run_phase build "$OUT/build.log" env PLATFORM=x86_64 make build-x86-release; then
