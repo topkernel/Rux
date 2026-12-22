@@ -4,6 +4,28 @@ This document records important changes and fixes to the Rux kernel.
 
 ## [Unreleased]
 
+### 2026-12-23: the persistent-log flush allocated under the printk ring's reader lock with interrupts off
+
+One commit on main, `e6f98e737`. Ledger round: "Persistent-log flush
+round (2026-12-23)" in `docs/architecture/safety-and-performance.md`.
+
+- The kernel thread that flushes the printk ring to `/var/log/kmsg`
+  every 30 s staged up to 512 records into freshly grown vectors while
+  it held the ring's reader lock with interrupts off. In a boot of the
+  stock OH image (2026-12-12) one of those allocations entered the slab
+  path's synchronous reclaim: the thread took the page-cache write lock
+  with interrupts off and never returned (`hard lockup - CPU#5`, comm
+  `klogd`, at 105 s). The flush now takes a bounded copy of one record
+  under the lock and renders and allocates outside it, the way the
+  syslog readers in the same file already did. The unit test is
+  `kernel/src/tests/printk_flush.rs`.
+- Verified: eight boots of the fixed kernel against one of the
+  unmodified kernel (no hard lockup report in the eight); the unit
+  suites of the three architectures; the LTP full list (1144 PASS
+  against 1144 on main; every worse item rerun alone on both kernels
+  passes on both or stalls on both); Tier 1 in band on the isolated
+  rerun.
+
 ### 2026-12-19: usb_host of the stock OH image segfaulted in every boot; the kernel had no HDF io-service devices
 
 Five commits on main `1d8a39512`: `3e4696e38`, `88335b1a4`, `186f5cdef`,

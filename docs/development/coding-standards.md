@@ -434,6 +434,20 @@ Rules:
 2. The allocator (alloc OR dealloc) never runs inside an irqsave
    section. Pre-allocate before the lock (the 115th discipline); if a
    container may grow, pre-reserve or use an intrusive/freelist shape.
+   A kernel thread's section counts the same as an interrupt's: a
+   thread that holds a spin lock with interrupts off can reach the
+   allocator's synchronous reclaim, which takes locks of its own.
+   Incident (2026-12-12, `kernel/src/printk.rs`): the thread that
+   flushes the printk ring to `/var/log/kmsg` rendered up to 512
+   records into freshly grown vectors while it held the ring's reader
+   lock. An allocation entered the slab path's reclaim, the thread took
+   the page-cache write lock with interrupts off and never returned
+   (`hard lockup - CPU#5`, comm `klogd`, 105 s into a boot of the stock
+   OH image; the same lock was reported stuck 35 s earlier). Since
+   `2f5fbe347` the reclaim refuses every context that cannot sleep;
+   `e6f98e737` moved the rendering out of the lock (a bounded copy per
+   record under the lock, the rest outside). The unit test is
+   `kernel/src/tests/printk_flush.rs`.
 3. A lock held across a wait must use a sleeping wait (bounded,
    with a deadline), never a spin hint loop (the K2 discipline). If
    the holder can't make progress without the waiter releasing, the

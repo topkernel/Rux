@@ -7477,3 +7477,63 @@ list 1144 PASS, 163 FAIL, 26 CRASH, 3 TIMEOUT, 3 EXECFAIL, 5 WARN, 2
 POISON, 449 TCONF against main's 1147, 162, 26, 3, 3, 5, 0, 449
 (the two stalls are on main's kernel as well: run alone on fresh boots, 11 of 11 passes here, one stall of 11 there); Tier 1 twice; Tier 2 in four interleaved pairs; thirty
 boots of the stock OH image, 30 of 30 at the lock screen.
+
+## Persistent-log flush round (2026-12-23): the log thread allocates
+## nowhere under the ring's reader lock (fmtfix lane)
+
+Evidence: the kernel's log of the stock OH image on the debug kernel
+before and after (one boot of the unmodified kernel on 2026-12-12
+against eight boots of the fixed kernel from 2026-12-12 to 2026-12-23);
+the unit suites of the three architectures; the LTP full list; the
+gate. Logs: `rux-agents/fmtfix/run/oh-pkbase-serial.log` and
+`oh-{pkfix1,pf1,pf2,pf3,gk1,gk2,gk3,gk2}-serial.log` in the same
+directory.
+
+1. **The allocator runs in no section that holds a spin lock with
+   interrupts off, a kernel thread's section included** (`e6f98e737`).
+   The thread that flushes the printk ring to `/var/log/kmsg` every
+   30 s staged up to 512 records inside the ring's reader lock: with
+   interrupts off it rendered every record into a freshly grown vector
+   and pushed the vectors onto another, thousands of allocations while
+   holding the lock. Before, on the unmodified kernel (2026-12-12):
+   `DEADLOCK: spinlock stuck cpu=2 lock=0xffffffff80873da0` at 70 s,
+   then `BUG: hard lockup - CPU#5 stuck for 10s!` at 105 s with
+   `PID: 303 Comm: klogd`, the instruction pointer in
+   `RawSpinlock::lock`, the lock `0xffffffff80873da0` (the page
+   cache's write lock), and the call trace
+   `PageCache::shrink <- kmalloc <- RawVecInner::reserve <-
+   for_each_prefixed_line::<flush_once>`. The allocation had entered
+   the slab path's synchronous reclaim, which then took a lock of its
+   own. After, on the fixed kernel: eight boots and no hard lockup
+   report (one of the eight, on 2026-12-12, reported another lock
+   stuck, `0xffffffff80873620` at 72 s, which this round does not
+   touch; the other seven reported none). The flush now holds the
+   reader lock for one bounded copy of a record's fields and its
+   fixed-size text array (`copy_record_raw`) and renders and allocates
+   outside the lock (`collect_lines`), the way the syslog readers in
+   the same file already did. The slab side has refused reclaim from
+   every context that cannot sleep since `2f5fbe347`. The coding
+   standard's section 3, rule 2, takes the incident. The unit test is
+   `kernel/src/tests/printk_flush.rs`: the collected lines against an
+   independent rendering of every record, oldest first, the window
+   closed at the bottom and open at the top, an unpublished sequence
+   skipped.
+
+**Verification.** Unit suites on the committed tree: x86_64 3498 of
+3498, riscv64 3600 of 3600, aarch64 3338 of 3341 (the three are the
+kprobe failures main carries). LTP, the full list of 1,795 tests on
+x86_64 with KVM: 1144 PASS, 165 FAIL, 26 CRASH, 3 TIMEOUT, 3 EXECFAIL,
+4 WARN, 1 POISON, 449 TCONF against main's 1144, 163, 26, 3, 3, 5, 2,
+449; three tests better, three worse, and every worse one rerun alone
+on both kernels: getrusage04 and kill02 pass two of two on each (host
+load), ftest01 stops without a report in one of five runs on each
+kernel, the same stall on main.
+
+**Performance.** Tier 1 on the release kernel, three boots: all rows
+in band on the first and on the third; the second read
+`op_write_avg_ns` at 91 (band 68.5 ± 13.7) and `fork_per_s` at 0.10
+(band 0.07 ± 0.01). Across the three the write row read 63, 91 and 64
+with the 99th percentile at 1000 ns each time and one write of 208,
+385 and 333 ms; the first boot overlapped another virtual machine and
+the other two none. The flush runs once in 30 s and is on the path of
+no system call.
