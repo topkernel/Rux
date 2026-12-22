@@ -19,7 +19,8 @@
 //! killable check did: its holder spun in yield_cpu() for a flag only
 //! the runner sets, and the suite stopped there, 2026-12-19). A waiter
 //! that is not woken is a failed check with the lock's state in its
-//! reason, not a suite that stops.
+//! reason, not a suite that stops; every wait of a thread on another
+//! thread is bounded for the same reason (`spin_until`).
 //!
 //! The interleaving itself is checked on the host: the protocol steps
 //! are extracted into kernel/verify/src/sync/mutex_model.rs, the
@@ -84,8 +85,17 @@ fn fault(thread: u32, check: u32) {
 /// Wait until `done` threads have finished, yielding the processor to
 /// them, for at most `jiffies`. Returns whether they did.
 fn wait_for(done: u32, jiffies: u64) -> bool {
+    spin_until(jiffies, || DONE.load(Ordering::Acquire) >= done)
+}
+
+/// Yield the processor until `ready` holds, for at most `jiffies`.
+/// Returns whether it did. A thread that waits for another thread uses
+/// this with its own bound (`ROLE_BOUND`): a thread spinning for ever
+/// keeps the processor from the runner, and a stuck role must end as a
+/// failed check, not as a suite that stops.
+fn spin_until(jiffies: u64, ready: impl Fn() -> bool) -> bool {
     let start = crate::drivers::timer::get_jiffies();
-    while DONE.load(Ordering::Acquire) < done {
+    while !ready() {
         if crate::drivers::timer::get_jiffies().saturating_sub(start) >= jiffies {
             return false;
         }
@@ -93,6 +103,11 @@ fn wait_for(done: u32, jiffies: u64) -> bool {
     }
     true
 }
+
+/// The bound of a role's wait for another role. The waits take
+/// microseconds when the lock is right; a role that reaches the bound
+/// records a fault and goes on, so that every role ends.
+const ROLE_BOUND_JIFFIES: u64 = 10 * crate::drivers::timer::HZ as u64;
 
 fn reset() {
     DONE.store(0, Ordering::Release);
@@ -330,14 +345,18 @@ fn contenders() {
 /// killable waiter has answered, then records the lock's state and lets
 /// go; the plain waiter queues for the lock and must still get it; the
 /// killable waiter asks with SIGKILL pending, as a kill leaves it, and
-/// must come back without the lock. No role waits for the runner.
+/// must come back without the lock. No role waits for the runner, and
+/// no role waits for another without a bound: a role that reaches its
+/// bound records a fault (its id, check 1) and goes on.
 extern "C" fn role_fn(arg: *mut core::ffi::c_void) -> i32 {
     match arg as u32 {
         0 => {
             let held = LOCK.lock();
             HOLDER_HAS_IT.store(1, Ordering::Release);
-            while KILLABLE_RESULT.load(Ordering::Acquire) == i32::MIN {
-                crate::sched::yield_cpu();
+            if !spin_until(ROLE_BOUND_JIFFIES, || {
+                KILLABLE_RESULT.load(Ordering::Acquire) != i32::MIN
+            }) {
+                fault(0, 1);
             }
             let (held_now, _, depth, queued, flags) = LOCK.vw_state();
             AFTER_GAVE_UP.store(
@@ -350,8 +369,8 @@ extern "C" fn role_fn(arg: *mut core::ffi::c_void) -> i32 {
             drop(held);
         }
         1 => {
-            while HOLDER_HAS_IT.load(Ordering::Acquire) == 0 {
-                crate::sched::yield_cpu();
+            if !spin_until(ROLE_BOUND_JIFFIES, || HOLDER_HAS_IT.load(Ordering::Acquire) == 1) {
+                fault(1, 1);
             }
             let held = LOCK.lock();
             PLAIN_THROUGH.store(1, Ordering::Release);
@@ -360,14 +379,13 @@ extern "C" fn role_fn(arg: *mut core::ffi::c_void) -> i32 {
         _ => {
             // Wait until the holder owns the lock and, with a plain
             // waiter, until that waiter is parked first in the list.
-            loop {
+            let ready = spin_until(ROLE_BOUND_JIFFIES, || {
                 let queued = LOCK.vw_state().3;
-                let ready = HOLDER_HAS_IT.load(Ordering::Acquire) == 1
-                    && (KILLABLE_MODE.load(Ordering::Acquire) == 1 || queued == 1);
-                if ready {
-                    break;
-                }
-                crate::sched::yield_cpu();
+                HOLDER_HAS_IT.load(Ordering::Acquire) == 1
+                    && (KILLABLE_MODE.load(Ordering::Acquire) == 1 || queued == 1)
+            });
+            if !ready {
+                fault(2, 1);
             }
             if let Some(t) = crate::sched::current() {
                 t.pending.signal.fetch_or(SIGKILL_BIT, Ordering::SeqCst);
@@ -413,6 +431,7 @@ fn killable_check(
         return;
     }
     let finished = wait_for(threads, 20 * HZ);
+    let fault = FAULT.load(Ordering::Acquire);
     let gave_up = KILLABLE_RESULT.load(Ordering::Acquire);
     let saw_now = AFTER_GAVE_UP.load(Ordering::Acquire);
     let saw_now = (
@@ -421,15 +440,16 @@ fn killable_check(
         ((saw_now >> 16) & 0xffffff) as usize,
         ((saw_now >> 40) & 0xff) as usize,
     );
-    if finished && gave_up == 0 && saw_now == saw {
+    if finished && fault == 0 && gave_up == 0 && saw_now == saw {
         test_pass(name);
     } else {
         test_fail(
             name,
             &alloc::format!(
-                "finished={}/{} killable_waiter_got_the_lock={} holder_saw_after_it_gave_up={:?} (wanted {:?})",
+                "finished={}/{} fault={} killable_waiter_got_the_lock={} holder_saw_after_it_gave_up={:?} (wanted {:?})",
                 DONE.load(Ordering::Acquire),
                 threads,
+                fault,
                 gave_up == 1,
                 saw_now,
                 saw
