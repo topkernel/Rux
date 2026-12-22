@@ -332,12 +332,23 @@ impl LoomMutex {
         }
     }
 
-    /// `SleepMutex::release`. The kernel checks that the word that made
-    /// the exchange fail still names `pid` (the shape of 2026-12-22 did
-    /// not: on the OH image its first sign was a task finding another
-    /// task's word, or a free one, at its release).
+    /// `SleepMutex::release`. The kernel checks that the releasing task
+    /// owns the lock before it touches the nesting level: on the nested
+    /// release too, and when there is no level at all. The shape of
+    /// 2026-12-22 checked the outer release only, after its exchange
+    /// had failed: on the OH image its first sign was a task finding
+    /// another task's word, or a free one, there. The model keeps no
+    /// check of the old shape, so that its scenario ends on the take
+    /// check, which names the defect itself (two owners).
     fn unlock(&self, pid: u32) {
         let nesting = self.depth[pid as usize].load(Ordering::Relaxed);
+        if !self.handover_after_release {
+            let owner = self.owner.load(Ordering::Relaxed);
+            assert!(
+                nesting != 0 && MutexState::owns(owner, pid),
+                "SLEEPMUTEX-RELEASE-NOT-OWNER: pid {pid}, word {owner:#x}, nesting {nesting}"
+            );
+        }
         if nesting == 0 {
             return;
         }
@@ -357,10 +368,6 @@ impl LoomMutex {
             Ok(_) => return,
             Err(actual) => actual,
         };
-        assert!(
-            self.handover_after_release || MutexState::owns(owner, pid),
-            "SLEEPMUTEX-RELEASE-NOT-OWNER: pid {pid}, word {owner:#x}"
-        );
         self.unlock_slowpath(owner, pid);
     }
 

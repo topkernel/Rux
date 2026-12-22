@@ -249,14 +249,19 @@ pub struct SleepMutex {
     rt: bool,
 }
 
-/// Guard: releases on drop (outermost only).
+/// Guard: releases on drop (outermost only). It names the task that
+/// took the lock and the place it was taken from: the panic of a
+/// release by a task that does not own the lock prints both.
 pub struct SleepMutexGuard {
     lock: &'static SleepMutex,
+    taken_by: usize,
+    taken_pid: u32,
+    site: &'static core::panic::Location<'static>,
 }
 
 impl Drop for SleepMutexGuard {
     fn drop(&mut self) {
-        self.lock.release();
+        self.lock.release_guard(self.taken_by, self.taken_pid, self.site);
     }
 }
 
@@ -472,6 +477,7 @@ impl SleepMutex {
     /// Acquire (sleep on contention, recursive by owner). NOT for
     /// interrupt context (see the module doc); syscall/task context
     /// only. Returns a guard that releases on drop (outermost only).
+    #[track_caller]
     pub fn lock(&'static self) -> SleepMutexGuard {
         match self.lock_inner(false) {
             Some(g) => g,
@@ -490,13 +496,31 @@ impl SleepMutex {
     /// drained). The try of the lock comes before the signal check, as
     /// in the reference: a waiter the lock was handed to takes it and
     /// the caller runs on; the signal is delivered at the syscall exit.
+    #[track_caller]
     pub fn lock_killable(&'static self) -> Option<SleepMutexGuard> {
         self.lock_inner(true)
     }
 
+    /// The guard of a lock `task` has just taken.
+    #[inline]
+    fn taken(
+        &'static self,
+        task: *mut Task,
+        site: &'static core::panic::Location<'static>,
+    ) -> SleepMutexGuard {
+        SleepMutexGuard {
+            lock: self,
+            taken_by: task as usize,
+            taken_pid: task_pid(task),
+            site,
+        }
+    }
+
+    #[track_caller]
     fn lock_inner(&'static self, killable: bool) -> Option<SleepMutexGuard> {
         let cur = current_task();
         let pid = task_pid(cur);
+        let site = core::panic::Location::caller();
         if self.fsw_notes {
             crate::debug::fsw::note_biglock();
         }
@@ -507,7 +531,7 @@ impl SleepMutex {
         if cur.is_null() || crate::interrupt::preempt::preempt_count() != 0 {
             loop {
                 if self.trylock(pid, false).is_ok() {
-                    return Some(SleepMutexGuard { lock: self });
+                    return Some(self.taken(cur, site));
                 }
                 for _ in 0..64 {
                     core::hint::spin_loop();
@@ -516,7 +540,7 @@ impl SleepMutex {
         }
 
         if self.trylock(pid, false).is_ok() || self.optimistic_spin(pid, None) {
-            return Some(SleepMutexGuard { lock: self });
+            return Some(self.taken(cur, site));
         }
         if self.fsw_notes {
             crate::debug::fsw::note_biglock_contend();
@@ -539,7 +563,7 @@ impl SleepMutex {
         let mut list = self.wait_lock.lock();
         // After waiting to acquire the wait lock, try again.
         if self.trylock(pid, false).is_ok() {
-            return Some(SleepMutexGuard { lock: self });
+            return Some(self.taken(cur, site));
         }
         wait_link_tail(&mut list, &mut waiter);
         if list.first() == &mut waiter as *mut MutexWaiter {
@@ -605,7 +629,7 @@ impl SleepMutex {
         }
         self.rt_leave(&mut list, &mut pi_q);
         drop(list);
-        Some(SleepMutexGuard { lock: self })
+        Some(self.taken(cur, site))
     }
 
     /// Leave the PI queue (the waiter acquired the lock) and evaluate
@@ -618,18 +642,29 @@ impl SleepMutex {
     }
 
     /// RAII alias, mirroring the older `Mutex::guard()` spelling.
+    #[track_caller]
     pub fn guard(&'static self) -> SleepMutexGuard {
         self.lock()
     }
 
     /// The reference's `mutex_unlock`: the fast path is one exchange of
     /// the plain owner word for the free word. A nested release only
-    /// drops one level and never wakes anybody.
-    fn release(&'static self) {
-        let pid = task_pid(current_task());
+    /// drops one level and never wakes anybody. The releasing task has
+    /// to be the owner, at any level; the check is made here, where the
+    /// invariant is used, and the guard's facts (`taken_by`,
+    /// `taken_pid`, `site`) go into the panic.
+    fn release_guard(
+        &'static self,
+        taken_by: usize,
+        taken_pid: u32,
+        site: &'static core::panic::Location<'static>,
+    ) {
+        let cur = current_task();
+        let pid = task_pid(cur);
         let depth = self.depth.load(Ordering::Relaxed);
-        if depth == 0 {
-            return;
+        let owner = self.owner.load(Ordering::Relaxed);
+        if depth == 0 || !Self::owns(owner, pid) {
+            self.panic_not_owner(pid, cur as usize, owner, depth, taken_by, taken_pid, site);
         }
         if depth > 1 {
             self.depth.store(depth - 1, Ordering::Relaxed);
@@ -643,20 +678,55 @@ impl SleepMutex {
                 0,
                 Ordering::Release,
                 Ordering::Relaxed,
-            ) {
+            )
+        {
             Ok(_) => return,
             // The word that was there.
             Err(owner) => owner,
         };
-        if owner_pid(owner) != pid || !is_owned(owner) {
-            panic!(
-                "SLEEPMUTEX-RELEASE-NOT-OWNER: pid {} drops a guard of {} held by pid {} (fix the caller: a task released a lock it does not own)",
-                pid,
-                self.name,
-                owner_pid(owner)
-            );
-        }
         self.unlock_slowpath(owner, pid);
+    }
+
+    /// The panic of a release by a task that does not own the lock (the
+    /// module doc's rule: the use site checks the invariant). The line
+    /// names the guard (who took it, where) beside the owner word, and
+    /// lists the tasks of the three pids in the pid hash: more than one
+    /// task of one pid is a duplicate pid.
+    #[cold]
+    #[inline(never)]
+    fn panic_not_owner(
+        &self,
+        pid: u32,
+        cur: usize,
+        owner: usize,
+        depth: u32,
+        taken_by: usize,
+        taken_pid: u32,
+        site: &'static core::panic::Location<'static>,
+    ) -> ! {
+        let owner_pid = owner_pid(owner);
+        let mut of_pids: alloc::vec::Vec<(u32, usize)> = alloc::vec::Vec::new();
+        crate::process::pid_hash::pid_hash_for_each_task(|t| {
+            let p = t.pid();
+            if p == pid || p == taken_pid || p == owner_pid {
+                of_pids.push((p, t as *const Task as usize));
+            }
+        });
+        panic!(
+            "SLEEPMUTEX-RELEASE-NOT-OWNER: pid {} (task {:#x}) drops a guard of {} taken by pid {} (task {:#x}) at {}:{}:{}; owner word {:#x} (pid {}), depth {}; tasks of these pids in the pid hash: {:x?}",
+            pid,
+            cur,
+            self.name,
+            taken_pid,
+            taken_by,
+            site.file(),
+            site.line(),
+            site.column(),
+            owner,
+            owner_pid,
+            depth,
+            of_pids
+        )
     }
 
     /// The reference's `__mutex_unlock_slowpath`, run by the owner
