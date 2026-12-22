@@ -366,79 +366,85 @@ pub fn lastsys_latch_arm() {
 }
 
 pub extern "C" fn syscall_handler(regs: &mut PtRegs) {
-    // resume-hunt CURRENT-LIE check (GATE-FREE form): the syscall entry
-    // frame was pushed on TSS.rsp0 — the stack of the task the switch-in
-    // installed (x86_update_rsp0). The per-CPU current identity was
-    // published for the SAME task at the same switch. A divergence at
-    // syscall entry = the identity names a FOREIGN task, and every
-    // current()-derivation in this syscall (fdtable, pid, files, creds)
-    // acts on the foreign task's state: the bench child's result write
-    // lands in a foreign pipe (benchmp's write is unchecked) and its
-    // parent waits forever — the silent-child-hang chain; the
-    // W-EBADF-ROFLAGS face (first read foreign, recheck correct) is its
-    // transient leg. The previous form gated on current_pid() — which is
-    // the LYING pid itself — so a fully-foreign current() hid from its
-    // own detector. The rsp0-task ledger is the truth source: written
-    // only by x86_update_rsp0 (the abort branch never reaches it, so
-    // aborted switches keep the pair consistent). Zero extra cost beyond
-    // two atomic loads per syscall; the report is budget-gated.
-    // D-38 (dualslot-elim): the identity is single-sourced in the sched
-    // slot — the old arch-slot vs sched-slot legs of the three-way
-    // capture are ONE storage now (arch_pid == sched_pid by
-    // construction, the desync class unrepresentable). What remains is
-    // the REAL check: identity-vs-rsp0-stack-owner, two storages with
-    // different writers (the pick path vs the switch path).
+    // CURRENT-LIE check: the entry frame was pushed on TSS.rsp0, the
+    // top of the kernel stack the switch-in installed for the running
+    // task. A frame that is not on the running task's stack means the
+    // identity names a FOREIGN task or the entry used a foreign stack,
+    // and every current()-derivation in this syscall (fdtable, pid,
+    // files, creds) acts on the foreign task's state: the bench child's
+    // result write lands in a foreign pipe (benchmp's write is
+    // unchecked) and its parent waits forever (the silent-child-hang
+    // chain). The previous form gated on current_pid(), which is the
+    // LYING pid itself, so a fully-foreign current() hid from its own
+    // detector; the truth is where the frame is.
+    //
+    // Both operands are read in a form a preemption cannot pull apart.
+    // The running task comes from the ONE `%gs:`-relative load of the
+    // slot (current_task_ptr); the stack bounds come from that task.
+    // The frame moves with the task when the task moves, so a switch to
+    // the other CPU between two reads changes nothing. The form before
+    // this read the CPU number, then that CPU's slot, then that CPU's
+    // stack-owner ledger, three steps with interrupts enabled: a task
+    // preempted between the second and the third and resumed on the
+    // other CPU read the first CPU's ledger after that CPU had switched
+    // to its next task, and reported itself: eighteen lines in eleven
+    // runs of LTP dio_sparse, taken in turn with eleven runs of this
+    // form, which printed none (under gdb the interrupt frame sat on
+    // the task's stack directly below this frame, the interrupted
+    // address the ledger load). Its guard, a second read of the slot,
+    // was merged away by the compiler (two relaxed loads of one word),
+    // and against a move to another CPU it could not have helped: the
+    // CPU number is the stale quantity. Cost: one `%gs:` load, one load
+    // of the task, two compares; the report is budget-gated.
     #[cfg(feature = "x86_64")]
     {
-        let cpu = crate::arch::cpu_id() as usize;
-        let slot_task = crate::arch::x86_64::smp::current_task_ptr_of(cpu);
-        let rsp0_task = crate::arch::arch_floor::x86_64::trap::rsp0_task_of(cpu);
-        // D-38 anti-torn-read: the identity-vs-rsp0 pair is TWO loads; a
-        // preemption + context switch OF THIS CPU between them manufactured
-        // a false firing on every kernel (seen on mainline and here: the
-        // probe's second load observed the very switch that preempted it —
-        // slot 310 at load-1, sched/rsp0 = the switch target at load-2).
-        // Re-read the slot: a changed value means the probe straddled a
-        // switch — discard the sample. Only a STABLE slot that still
-        // disagrees with rsp0 is a reportable lie (steady state: the
-        // switch chain completed, pick-time slot publish vs the rsp0
-        // install disagree — the real divergence the heal machinery
-        // exists to close).
-        let slot_task2 = crate::arch::x86_64::smp::current_task_ptr_of(cpu);
-        if slot_task2 != slot_task {
-            // torn sample: preempted mid-probe, not a lie.
-        } else if slot_task2 != rsp0_task && slot_task2 != 0 && rsp0_task != 0 {
+        let task = crate::arch::x86_64::smp::current_task_ptr();
+        let frame = regs as *mut PtRegs as usize;
+        let on_own_stack = task != 0
+            && crate::sched::edges::task_shared(task as *mut crate::process::task::Task)
+                .kernel_stack_top_checked()
+                .is_some_and(|top| {
+                    let bottom = top - crate::config::KERNEL_STACK_SIZE;
+                    bottom <= frame && frame + core::mem::size_of::<PtRegs>() <= top
+                });
+        if !on_own_stack {
             static LIE_N: core::sync::atomic::AtomicUsize =
                 core::sync::atomic::AtomicUsize::new(0);
             if LIE_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
                 use crate::console::putchar_no_lock as lieput;
                 let mut s = alloc::string::String::new();
                 use core::fmt::Write;
-                let sp = crate::sched::edges::task_shared(slot_task2 as *mut crate::process::task::Task);
-                let rp = crate::sched::edges::task_shared(rsp0_task as *mut crate::process::task::Task);
-                // D-38: the identity legs (slot reads) are ONE storage —
-                // the report keeps both prints (they are the same value
-                // unless the storage moves under the report itself, which
-                // is itself diagnostic) against the independent rsp0
-                // stack owner (written only by x86_update_rsp0).
-                let sched_cur = crate::sched::sched::cpu_state(cpu).current;
-                let sched_pid = if sched_cur.is_null() {
+                // The CPU's rows are read here, in the report only, under
+                // a pin so that the reads name one CPU (INV-PCPU-1).
+                let (cpu, slot, rsp0, writer) = {
+                    let pin = crate::percpu::pin();
+                    let cpu = pin.cpu();
+                    (
+                        cpu,
+                        crate::arch::x86_64::smp::current_task_ptr_of(cpu),
+                        crate::arch::arch_floor::x86_64::trap::rsp0_task_of(cpu),
+                        crate::sched::sched::SLOT_WRITER
+                            .get(cpu)
+                            .map(|w| w.load(core::sync::atomic::Ordering::Relaxed))
+                            .unwrap_or(u32::MAX),
+                    )
+                };
+                let pid = if task == 0 {
                     0
                 } else {
-                    crate::sched::edges::task_shared(sched_cur).pid()
+                    crate::sched::edges::task_shared(task as *mut crate::process::task::Task).pid()
                 };
                 let _ = write!(
                     s,
-                    "CURRENT-LIE cpu={} arch_pid={} comm='{}' sched_pid={} rsp0_pid={} rsp0_comm='{}' nr={} writer={} writer_task=0x{:x}\n",
+                    "CURRENT-LIE cpu={} pid={} task=0x{:x} frame=0x{:x} slot=0x{:x} rsp0_task=0x{:x} writer={} nr={}\n",
                     cpu,
-                    sp.pid(),
-                    core::str::from_utf8(&*sp.comm()).unwrap_or("?"),
-                    sched_pid,
-                    rp.pid(),
-                    core::str::from_utf8(&*rp.comm()).unwrap_or("?"),
+                    pid,
+                    task,
+                    frame,
+                    slot,
+                    rsp0,
+                    writer,
                     syscall_get_nr(regs) as i64,
-                    crate::sched::sched::SLOT_WRITER[cpu].load(core::sync::atomic::Ordering::Relaxed),
-                    crate::sched::sched::SLOT_WRITER_TASK[cpu].load(core::sync::atomic::Ordering::Relaxed),
                 );
                 for &c in s.as_bytes() {
                     lieput(c);
