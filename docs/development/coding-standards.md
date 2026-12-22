@@ -872,10 +872,46 @@ Review for:
     the device, where the block still held its old content (LTP
     dio_read; the `diostale` probe with four chunks of 32 MiB, a file
     larger than the buffer cache).
+25. A lock's release wakes through the wait list itself, under the
+    lock the waiters register under: a waiter is on the list with its
+    sleep state set before it tries the lock, and the release finds
+    it there. There is no step in which the lock is free and nobody
+    owes a wake. A protocol where the woken waiter has to spend a
+    token after it has left the queue has that step: the hand-made
+    `SleepMutex` of R84/R85 released at every nesting level woke the
+    first waiter while the owner still held the lock, that waiter's
+    token spend failed, and the outer release found an empty queue
+    (about 3 boots of 100 of LTP ftest01 and ftest02 asleep for good
+    once the 5 s self-wake timer was removed; 2026-12-19,
+    `docs/test/2026-12-19-sleep-mutex-handoff.md`). The sleeping mutex
+    is the reference's shape (owner word with flags, FIFO list under
+    the wait lock); a hand-made lock protocol is taken only with a
+    model that carries exactly the kernel's steps (section 9,
+    rule 19).
+    The reference's hand-off runs only while the owner word still
+    names the releasing task: `__mutex_unlock_slowpath` leaves the
+    word in place when `MUTEX_FLAG_HANDOFF` is set, and rtmutex
+    changes the owner under `wait_lock` without releasing first. The
+    first day of the reference shape broke that for the hand-over to
+    an RT-class waiter: the unlock released the word and then, under
+    the wait lock, made the waiter it had picked the owner. Between
+    the two a caller that never queued had taken the free lock; the
+    hand-over rewrote its word, and two tasks were inside the ext4
+    big lock at once (9 of 20 boots of the OpenHarmony image stopped
+    at the release check, 2026-12-23, same report). An extension of a
+    reference protocol keeps the timing of the mechanism it extends: a
+    pick decides whom an unlock wakes, and the lock changes hands only
+    through the hand-off that the waiter itself demands.
 - [ ] Any publication where a reader takes "absent" for "on the
       device" (a new block's extent before its buffer, an evicted entry
       before its write): are the bytes in place and visible before the
       mapping is published (rules 23 and 24)?
+- [ ] A lock with a hand-off or a wake protocol: does every path that
+      leaves the lock free leave a waiter on the list, for the release
+      itself to wake (rule 25)?
+- [ ] A step that writes the owner word (a hand-off, a pick): does it
+      run only while the word still names the task that runs it, never
+      after the release (rule 25)?
 
 ## 4. Scheduler and task lifecycle
 
@@ -2371,6 +2407,39 @@ Review for:
     `hugefault` in the probe archive).
 - [ ] A timing probe over a range: timed per step, at a size where the
       defect shows (rule 18)?
+19. A verification model carries exactly the mechanisms its kernel
+    has, and the sync check that compares them is a gate. When a
+    mechanism leaves the kernel, the model loses it in the same
+    change. Incident: `155c173ca` removed the 5 s self-wake timer of
+    `SleepMutex` (2026-12-11); the model kept the timer, the loom
+    file's own comment named the interleavings that only the timer
+    bounded, and `scripts/verify_sync_check.py` reported the model out
+    of sync for eleven days while the kernel could put tasks to sleep
+    for good behind a free lock (section 3, rule 25). A harness that
+    is compiled only under a cfg is compiled under it before the
+    commit: the loom harness of `e63b0c344` called a method that loom
+    0.7.2 does not have and was caught after the commit
+    (`fc8048bd0`).
+    A model also carries every mode whose control flow differs from
+    the one it models. The loom model said RT mode "only changes which
+    waiter an unlock hands the lock to; the hand-off itself is the
+    same step" and left it out; RT mode also changed when the
+    hand-off ran, which is the second incident of section 3, rule 25
+    (2026-12-23). The model carries RT mode now (the pick by priority,
+    the demand of an RT-class waiter) and keeps that first day's shape
+    as a second planted bug: a take finds another task's guard. The
+    guard itself is counted in the model beside the protocol, one per
+    task from its take to its release: the lock's word cannot state
+    that invariant, and the in-section counter of the scenarios missed
+    the second owner when the first had left the section before the
+    second entered.
+- [ ] A model under kernel/verify/: does the sync check name it in
+      sync, and does it keep no mechanism the kernel lost (rule 19)?
+- [ ] A harness behind a cfg (`cfg loom`): compiled under that cfg
+      before the commit (rule 19)?
+- [ ] A model that leaves out a mode (rt, killable, nesting, a caller
+      that cannot sleep): is the mode's control flow the same as the
+      modeled one's at every step, or only its data (rule 19)?
 
 ## 10. Build, images, and runtime infrastructure
 

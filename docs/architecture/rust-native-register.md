@@ -80,6 +80,23 @@ numbers this register cites).
   strand-free WITHOUT the anti-starve timer; with 3+ waiters, strand
   interleavings exist that only the R85 timer bounds — a measured
   justification for a design feature, not a heuristic.
+  **Update of 2026-12-22: that conclusion is withdrawn.** The timer
+  the result depended on was removed from the kernel on 2026-12-11
+  (`155c173ca`) while this model kept it: the sync check reported the
+  model out of sync for eleven days, and the strand the model had
+  named went live (about 3 boots of 100 of LTP ftest01 and ftest02
+  asleep for good behind a free lock). The hand-made protocol is gone
+  and the sleeping mutex has the reference's shape (2026-12-22). The
+  mirror carries that shape now (four pure steps compared textually
+  with the kernel, INV-M0 to INV-M6; loom at preemption bound 3 with
+  no timer, 12 scenarios in 9 s; kani, four proofs) and keeps two
+  planted bugs that its scenarios catch: the old protocol, and the
+  hand-over after the release of the shape's first day (2026-12-23;
+  RT mode is modeled now, a take is checked against every other
+  task's guard). On the
+  target: 150 boots of the LTP ftest slice with 0 stalls against
+  about 7 in 230 on the kernel before. Numbers and pointers:
+  `docs/test/2026-12-19-sleep-mutex-handoff.md`.
 - **D-11 Typed lock keys** (sync/, cross-ref D-11 in the divergence
   register): lock-ordering classes are zero-sized key types; a
   permitted nesting is an `impl CanNestInside<Outer> for Inner`; a
@@ -183,9 +200,17 @@ numbers this register cites).
   boots with ZERO stale-negative deliveries, ghost entries, or
   verification failures. Source: stress-port/run/stress-runs/findings.md
   (round-4 negmemo validation).
-- **R84/R85 handoff SleepMutex** (sync/mutex.rs): waiters/tokens/
+- **R84/R85 hand-off SleepMutex** (sync/mutex.rs): waiters/tokens/
   anti-starve state machine, now loom/Kani-verified (see S-1 in
   section A — the verification and the design are one story).
+  **Withdrawn on 2026-12-22.** The state machine is not in the kernel
+  any more: it had a step in which the lock was free and nobody owed
+  a wake, which S-1 had recorded and which became a permanent stall
+  once the timer left. The sleeping mutex is the reference's shape
+  (2026-12-22). What stands of this entry is the method, not the
+  design: the pure steps of a kernel lock in a mirror crate, textually
+  synced with the kernel, under loom and kani, with no mechanism the
+  kernel does not have.
 - **D-2 Packed kernel-stack slab** (x86_64, cross-ref D-2): kernel
   stacks carved three-per-256 KB order-6 block (80 KB slots) by a
   dedicated slab with a side-table slot map and empty-block reclaim,

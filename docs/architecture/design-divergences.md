@@ -1136,11 +1136,15 @@ rt_mutex semantics (R6, kernel/src/sync/mutex.rs `SleepMutex::new_rt`
 + kernel/src/sync/futex_pi.rs kernel-keyed states): VFS-MUTATION,
 EXT4-BIGLOCK, loop-io. Even there the PI chain arms ONLY for
 SCHED_FIFO/RR waiters (kernel rt_waiter_enter's policy gate): CFS
-contention keeps the R84 FIFO handoff byte-for-byte (the sync-checked
-state machine is unchanged), and there is no nice-floor churn on the
-fs big locks — the reference's rt_mutex boosts CFS waiters by
-effective nice; we deliberately do not (throughput-shaped CFS
-convoying on fs locks is served by the fairness gate, and the renice
+contention takes the reference's FIFO wait list, whose hand-off is
+demanded by a first waiter that cannot take the lock and, on these rt
+locks, by an RT-class waiter as well (the mutex has had the
+reference's shape since 2026-12-22; the R84 token protocol that stood
+here could lose a wake,
+`docs/test/2026-12-19-sleep-mutex-handoff.md`), and there is no
+nice-floor churn on the fs big locks: the reference's rt_mutex boosts
+CFS waiters by effective nice; we deliberately do not (throughput-shaped
+CFS convoying on fs locks is served by the hand-off bit, and the renice
 storm under load would be pure cost).
 
 **Advantage.** Zero spinlock conversion risk (no new sleeping
@@ -1157,13 +1161,24 @@ states). Measured: pi_chain/pi_glibc/pi_stress batteries green
 **Compatibility evidence.** External ABI unchanged (kernel-internal
 locks). riscv64 make test ALL PASS (rebased tree); LTP futex family
 TPASS; the R84 state machine verified byte-identical
-(scripts/verify_sync_check.py, sync/mutex_model clean).
+(scripts/verify_sync_check.py, sync/mutex_model clean) at the time of
+the entry. That state machine was replaced on 2026-12-22; the four
+pure steps of the reference-shaped mutex are what the check compares
+now.
 
 **Known cost.** An RT waiter queued behind CFS waiters jumps the
-queue only when it is the highest-RT queued entry (wake_up_one_hiprio
-pick); the R85 anti-starve insurance still bounds any residual gate
-pathology. A CFS-priority inversion on these locks is NOT resolved by
-PI (by design — bounded by the fairness machinery, not inherited).
+queue only when it is the highest-RT queued entry
+(`WaitList::next_owner`); the R85 anti-starve timer that used to bound
+the old fairness gate went with that gate (removed 2026-12-11), and
+barging is bounded by the hand-off bit instead. The pick is the
+waiter an unlock wakes and routes the boost to; the lock itself
+changes hands only through the hand-off bit. Until 2026-12-23 an
+unlock also made its pick the owner after the release, and a caller
+that had taken the free lock in between kept running as a second
+owner of the ext4 big lock (9 of 20 boots of the OpenHarmony image
+stopped at the release check). A CFS-priority inversion on these
+locks is NOT resolved by PI (by design: bounded by the hand-off, not
+inherited).
 
 **Guard.** pi_stress -g 2 inversion class; pi_chain rounds; the
 fs-domain pbench rows (p6_*) + sched domain p2_ctxsw band.

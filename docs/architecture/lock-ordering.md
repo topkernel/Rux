@@ -35,8 +35,13 @@ for locks that may be held across blocking I/O (reference rule 0: such
 a lock is a mutex, never a spinlock). It does not disable preemption
 while held, so it sits OUTSIDE the preempt/spinlock hierarchy above:
 it is taken in task context, its holder may sleep in virtio I/O, and
-its waiters park on a wait queue. Its only spinlock is the internal
-`state` word, held for a few instructions and never across I/O.
+its waiters park on the lock's FIFO wait list (since 2026-12-22 in the
+reference mutex's shape: one owner word with the waiters, hand-off and
+pick-up bits, each waiter's node on its own stack; before, a hand-made
+token protocol that could lose a wake,
+`docs/test/2026-12-19-sleep-mutex-handoff.md`). Its only spinlock is
+the internal `wait_lock`, which guards the list and the hand-off; it
+is held for a few instructions and never across I/O.
 
 Instances and their sanctioned nesting (outer → inner):
 

@@ -7537,3 +7537,108 @@ with the 99th percentile at 1000 ns each time and one write of 208,
 385 and 333 ms; the first boot overlapped another virtual machine and
 the other two none. The flush runs once in 30 s and is on the path of
 no system call.
+
+## Sleeping-mutex round (2026-12-23): the hand-made hand-off of the
+## sleeping mutex could lose a wake, and tasks slept behind a free
+## lock; the mutex has the reference's shape (stack16 lane)
+
+Evidence: the LTP ftest slice on the debug kernel before and after
+(about 7 stalls in 230 boots before, 0 in 150 after); the full LTP
+list, in which ftest02 and ftest05 passed in the scan after each had
+stopped it once on main's kernel; the model's step-by-step strand of
+the old protocol beside the same steps of the new one; loom at
+preemption bound 3 with no timer (twelve scenarios) and kani (four
+proofs) on the kernel's steps; the unit suites of the three
+architectures; the gate. Report:
+`docs/test/2026-12-19-sleep-mutex-handoff.md`.
+
+1. **A release of the sleeping mutex wakes through the wait list, so
+   no step leaves the lock free with nobody owing a wake**
+   (`f1eca6756`). The hand-off protocol of R84/R85 (a wake token per
+   waiter, a count of waiters as the gate for newcomers, a hand-off
+   epoch) woke the first waiter at every nesting level. Woken while
+   the owner still held the lock, that waiter spent its token, failed
+   and left the queue; an outer release running in that moment found
+   the queue empty and dropped its wake. The woken waiter registering
+   again and a newcomer then parked behind a free lock. A 5 s
+   self-wake timer bounded the stall until `155c173ca` removed it
+   (2026-12-11); from then on the stall was permanent, in about 3
+   boots of 100 of the LTP ftest slice: the file system's big lock
+   free, five or six waiters in state D, every later user of the file
+   system behind them. The mutex now has the reference's shape
+   (`kernel/locking/mutex.c`): one owner word with the waiters,
+   hand-off and pick-up bits; a FIFO wait list under one spinlock,
+   each waiter's node on its own stack (INV-SY-9); an unlock that
+   frees the word and then wakes the first waiter under the wait
+   lock, or makes that waiter the owner when the hand-off is
+   demanded. A waiter is on the list with its sleep state set before
+   it tries the lock, so the release finds it there. Bug class
+   closed: the lost hand-off (a liveness defect of safe code), closed
+   by construction and not by a timer.
+2. **A guard dropped by a task that does not own the lock panics at
+   the use site** (`SLEEPMUTEX-RELEASE-NOT-OWNER`), on every path:
+   also on the nested release, and also when there is no nesting
+   level (`ed14c5524`). The panic names the guard (who took it,
+   where) beside the owner word. The old code subtracted one from the
+   nesting level whatever task dropped the guard.
+3. **A verification model carries exactly the mechanisms of its
+   kernel, and its sync check is a gate** (`e63b0c344`,
+   `fc8048bd0`). The model had kept the timer the kernel lost, so it
+   stayed green while the kernel could strand;
+   `scripts/verify_sync_check.py` reported the model out of sync on
+   main for eleven days. The model now carries the kernel's four pure
+   steps, compared textually (INV-M0 to INV-M6); the old protocol
+   stays in it as the planted bug (`legacy::TokenMutexState`), and
+   its loom scenario ends with the strand. The coding standard takes
+   the rules (section 3, rule 25; section 9, rule 19).
+4. **A hand-over of the sleeping mutex runs only while the owner word
+   still names the releasing task** (`43c2b8f97`). The first day of
+   the reference shape handed an rt lock over to the RT-class waiter
+   it had picked also after the release exchange; a caller that took
+   the free lock in between was made a second owner of the ext4 big
+   lock. 9 of 20 boots of the OpenHarmony image stopped at the release
+   check (2026-12-23). Evidence: the loom scenario with an RT-class
+   waiter and a caller at the lock passes on the fix, and the old
+   shape ends with `two owners` (a take finds another task's guard);
+   the unit suite's rt hand-over check (300 rounds); the gate's
+   series of the final kernel, 30 of 30 boots at the lock screen and
+   no panic.
+   Bug class closed: two owners after a hand-over, a state no word of
+   the lock can show once it has happened, closed by construction,
+   with checks at the hand-off and at the release. The model had left
+   RT mode out ("it only changes which waiter"); it carries the mode's
+   control flow now (section 9, rule 19).
+
+**Performance.** On the release kernel of the tree of the nine commits
+(gated as `773fd4f7a`, landed as `ed14c5524` with the same kernel
+tree), beside main's release kernel of the HDF round
+(`bzImage-hdf3-rel`) on the same host. Tier 1: 25 of the 26 rows in band on each of two boots;
+the one out of band, `op_clock_gettime_avg_ns` (106 and 115 ns against
+85.5 ± 17.1), reads 108 and 112 on main's kernel of the day and 109
+on the kernel before the fix in the same hour: the row has two levels
+on this host, 78 to 94 and 107 to 116 ns, whatever the kernel (the
+report lists the readings since 2026-12-12). Null 63 and 66 ns (56 and
+59 on main's kernel in the comparison), read 387 and 384 ns, write 67
+and 69 ns. Tier 2 beside main's board, one board each in the same gate
+run: every row within 20 percent or better, the widest `p6_unlink`
+7.5 percent higher and `p6_append` 12 percent lower; `p6_mkdrmdir`
+35.54 against 36.79, `p6_write_fsync` 5996 against 5911.
+
+The gate before the hand-over fix (the tree of 2026-12-22,
+`run/gate-mutex.d/perf.log`): Tier 1
+24 of the 26 rows in band. The two out of band, `syscalls_per_s` 5515
+(floor 5654) and `fork_per_s` 0.03 (band 0.07 ± 0.01), read 5606 and
+0.03 on main's kernel in the last accepted gate; `op_clock_gettime_avg_ns`,
+out of band there at 107 ns, is 80 ns here; null 65 ns, read 388 ns,
+write 70 ns, nanosleep-1ms p99 1.045 ms. Tier 2 (microseconds):
+`p1_null` 0.040 against 0.050, `p1_clock` 0.060 against 0.060,
+`p2_ctxsw` 0.150 against 0.150, `p4_fork_exit` 42.05 against 41.13,
+`p4_fork_exec` 75.39 against 74.40, `p5a_pipe` 0.311 against 0.280,
+`p6_stat` 0.361 against 0.361, `p6_openclose` 0.661 against 0.681,
+`p6_getdents` 31.47 against 31.88, `p6_mkdrmdir` 44.06 against 37.99,
+`p6_unlink` 9.95 against 9.59, `p6_append` 0.561 against 0.671,
+`p6_write_fsync` 6556 against 7054, `p7_sleep1ms` 3.332 against
+3.308. Every row is within 20 percent of main's board or better; the
+rows that take the file system's big lock by name (`p6_mkdrmdir`,
+`p6_unlink`) read 16 and 4 percent higher on this one pair, which
+single boards do not resolve.

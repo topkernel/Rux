@@ -4,6 +4,64 @@ This document records important changes and fixes to the Rux kernel.
 
 ## [Unreleased]
 
+### 2026-12-23: the sleeping mutex could lose a wake, and tasks slept behind a free lock (LTP ftest01, ftest02)
+
+Nine commits on main `daa400730`: `f1eca6756`, `15a41a6b5`,
+`e63b0c344`, `f0d24c8ed`, `fc8048bd0`, `310e448bb`, `7e4596282`,
+`43c2b8f97` and `ed14c5524`. Report:
+`docs/test/2026-12-19-sleep-mutex-handoff.md`.
+
+- The hand-off protocol of `SleepMutex` (kernel/src/sync/mutex.rs; a
+  wake token per waiter, a count of waiters as the gate for
+  newcomers, a hand-off epoch) could drop a wake. A release woke the
+  first waiter at every nesting level, also while the owner still
+  held the lock; that waiter spent its token, failed and left the
+  queue, and an outer release running in that moment found the queue
+  empty and dropped its wake. The woken waiter and a newcomer then
+  parked behind a free lock for good. A 5 s self-wake timer used to
+  bound this; `155c173ca` removed it on 2026-12-11, and in about 3
+  boots of 100 of the LTP ftest slice the file system's big lock
+  stayed free with its waiters asleep and every later user of the
+  file system behind them. The mutex has the reference's shape now:
+  one owner word with the waiters, hand-off and pick-up bits, a FIFO
+  wait list under one spinlock, and an unlock that wakes the first
+  waiter under the wait lock or hands the lock to it.
+- The first day of that shape handed an rt lock over to the RT-class
+  waiter an unlock had picked also after the release. A caller that
+  took the free lock in between was made a second owner of the ext4
+  big lock: 9 of 20 boots of the OpenHarmony image stopped at the
+  release check. An unlock now hands the lock over only while the
+  owner word still names it, as the reference does; the pick decides
+  whom it wakes, and an RT-class waiter asks for the hand-off like the
+  first waiter. `handoff()` checks the releaser's word.
+- A guard dropped by a task that does not own the lock panics at the
+  use site on every path: the outer and the nested release, and a
+  release without a nesting level. The guard names the task that took
+  the lock and the place.
+- The `VW-EXT4LOCK` line of the on-demand report prints the owner
+  word's queue bits (`flags=` instead of `wokenflag=`).
+- The verification model (kernel/verify/src/sync/) carries the
+  kernel's four pure steps, loom and kani proofs on them, and keeps
+  the old protocol and the hand-over after the release as planted
+  bugs; a loom scenario catches each. RT mode is modeled (twelve
+  scenarios). The model had kept the timer the kernel lost, and the
+  sync check had reported it out of sync for eleven days.
+- Unit tests of the sleeping mutex, nine checks, in the suites of the
+  three architectures; every wait of a test thread on another has a
+  bound. The `mutexstrand` probe joins the archive.
+- Gate: the suites of x86_64, riscv64 and aarch64 pass 3508, 3609
+  and 3347 checks (aarch64: the three `kprobe` tests that are red on
+  main too); the LTP list reads 1147 PASS, 163 FAIL, 26 CRASH,
+  3 TIMEOUT, 3 EXECFAIL, 4 WARN, 0 POISON, 449 TCONF, nothing worse
+  than the last accepted scan and three better; the perf tiers beside
+  main's kernel within band, except the Tier 1 row
+  `op_clock_gettime_avg_ns` (106 and 115 ns against 85.5 ± 17.1),
+  which reads 108 and 112 on main's own kernel in the same hour: a
+  level of the host that day, not of this change;
+  30 of 30 boots of the OpenHarmony image reach the lock screen and
+  none panics (before the hand-over fix: 9 of 20 stopped at the
+  release check).
+
 ### 2026-12-23: the persistent-log flush allocated under the printk ring's reader lock with interrupts off
 
 One commit on main, `e6f98e737`. Ledger round: "Persistent-log flush
