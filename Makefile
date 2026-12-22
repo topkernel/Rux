@@ -265,7 +265,7 @@ help:
 	@echo "  make build           - Build kernel"
 	@echo "  make clean           - Clean build"
 	@echo "  make run             - Run kernel (mrsh)"
-	@echo "  make gui             - Run GUI mode (desktop)"
+	@echo "  make oh-run          - Run OpenHarmony (x86_64 + KVM)"
 	@echo "  make ubuntu-run      - Run Ubuntu desktop in an SDL window (root/rux)"
 	@echo "  make ubuntu-image    - (Re)build the Ubuntu GUI disk image"
 	@echo "  make test            - Run tests"
