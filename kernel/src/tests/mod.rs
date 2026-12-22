@@ -208,6 +208,8 @@ pub mod kernel_misc;
 #[cfg(feature = "unit-test")]
 pub mod printk_format;
 #[cfg(feature = "unit-test")]
+pub mod printk_flush;
+#[cfg(feature = "unit-test")]
 pub mod dentry_drop;
 #[cfg(feature = "unit-test")]
 pub mod ext4_parse;
@@ -1180,6 +1182,10 @@ pub fn run_all_tests() {
     // The kernel log's line format (tests/printk_format.rs): the prefix
     // before every line, the line split of a record, the parameter values.
     printk_format::test_printk_format();
+
+    // The persistent log's flush staging (tests/printk_flush.rs): the
+    // records a flush copies out of the ring and their rendering.
+    printk_flush::test_printk_flush();
 
     // The iterative dentry parent-drop teardown (tests/dentry_drop.rs).
     dentry_drop::test_dentry_drop();

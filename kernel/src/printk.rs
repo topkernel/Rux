@@ -180,6 +180,19 @@ fn rec_text_len(rec: &LogRecord) -> usize {
 /// in-flight record is accepted, same as the reference's clear).
 static RING_NEXT_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// The next sequence the ring will assign: every sequence below it has
+/// been handed to a writer.
+pub(crate) fn ring_next_seq() -> u64 {
+    RING_NEXT_SEQ.load(Ordering::Relaxed)
+}
+
+/// Test bridge: store one record in the ring exactly as given — no
+/// formatting, no console echo — and return its sequence number.
+#[cfg(feature = "unit-test")]
+pub(crate) fn test_store_record(level: u8, text: &str) -> u64 {
+    write_to_ring_buffer(0, level, text.as_bytes(), crate::arch::cpu::read_time(), printk_caller_id())
+}
+
 /// The printk ring's READER cursor state (the write side is lock-free).
 ///
 /// Only the sequential-read cursor lives here; the lock serializes
@@ -834,7 +847,7 @@ pub fn console_drain_pending(budget: usize) -> usize {
 
 // ==================== Ring Buffer Write ====================
 
-fn write_to_ring_buffer(facility: u8, level: u8, text: &[u8], timestamp: u64, caller_id: u32) {
+fn write_to_ring_buffer(facility: u8, level: u8, text: &[u8], timestamp: u64, caller_id: u32) -> u64 {
     crate::debug::syscost::note_printk_ring(text.len()); // syscost probe
 
     // LOCK-FREE writer (Rule 2, grq-lock-1st): one fetch_add reserves a
@@ -900,6 +913,7 @@ fn write_to_ring_buffer(facility: u8, level: u8, text: &[u8], timestamp: u64, ca
     // record itself already lives in this ring; the klogd kernel thread
     // (persistent_log::init) walks the ring every 30 s and appends the
     // delta to /var/log/kmsg with the size cap, from task context.
+    seq
 }
 
 // ==================== syslog Syscall ====================
@@ -1411,6 +1425,79 @@ pub fn ring_tail_into(dst: &mut [u8]) -> usize {
         }
     }
     at
+}
+
+/// One record copied out of the ring: the fields the prefix needs plus
+/// the fixed-size text array. This is all the ring reader lock is held
+/// for — a bounded copy, no allocation.
+#[derive(Clone)]
+pub(crate) struct RawRecord {
+    pub(crate) level: u8,
+    pub(crate) caller_id: u32,
+    pub(crate) timestamp: u64,
+    pub(crate) len: usize,
+    pub(crate) text: [u8; RECORD_TEXT_SIZE],
+}
+
+impl RawRecord {
+    pub(crate) const EMPTY: Self = Self {
+        level: 0,
+        caller_id: 0,
+        timestamp: 0,
+        len: 0,
+        text: [0; RECORD_TEXT_SIZE],
+    };
+}
+
+/// Copy record `seq` out of the ring into `raw`.
+///
+/// The reader lock is held for one bounded copy and nothing in the
+/// critical section allocates. False when the slot does not hold a
+/// published, non-empty record with that sequence (overwritten by a
+/// newer record, or never written) — `raw` is then untouched.
+pub(crate) fn copy_record_raw(seq: u64, raw: &mut RawRecord) -> bool {
+    let _rb = RING_BUFFER.lock_irqsave();
+    let record = ring_rec(seq);
+    if record.pub_seq.load(Ordering::Acquire) != seq + 1 || record.text_len == 0 {
+        return false;
+    }
+    raw.level = record.level;
+    raw.caller_id = record.caller_id;
+    raw.timestamp = record.timestamp;
+    raw.len = rec_text_len(record);
+    raw.text[..raw.len].copy_from_slice(&record.text[..raw.len]);
+    true
+}
+
+/// The records `start..end` as the console shows them — the prefix
+/// before every line, every line newline-terminated — oldest first, one
+/// entry per published record; sequences without one are skipped.
+///
+/// Only the copy runs under the ring reader lock (`copy_record_raw`).
+/// The rendering, and every allocation it makes, runs outside it with
+/// interrupts on. The first cut staged a whole window under the lock:
+/// an allocation there, interrupts off, sent klogd into the slab path's
+/// synchronous reclaim while holding the reader lock, and the page-cache
+/// lock that reclaim takes never came back (OH boot: CPU#5 `klogd`
+/// hard lockup, `flush_once → RawVec::reserve → kmalloc →
+/// PageCache::shrink`). The syslog readers stage the same way — a
+/// buffer reserved before the lock, the critical section all copies.
+pub(crate) fn collect_lines(start: u64, end: u64) -> alloc::vec::Vec<(u64, alloc::vec::Vec<u8>)> {
+    let mut lines = alloc::vec::Vec::new();
+    let mut raw = RawRecord::EMPTY;
+    let mut prefix = [0u8; PRINTK_PREFIX_MAX];
+    for seq in start..end {
+        if !copy_record_raw(seq, &mut raw) {
+            continue;
+        }
+        let plen = print_prefix(&mut prefix, raw.level, false, raw.timestamp, raw.caller_id);
+        let mut line: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+        for_each_prefixed_line(&prefix[..plen], &raw.text[..raw.len], |bytes| {
+            line.extend_from_slice(bytes)
+        });
+        lines.push((seq, line));
+    }
+    lines
 }
 
 // ==================== ProcFS /dev/kmsg Support ====================
@@ -2467,42 +2554,20 @@ mod persistent_log {
         // Same provenance as resolve_file (INV-FS-GLOBALSB-1 edge).
         let fs = crate::fs::edges::static_ref_unchecked(fs_ptr as *mut crate::fs::ext4::Ext4FileSystem);
 
-        // Stage the delta: records with seq > LAST_SEQ, oldest-first,
-        // at most MAX_RECORDS_PER_FLUSH of the newest ones.
-        // Each record pre-rendered as one contiguous line: ext4_file_write
-        // takes one slice and the record text lives in the printk ring's
-        // fixed arrays.
-        let mut lines: alloc::vec::Vec<(u64, alloc::vec::Vec<u8>)> = alloc::vec::Vec::new();
-        {
+        // The window: records with seq > LAST_SEQ, oldest first, at
+        // most MAX_RECORDS_PER_FLUSH of the newest ones. Its bounds are
+        // read under the reader lock; the records themselves are copied
+        // and rendered by `collect_lines`, outside it.
+        let (start, end) = {
             let _rb = RING_BUFFER.lock_irqsave();
-            let ring_next = super::RING_NEXT_SEQ.load(Ordering::Relaxed);
-        let oldest_kept = ring_next.saturating_sub(RING_BUFFER_CAPACITY as u64);
+            let end = super::RING_NEXT_SEQ.load(Ordering::Relaxed);
+            let oldest_kept = end.saturating_sub(RING_BUFFER_CAPACITY as u64);
             let start = (LAST_SEQ.load(Ordering::Relaxed) + 1).max(oldest_kept);
-            let end = ring_next;
-            // Bound the count (newest-bound): if the window is huge,
-            // skip to the newest MAX_RECORDS_PER_FLUSH records.
-            let start = start.max(end.saturating_sub(MAX_RECORDS_PER_FLUSH));
-            let mut seq = start;
-            while seq < end {
-                let idx = (seq % RING_BUFFER_CAPACITY as u64) as usize;
-                let record = super::ring_rec(idx as u64);
-                if record.pub_seq.load(Ordering::Acquire) == seq + 1 && record.text_len != 0 {
-                    // The record as the console shows it: the prefix
-                    // before every line, every line newline-terminated.
-                    let mut prefix = [0u8; super::PRINTK_PREFIX_MAX];
-                    let plen = super::print_prefix(
-                        &mut prefix, record.level, false, record.timestamp, record.caller_id);
-                    let mut line: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
-                    super::for_each_prefixed_line(
-                        &prefix[..plen],
-                        &record.text[..super::rec_text_len(record)],
-                        |bytes| line.extend_from_slice(bytes),
-                    );
-                    lines.push((seq, line));
-                }
-                seq += 1;
-            }
-        }
+            (start.max(end.saturating_sub(MAX_RECORDS_PER_FLUSH)), end)
+        };
+        // Each record pre-rendered as one contiguous line: ext4_file_write
+        // takes one slice.
+        let lines = super::collect_lines(start, end);
 
         if lines.is_empty() {
             return;
