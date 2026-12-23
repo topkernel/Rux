@@ -334,6 +334,8 @@ pub mod reparent_safety;
 #[cfg(feature = "unit-test")]
 pub mod cgroup_membership;
 #[cfg(feature = "unit-test")]
+pub mod cgroup_memcg;
+#[cfg(feature = "unit-test")]
 pub mod timerfd_clockids;
 #[cfg(feature = "unit-test")]
 pub mod fork;
@@ -860,6 +862,10 @@ pub fn run_all_tests() {
     cgroup_membership::test_cgroup_procs_write_permission();
     // Every control file keeps its chmod (kernel/src/tests/cgroup_membership.rs).
     cgroup_membership::test_cgroup_control_file_attrs();
+    // The reclaim interface of the memory manager service (memory.app_score,
+    // memory.zswapd_single_memcg_param, memory.avail_buffers):
+    // kernel/src/tests/cgroup_memcg.rs.
+    cgroup_memcg::test_cgroup_memcg_interface();
     // timerfd_create clockid set (kernel/src/tests/timerfd_clockids.rs).
     timerfd_clockids::test_timerfd_clockids();
 

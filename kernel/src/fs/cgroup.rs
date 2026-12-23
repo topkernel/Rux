@@ -85,10 +85,23 @@ pub enum CgroupFileKind {
     CgroupEventControl = 16,
     /// v1 memory-controller legacy file (OH 6.6 /dev/memcg parity)
     MemoryPressureLevel = 17,
+    /// v1 memory-controller legacy file: the cgroup's reclaim score
+    /// (reference mm/memcg_control.c, memory.app_score)
+    MemoryAppScore = 18,
+    /// v1 memory-controller legacy file: the cgroup's reclaim ratios
+    /// (reference mm/zswapd_control.c, memory.zswapd_single_memcg_param)
+    MemoryZswapdSingleMemcgParam = 19,
+    /// v1 memory-controller legacy file, root only: the available-buffer
+    /// targets (reference mm/zswapd_control.c, memory.avail_buffers)
+    AvailBuffers = 20,
 }
 
+/// The control files that exist in the root cgroup only (CFTYPE_ONLY_ON_ROOT
+/// in the reference).
+const ROOT_ONLY_FILES: [CgroupFileKind; 1] = [CgroupFileKind::AvailBuffers];
+
 /// (name, kind, writable) for every control file, readdir order.
-const CONTROL_FILES: [(&str, CgroupFileKind, bool); 17] = [
+const CONTROL_FILES: [(&str, CgroupFileKind, bool); 20] = [
     ("cgroup.procs", CgroupFileKind::CgroupProcs, true),
     ("cgroup.controllers", CgroupFileKind::CgroupControllers, false),
     ("cgroup.subtree_control", CgroupFileKind::CgroupSubtreeControl, true),
@@ -119,6 +132,24 @@ const CONTROL_FILES: [(&str, CgroupFileKind, bool); 17] = [
     ("memory.oom_control", CgroupFileKind::MemoryOomControl, true),
     ("cgroup.event_control", CgroupFileKind::CgroupEventControl, true),
     ("memory.pressure_level", CgroupFileKind::MemoryPressureLevel, false),
+    // The reclaim interface the memory manager service needs to start. Its
+    // init writes the score and the ratios of the root memcg and reads
+    // them back; without these files it failed, published no system
+    // ability, and every lookup of it waited out a 1.2 s timeout before
+    // failing (the 3.6 s before the first application start of the slow
+    // boots, 2026-12-23). The values are stored and reported as the
+    // reference does; the reference's reclaim daemon that acts on them
+    // (zswapd) does not exist here yet (docs/architecture/safety-and-
+    // performance.md, the gaps section). The reference makes the last two
+    // readable only with CONFIG_HYPERHOLD_DEBUG; they read here always, so
+    // that a stock tool can see what was stored.
+    ("memory.app_score", CgroupFileKind::MemoryAppScore, true),
+    (
+        "memory.zswapd_single_memcg_param",
+        CgroupFileKind::MemoryZswapdSingleMemcgParam,
+        true,
+    ),
+    ("memory.avail_buffers", CgroupFileKind::AvailBuffers, true),
 ];
 
 /// Resolve a control-file name inside a cgroup directory.
@@ -128,6 +159,16 @@ fn control_file_by_name(name: &[u8]) -> Option<CgroupFileKind> {
         .iter()
         .find(|(n, _, _)| *n == s)
         .map(|(_, k, _)| *k)
+}
+
+/// The control file of this name in this cgroup: None for a file of the
+/// root only when the cgroup is not the root.
+fn file_in_node(node: &CgroupNode, name: &[u8]) -> Option<CgroupFileKind> {
+    let kind = control_file_by_name(name)?;
+    if ROOT_ONLY_FILES.contains(&kind) && node.parent.is_some() {
+        return None;
+    }
+    Some(kind)
 }
 
 /// Per-inode private data: which cgroup + which control file.
@@ -283,6 +324,42 @@ fn generate_pids_current(node: &CgroupNode) -> Vec<u8> {
     format!("{}\n", node.subtree_task_count()).into_bytes()
 }
 
+/// memory.app_score (mem_cgroup_app_score_read: the value as written).
+fn generate_memory_app_score(node: &CgroupNode) -> Vec<u8> {
+    let score = node
+        .controllers
+        .lock_irqsave()
+        .memcg_app_score
+        .load(Ordering::Acquire);
+    format!("{}\n", score).into_bytes()
+}
+
+/// memory.zswapd_single_memcg_param (zswapd_single_memcg_param_show: the
+/// score and the three ratios, each on its own labelled line).
+fn generate_memory_zswapd_single_memcg_param(node: &CgroupNode) -> Vec<u8> {
+    let controllers = node.controllers.lock_irqsave();
+    format!(
+        "memcg score: {}\nmemcg ub_mem2zram_ratio: {}\nmemcg ub_zram2ufs_ratio: {}\n\
+         memcg refault_threshold: {}\n",
+        controllers.memcg_app_score.load(Ordering::Acquire),
+        controllers.memcg_ub_mem2zram_ratio.load(Ordering::Acquire),
+        controllers.memcg_ub_zram2ufs_ratio.load(Ordering::Acquire),
+        controllers.memcg_refault_threshold.load(Ordering::Acquire),
+    )
+    .into_bytes()
+}
+
+/// memory.avail_buffers (avail_buffers_params_show).
+fn generate_avail_buffers() -> Vec<u8> {
+    let (buffers, min, high, swap_mb) = cgroup::avail_buffers();
+    format!(
+        "avail_buffers: {}\nmin_avail_buffers: {}\nhigh_avail_buffers: {}\n\
+         free_swap_threshold: {}\n",
+        buffers, min, high, swap_mb
+    )
+    .into_bytes()
+}
+
 fn generate_content(node: &CgroupNode, kind: CgroupFileKind) -> Vec<u8> {
     match kind {
         CgroupFileKind::Dir => Vec::new(),
@@ -308,7 +385,31 @@ fn generate_content(node: &CgroupNode, kind: CgroupFileKind) -> Vec<u8> {
         CgroupFileKind::CgroupEventControl => Vec::new(),
         // Consumed via cgroup.event_control; reads back empty.
         CgroupFileKind::MemoryPressureLevel => Vec::new(),
+        CgroupFileKind::MemoryAppScore => generate_memory_app_score(node),
+        CgroupFileKind::MemoryZswapdSingleMemcgParam => {
+            generate_memory_zswapd_single_memcg_param(node)
+        }
+        CgroupFileKind::AvailBuffers => generate_avail_buffers(),
     }
+}
+
+/// The content a read of control file `kind` of `node` returns.
+#[cfg(feature = "unit-test")]
+pub(crate) fn control_file_content(node: &CgroupNode, kind: CgroupFileKind) -> Vec<u8> {
+    generate_content(node, kind)
+}
+
+/// The control file of this name in this cgroup (None: no such file here).
+#[cfg(feature = "unit-test")]
+pub(crate) fn control_file_of(node: &CgroupNode, name: &[u8]) -> Option<CgroupFileKind> {
+    file_in_node(node, name)
+}
+
+/// The result of writing `buf` to control file `kind` of `node`: 0 or the
+/// negative error, as the write path returns it.
+#[cfg(feature = "unit-test")]
+pub(crate) fn write_control_file(node: &Arc<CgroupNode>, kind: CgroupFileKind, buf: &[u8]) -> i32 {
+    apply_content(node, kind, buf, None)
 }
 
 /// The stored v1 oom_kill_disable flag (memory.oom_control write).
@@ -395,6 +496,169 @@ pub(crate) fn kstrtoint(text: &str) -> Result<i32, i32> {
         magnitude as i128
     };
     i32::try_from(value).map_err(|_| erange)
+}
+
+/// kstrtoull(text, 0) on a stripped text: an optional "+", never "-" (the
+/// reference's kstrtoull answers EINVAL), then "0x"/"0X" hexadecimal, a
+/// leading "0" octal, or decimal digits; one newline may follow; EINVAL
+/// when no digit follows or a character is left over, ERANGE when the value
+/// does not fit an unsigned long long.
+fn kstrtou64(text: &str) -> Result<u64, i32> {
+    let einval = errno::Errno::InvalidArgument.as_neg_i32();
+    let erange = errno::Errno::ResultTooLarge.as_neg_i32();
+    let bytes = text.as_bytes();
+    let digits = match bytes.first() {
+        Some(b'+') => &bytes[1..],
+        Some(b'-') => return Err(einval),
+        _ => bytes,
+    };
+    let (digits, radix): (&[u8], u32) = if digits.first() == Some(&b'0') {
+        if matches!(digits.get(1), Some(b'x') | Some(b'X')) {
+            (&digits[2..], 16)
+        } else {
+            (digits, 8)
+        }
+    } else {
+        (digits, 10)
+    };
+    let mut magnitude = 0u64;
+    let mut consumed = 0usize;
+    let mut out_of_range = false;
+    for &b in digits {
+        let digit = match char::from(b).to_digit(radix) {
+            Some(d) => d,
+            None => break,
+        };
+        consumed += 1;
+        match magnitude
+            .checked_mul(u64::from(radix))
+            .and_then(|v| v.checked_add(u64::from(digit)))
+        {
+            Some(v) => magnitude = v,
+            None => out_of_range = true,
+        }
+    }
+    if consumed == 0 {
+        return Err(einval);
+    }
+    let rest = &digits[consumed..];
+    let rest = if rest.first() == Some(&b'\n') { &rest[1..] } else { rest };
+    if !rest.is_empty() {
+        return Err(einval);
+    }
+    if out_of_range {
+        return Err(erange);
+    }
+    Ok(magnitude)
+}
+
+/// A cursor over a written text, read as the reference's sscanf reads its
+/// conversions: each one skips blanks, takes an optional sign and decimal
+/// digits, and stops at the first other character.
+struct Scan<'a> {
+    text: &'a str,
+    pos: usize,
+}
+
+impl<'a> Scan<'a> {
+    fn new(text: &'a str) -> Self {
+        Self { text, pos: 0 }
+    }
+
+    /// One unsigned conversion: None when no digit follows, which makes
+    /// sscanf stop there. A negative value is wrapped, an oversized one
+    /// saturates.
+    fn unsigned(&mut self) -> Option<u64> {
+        let bytes = self.text.as_bytes();
+        let mut i = self.pos;
+        while matches!(bytes.get(i), Some(b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')) {
+            i += 1;
+        }
+        let negative = bytes.get(i) == Some(&b'-');
+        if matches!(bytes.get(i), Some(b'+' | b'-')) {
+            i += 1;
+        }
+        let start = i;
+        let mut value: u128 = 0;
+        while let Some(&b) = bytes.get(i).filter(|b| b.is_ascii_digit()) {
+            value = (value * 10 + u128::from(b - b'0')).min(u128::from(u64::MAX));
+            i += 1;
+        }
+        if i == start {
+            return None;
+        }
+        self.pos = i;
+        Some(if negative {
+            (value as u64).wrapping_neg()
+        } else {
+            value as u64
+        })
+    }
+}
+
+/// The four conversions of a multi-value write, or None when one is
+/// missing (sscanf returned fewer than asked).
+fn scan_unsigneds<const N: usize>(input: &str) -> Option<[u64; N]> {
+    let mut scan = Scan::new(input);
+    let mut out = [0u64; N];
+    for slot in out.iter_mut() {
+        *slot = scan.unsigned()?;
+    }
+    Some(out)
+}
+
+/// memory.app_score (mem_cgroup_app_score_write): an unsigned number, at
+/// most MEMCG_MAX_APP_SCORE.
+fn apply_memory_app_score(node: &CgroupNode, input: &str) -> i32 {
+    let value = match kstrtou64(input) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    if value > cgroup::MEMCG_MAX_APP_SCORE {
+        return errno::Errno::InvalidArgument.as_neg_i32();
+    }
+    node.controllers
+        .lock_irqsave()
+        .memcg_app_score
+        .store(value, Ordering::Release);
+    0
+}
+
+/// memory.zswapd_single_memcg_param (zswapd_single_memcg_param_write):
+/// "mem2zram_ratio zram2ufs_ratio refault_threshold", three unsigned
+/// numbers each at most MEMCG_MAX_RATIO.
+fn apply_zswapd_single_memcg_param(node: &CgroupNode, input: &str) -> i32 {
+    let [mem2zram, zram2ufs, refault] = match scan_unsigneds::<3>(input) {
+        Some(v) => v,
+        None => return errno::Errno::InvalidArgument.as_neg_i32(),
+    };
+    let limit = u64::from(cgroup::MEMCG_MAX_RATIO);
+    if mem2zram > limit || zram2ufs > limit || refault > limit {
+        return errno::Errno::InvalidArgument.as_neg_i32();
+    }
+    let controllers = node.controllers.lock_irqsave();
+    controllers
+        .memcg_ub_mem2zram_ratio
+        .store(mem2zram as u32, Ordering::Release);
+    controllers
+        .memcg_ub_zram2ufs_ratio
+        .store(zram2ufs as u32, Ordering::Release);
+    controllers
+        .memcg_refault_threshold
+        .store(refault as u32, Ordering::Release);
+    0
+}
+
+/// memory.avail_buffers (avail_buffers_params_write): "buffers min high swap_mb".
+fn apply_avail_buffers(input: &str) -> i32 {
+    let [buffers, min, high, swap_mb] = match scan_unsigneds::<4>(input) {
+        Some(v) => v,
+        None => return errno::Errno::InvalidArgument.as_neg_i32(),
+    };
+    match cgroup::set_avail_buffers(buffers as u32, min as u32, high as u32, swap_mb) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
 }
 
 /// cgroup_is_descendant(): is `node` `ancestor` itself or below it?
@@ -664,6 +928,11 @@ fn apply_content(
                 errno::Errno::InvalidArgument.as_neg_i32()
             }
         }
+        CgroupFileKind::MemoryAppScore => apply_memory_app_score(node, input),
+        CgroupFileKind::MemoryZswapdSingleMemcgParam => {
+            apply_zswapd_single_memcg_param(node, input)
+        }
+        CgroupFileKind::AvailBuffers => apply_avail_buffers(input),
         // Read-only control files.
         _ => errno::Errno::InvalidArgument.as_neg_i32(),
     }
@@ -993,7 +1262,7 @@ fn cgroupfs_lookup(dir: &Inode, name: &[u8]) -> Result<Ino, errno::Errno> {
 
     // Control files take precedence over same-named cgroup children
     // (mirrors kernfs: control files cannot be shadowed).
-    if let Some(kind) = control_file_by_name(name) {
+    if let Some(kind) = file_in_node(&data.node, name) {
         return Ok(ino_of_file(&data.node, kind));
     }
 
@@ -1012,8 +1281,8 @@ fn cgroupfs_mkdir(dir: &Inode, name: &[u8], mode: InodeMode) -> Result<Arc<Inode
     let name_str = core::str::from_utf8(name)
         .map_err(|_| errno::Errno::InvalidArgument.as_neg_i32())?;
 
-    // Control-file names are reserved.
-    if control_file_by_name(name).is_some() {
+    // Control-file names are reserved where the file exists.
+    if file_in_node(&data.node, name).is_some() {
         return Err(errno::Errno::FileExists);
     }
 
@@ -1078,6 +1347,9 @@ fn cgroupfs_readdir(inode: &Inode) -> Option<Vec<VfsDirEntry>> {
     });
 
     for (name, kind, _) in CONTROL_FILES.iter() {
+        if ROOT_ONLY_FILES.contains(kind) && node.parent.is_some() {
+            continue;
+        }
         entries.push(VfsDirEntry {
             ino: ino_of_file(node, *kind),
             name: name.as_bytes().to_vec(),
@@ -1108,7 +1380,7 @@ fn cgroupfs_iget(parent: &Inode, name: &[u8], ino: Ino) -> Result<Arc<Inode>, er
     let data = ino_data(parent).ok_or(errno::Errno::NotADirectory)?;
 
     // Control file?
-    if let Some(kind) = control_file_by_name(name) {
+    if let Some(kind) = file_in_node(&data.node, name) {
         if ino == ino_of_file(&data.node, kind) {
             return Ok(make_file_inode(data.node.clone(), kind));
         }

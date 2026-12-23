@@ -80,6 +80,28 @@ pub const ALL_CONTROLLERS: u32 = CTRL_CPU | CTRL_MEMORY | CTRL_PIDS;
 pub const CONTROLLER_NAMES: [&str; 3] = ["cpu", "memory", "pids"];
 
 // ============================================================================
+// Legacy memory-controller interface constants
+// ============================================================================
+//
+// The OH reference kernel extends its memory controller (mm/memcg_control.c
+// and mm/zswapd_control.c): the memory manager service stores a reclaim
+// score and three reclaim ratios per cgroup, and the available-buffer
+// targets system-wide. The names below are the reference's.
+
+/// Largest app score `memory.app_score` accepts (MAX_APP_SCORE).
+pub const MEMCG_MAX_APP_SCORE: u64 = 1000;
+
+/// Largest ratio and refault threshold of `memory.zswapd_single_memcg_param`
+/// (MAX_RATIO, in percent).
+pub const MEMCG_MAX_RATIO: u32 = 100;
+
+/// Values a new memory cgroup starts with (mem_cgroup_css_alloc).
+pub const MEMCG_DEFAULT_APP_SCORE: u64 = 300;
+pub const MEMCG_DEFAULT_MEM2ZRAM_RATIO: u32 = 60;
+pub const MEMCG_DEFAULT_ZRAM2UFS_RATIO: u32 = 10;
+pub const MEMCG_DEFAULT_REFAULT_THRESHOLD: u32 = 50;
+
+// ============================================================================
 // Controller state
 // ============================================================================
 
@@ -103,6 +125,15 @@ pub struct CgroupControllers {
 
     /// pids controller: pids.max task ceiling (LIMIT_MAX = max).
     pub pids_max: AtomicU64,
+
+    /// memory controller, the reference's legacy interface: the reclaim
+    /// score of the cgroup (memory.app_score) and the three values of
+    /// memory.zswapd_single_memcg_param, as written. This kernel has no
+    /// reclaim daemon that acts on them yet.
+    pub memcg_app_score: AtomicU64,
+    pub memcg_ub_mem2zram_ratio: AtomicU32,
+    pub memcg_ub_zram2ufs_ratio: AtomicU32,
+    pub memcg_refault_threshold: AtomicU32,
 }
 
 impl CgroupControllers {
@@ -113,8 +144,55 @@ impl CgroupControllers {
             cpu_period_ns: AtomicU64::new(DEFAULT_CPU_PERIOD_NS),
             memory_max_bytes: AtomicU64::new(LIMIT_MAX),
             pids_max: AtomicU64::new(LIMIT_MAX),
+            memcg_app_score: AtomicU64::new(MEMCG_DEFAULT_APP_SCORE),
+            memcg_ub_mem2zram_ratio: AtomicU32::new(MEMCG_DEFAULT_MEM2ZRAM_RATIO),
+            memcg_ub_zram2ufs_ratio: AtomicU32::new(MEMCG_DEFAULT_ZRAM2UFS_RATIO),
+            memcg_refault_threshold: AtomicU32::new(MEMCG_DEFAULT_REFAULT_THRESHOLD),
         }
     }
+}
+
+// ============================================================================
+// Available-buffer targets (the reference's memory.avail_buffers file)
+// ============================================================================
+
+/// System-wide, not per cgroup, as in the reference: the three buffer
+/// targets in pages, and the swap threshold in megabytes (the reference
+/// keeps it in pages and prints megabytes; this reads the same).
+static AVAIL_BUFFERS: AtomicU32 = AtomicU32::new(0);
+static MIN_AVAIL_BUFFERS: AtomicU32 = AtomicU32::new(0);
+static HIGH_AVAIL_BUFFERS: AtomicU32 = AtomicU32::new(0);
+static FREE_SWAP_THRESHOLD_MB: AtomicU64 = AtomicU64::new(0);
+
+/// The `memory.avail_buffers` write: "buffers min high swap_mb". The reference's
+/// check: the minimum may exceed neither the target nor the high mark, and
+/// the target may not exceed the high mark, except over a zero one.
+pub fn set_avail_buffers(
+    buffers: u32,
+    min_buffers: u32,
+    high_buffers: u32,
+    swap_mb: u64,
+) -> Result<(), i32> {
+    let over = |value: u32, limit: u32| limit != 0 && value > limit;
+    if over(min_buffers, buffers) || over(min_buffers, high_buffers) || over(buffers, high_buffers)
+    {
+        return Err(crate::errno::Errno::InvalidArgument.as_neg_i32());
+    }
+    AVAIL_BUFFERS.store(buffers, Ordering::Release);
+    MIN_AVAIL_BUFFERS.store(min_buffers, Ordering::Release);
+    HIGH_AVAIL_BUFFERS.store(high_buffers, Ordering::Release);
+    FREE_SWAP_THRESHOLD_MB.store(swap_mb, Ordering::Release);
+    Ok(())
+}
+
+/// The `memory.avail_buffers` read: (buffers, min, high, swap_mb).
+pub fn avail_buffers() -> (u32, u32, u32, u64) {
+    (
+        AVAIL_BUFFERS.load(Ordering::Acquire),
+        MIN_AVAIL_BUFFERS.load(Ordering::Acquire),
+        HIGH_AVAIL_BUFFERS.load(Ordering::Acquire),
+        FREE_SWAP_THRESHOLD_MB.load(Ordering::Acquire),
+    )
 }
 
 // ============================================================================
