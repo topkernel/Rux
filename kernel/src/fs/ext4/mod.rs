@@ -3428,6 +3428,15 @@ fn ext4_link_wrapper(dir: &Inode, name: &[u8], target: &Inode) -> i32 {
 
     match namei::ext4_link(fs, dir.ino as u32, target.ino as u32, name) {
         Ok(()) => {
+            // Refresh the PARENT directory's cached Ext4Inode: the entry
+            // went in on disk, and a directory that grew there (a block
+            // appended, or the conversion to an indexed directory) has a
+            // new size. Lookups scan as many blocks as the cached size
+            // says, so the old size made every name past the first block
+            // ENOENT (LTP link05: 999 links, then the first stat failed).
+            // The create, mkdir, symlink and unlink wrappers refresh the
+            // parent; link was the one that did not.
+            refresh_parent_dir_cache(dir, fs);
             // Refresh the target's CACHED Ext4Inode (VFS inode.sb): fstat
             // and stat read links_count through it, and namei::ext4_link
             // only updates the on-disk inode — the stale cache reported
