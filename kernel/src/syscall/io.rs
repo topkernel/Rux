@@ -300,9 +300,12 @@ fn read_file_core(fd: usize, file: &crate::fs::file::File, buf: usize, count: us
     }
     // A direct request is laid out on the blocks of the device or it is
     // EINVAL (direct_io_error); the buffered ext4 reads above never come
-    // here.
-    if let Some(e) = direct_io_error(file, true, file.get_pos(), buf, count) {
-        return e;
+    // here. The flag is the one loaded above, and the position is read
+    // only for a direct descriptor: every other read pays the one test.
+    if flags & crate::fs::file::FileFlags::O_DIRECT != 0 {
+        if let Some(e) = direct_io_error(file, true, file.get_pos(), buf, count) {
+            return e;
+        }
     }
     // GUP O_DIRECT fast path (GUP-DIO): large direct reads on ext4 pin
     // the user pages and DMA straight into them — the staging alloc +
@@ -852,9 +855,14 @@ fn write_file_core(fd: usize, file: &crate::fs::file::File, buf: usize, count: u
     // Regular file or redirected output
     // A direct request of an ext4 file is laid out on the blocks of the
     // device or it is EINVAL (direct_io_error). Asked here, ahead of the
-    // small-count staging, which would serve one odd byte.
-    if let Some(e) = direct_io_error(file, false, file.get_pos(), buf, count) {
-        return e;
+    // small-count staging, which would serve one odd byte. The flag is
+    // the one loaded above, and the position is read only for a direct
+    // descriptor: a write that is not direct pays the one test (Tier 1
+    // reads the in-kernel time of a small write).
+    if flags & crate::fs::file::FileFlags::O_DIRECT != 0 {
+        if let Some(e) = direct_io_error(file, false, file.get_pos(), buf, count) {
+            return e;
+        }
     }
     // Pipe fast path: transfer directly user↔ring (see the
     // matching branch in sys_read). ops was loaded once above for
@@ -1147,8 +1155,16 @@ pub fn sys_writev(args: SyscallArgs) -> i64 {
         return e;
     }
     // A direct vector is checked whole before anything is transferred.
-    if let Some(e) = direct_io_vector_error(&file, false, file.get_pos(), iov_addr, iovcnt) {
-        return e;
+    // The flag first, and the position only for a direct descriptor.
+    if file.flags.load(core::sync::atomic::Ordering::Relaxed)
+        & crate::fs::file::FileFlags::O_DIRECT
+        != 0
+    {
+        if let Some(e) =
+            direct_io_vector_error(&file, false, file.get_pos(), iov_addr, iovcnt)
+        {
+            return e;
+        }
     }
 
     // Datagram writev must gather (Linux semantics): one writev() on a
@@ -1368,8 +1384,16 @@ pub fn sys_readv(args: SyscallArgs) -> i64 {
         return e;
     }
     // A direct vector is checked whole before anything is transferred.
-    if let Some(e) = direct_io_vector_error(&file, true, file.get_pos(), iov_addr, iovcnt) {
-        return e;
+    // The flag first, and the position only for a direct descriptor.
+    if file.flags.load(core::sync::atomic::Ordering::Relaxed)
+        & crate::fs::file::FileFlags::O_DIRECT
+        != 0
+    {
+        if let Some(e) =
+            direct_io_vector_error(&file, true, file.get_pos(), iov_addr, iovcnt)
+        {
+            return e;
+        }
     }
 
     let mut total_read: isize = 0;
@@ -2448,12 +2472,20 @@ pub fn sys_preadv(args: SyscallArgs) -> i64 {
     }
     // A direct vector is checked whole before anything is transferred
     // (one entry alone is checked by the pread that serves it).
+    // The flag through a borrow of the descriptor (get_file_fd_fast):
+    // a vector that is not direct pays that one load.
     if iovcnt > 1 {
-        if let Some(file) = crate::fs::file::get_file_fd_safe(fd) {
-            if let Some(e) =
-                direct_io_vector_error(&file, true, offset as u64, iov_addr, iovcnt)
+        if let Some(fast) = crate::fs::file::get_file_fd_fast(fd) {
+            let file = fast.file();
+            if file.flags.load(core::sync::atomic::Ordering::Relaxed)
+                & crate::fs::file::FileFlags::O_DIRECT
+                != 0
             {
-                return e;
+                if let Some(e) =
+                    direct_io_vector_error(file, true, offset as u64, iov_addr, iovcnt)
+                {
+                    return e;
+                }
             }
         }
     }
@@ -2518,12 +2550,20 @@ pub fn sys_pwritev(args: SyscallArgs) -> i64 {
     }
     // A direct vector is checked whole before anything is transferred
     // (one entry alone is checked by the pwrite that serves it).
+    // The flag through a borrow of the descriptor (get_file_fd_fast):
+    // a vector that is not direct pays that one load.
     if iovcnt > 1 {
-        if let Some(file) = crate::fs::file::get_file_fd_safe(fd) {
-            if let Some(e) =
-                direct_io_vector_error(&file, false, offset as u64, iov_addr, iovcnt)
+        if let Some(fast) = crate::fs::file::get_file_fd_fast(fd) {
+            let file = fast.file();
+            if file.flags.load(core::sync::atomic::Ordering::Relaxed)
+                & crate::fs::file::FileFlags::O_DIRECT
+                != 0
             {
-                return e;
+                if let Some(e) =
+                    direct_io_vector_error(file, false, offset as u64, iov_addr, iovcnt)
+                {
+                    return e;
+                }
             }
         }
     }
