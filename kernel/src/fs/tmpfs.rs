@@ -334,12 +334,15 @@ impl TmpfsNode {
         Ok(())
     }
 
-    /// The check of fallocate(2) (shmem_fallocate): under F_SEAL_WRITE or
-    /// F_SEAL_FUTURE_WRITE nothing is allocated; under F_SEAL_GROW the
-    /// range cannot end past the file's size.
-    pub fn seal_check_fallocate(&self, end: u64) -> Result<(), i32> {
+    /// The checks of fallocate(2) (shmem_fallocate): a punch hole is
+    /// refused under F_SEAL_WRITE or F_SEAL_FUTURE_WRITE; under F_SEAL_GROW
+    /// the range cannot end past the file's size, whatever the mode. A
+    /// plain allocation is not stopped by F_SEAL_WRITE (LTP memfd_create01
+    /// grows a sealed file with it). `punch` says the mode has
+    /// FALLOC_FL_PUNCH_HOLE; `end` is where the range ends.
+    pub fn seal_check_fallocate(&self, punch: bool, end: u64) -> Result<(), i32> {
         let seals = self.seals();
-        if seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0
+        if (punch && seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0)
             || (seals & F_SEAL_GROW != 0 && end > self.file_size())
         {
             return Err(errno::Errno::OperationNotPermitted.as_neg_i32());

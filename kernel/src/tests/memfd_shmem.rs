@@ -155,7 +155,9 @@ pub fn test_memfd_shmem() {
     crate::test_assert_eq!(m.add_seals(F_SEAL_WRITE), Ok(0), "F_SEAL_WRITE is added");
     crate::test_assert_eq!(m.write(b"!"), Err(EPERM), "under F_SEAL_WRITE nothing is written");
     crate::test_assert_eq!(m.truncate(8192), Ok(()), "F_SEAL_WRITE alone leaves the size alone");
-    crate::test_assert_eq!(vfs_fallocate(m.fd, 0, 0, 4096), Err(EPERM), "under F_SEAL_WRITE fallocate fails");
+    crate::test_assert_eq!(vfs_fallocate(m.fd, 0, 0, 16384), Ok(()), "under F_SEAL_WRITE a plain fallocate still allocates");
+    crate::test_assert_eq!(m.size(), 16384, "and the file grew to 16384");
+    crate::test_assert_eq!(vfs_fallocate(m.fd, 0x03, 0, 4096), Err(EPERM), "under F_SEAL_WRITE a punch hole is EPERM");
     crate::test_assert_eq!(node(&m).map(|n| n.seal_check_mmap(false)), Some(Err(EPERM)), "under F_SEAL_WRITE no shared mapping can be made, read-only ones included");
     crate::test_assert_eq!(m.add_seals(F_SEAL_SHRINK), Ok(0), "a file that is already F_SEAL_WRITE can take one more seal");
     let _ = crate::fs::close_file_fd(m.fd);
@@ -166,6 +168,7 @@ pub fn test_memfd_shmem() {
     crate::test_assert_eq!(m.write(b"still"), Err(EPERM), "under F_SEAL_FUTURE_WRITE nothing is written either");
     crate::test_assert_eq!(node(&m).map(|n| n.seal_check_mmap(true)), Some(Err(EPERM)), "under F_SEAL_FUTURE_WRITE a writable shared mapping is refused");
     crate::test_assert_eq!(node(&m).map(|n| n.seal_check_mmap(false)), Some(Ok(())), "under F_SEAL_FUTURE_WRITE a read-only shared mapping is allowed");
+    crate::test_assert_eq!(vfs_fallocate(m.fd, 0x03, 0, 4096), Err(EPERM), "under F_SEAL_FUTURE_WRITE a punch hole is EPERM");
     let _ = crate::fs::close_file_fd(m.fd);
 
     // --- adding F_SEAL_WRITE while the file is mapped ---

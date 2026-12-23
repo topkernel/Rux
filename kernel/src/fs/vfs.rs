@@ -7506,13 +7506,13 @@ pub fn vfs_fallocate(fd: usize, mode: i32, offset: u64, len: u64) -> Result<(), 
         let node = core::mem::ManuallyDrop::new(crate::fs::edges::arc_take(
             inode.private_data.unwrap() as *const crate::fs::tmpfs::TmpfsNode,
         ));
-        // shmem_fallocate looks at the seals before it looks at the mode.
-        node.seal_check_fallocate(offset.saturating_add(len))?;
         if mode & PUNCH_HOLE != 0 {
+            // vfs_fallocate: PUNCH_HOLE without KEEP_SIZE is EINVAL.
             if mode & KEEP_SIZE == 0 {
-                // Linux: PUNCH_HOLE without KEEP_SIZE is EINVAL.
                 return Err(errno::Errno::InvalidArgument.as_neg_i32());
             }
+            // shmem_fallocate: the write seals refuse a punch hole.
+            node.seal_check_fallocate(true, offset.saturating_add(len))?;
             // Clamp to EOF (shmem_punch_range shape): bytes past the
             // logical size are already holes.
             let size = inode.size.load(core::sync::atomic::Ordering::Acquire);
@@ -7520,6 +7520,9 @@ pub fn vfs_fallocate(fd: usize, mode: i32, offset: u64, len: u64) -> Result<(), 
             node.punch_hole(offset as usize, punched as usize);
             return Ok(());
         }
+        // shmem_fallocate: a range that ends past the size is refused
+        // under F_SEAL_GROW; the write seals do not stop an allocation.
+        node.seal_check_fallocate(false, offset.saturating_add(len))?;
         node.fallocate_alloc(offset as usize, len as usize)?;
         if mode & KEEP_SIZE == 0 {
             let end = offset.saturating_add(len);
