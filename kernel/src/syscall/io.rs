@@ -125,6 +125,117 @@ fn sys_read_inner(args: SyscallArgs) -> i64 {
 ///
 /// The user window `buf..buf+count` must be access_ok-validated by the
 /// caller (same contract the sys_read path had at its lookup point).
+/// The logical block size of the disks this port boots from (virtio-blk
+/// sectors): what the reference's bdev_logical_block_size answers for
+/// them, the unit a direct request is laid out in.
+const DIO_BLOCK: usize = 512;
+
+/// Whether a direct read or write of an ext4 file is laid out on the
+/// blocks of the device, as the reference's iomap_dio_bio_iter asks: the
+/// file position, the count and the buffer at multiples of the logical
+/// block size. A request that is not is EINVAL. The staged path used to
+/// serve it as plain I/O (LTP diotest4: a read of one byte, a buffer off
+/// the boundary). `pos` is where the request starts. A read that starts
+/// at or past the end of the file answers 0 before the layout is looked
+/// at (__iomap_dio_rw), so it is not refused.
+fn direct_io_error(
+    file: &crate::fs::file::File,
+    reading: bool,
+    pos: u64,
+    buf: usize,
+    count: usize,
+) -> Option<i64> {
+    let flags = file.flags.load(core::sync::atomic::Ordering::Relaxed);
+    if flags & crate::fs::file::FileFlags::O_DIRECT == 0 || count == 0 {
+        return None;
+    }
+    if !file
+        .get_ops()
+        .is_some_and(|o| core::ptr::eq(o as *const _, &crate::fs::ext4::file::EXT4_FILE_OPS as *const _))
+    {
+        return None;
+    }
+    let size = file.get_inode().map_or(0, |inode| inode.get_size());
+    if reading && pos >= size {
+        return None;
+    }
+    // An appending descriptor writes at the end of the file.
+    let at = if flags & crate::fs::file::FileFlags::O_APPEND != 0 {
+        size as usize
+    } else {
+        pos as usize
+    };
+    if !direct_io_layout(at, buf, count) {
+        return Some(-(errno::EINVAL as i64));
+    }
+    None
+}
+
+/// Whether where a direct request starts, its buffer and its count are
+/// all on block boundaries.
+fn direct_io_layout(pos: usize, buf: usize, count: usize) -> bool {
+    (pos | buf | count) & (DIO_BLOCK - 1) == 0
+}
+
+/// The rule for the entries of a vector (iov_iter_is_aligned): every
+/// buffer on a block boundary, the whole as long as a whole number of
+/// blocks, and so every entry but the last. An empty vector passes.
+pub(crate) fn direct_io_vector_layout(entries: &[(usize, usize)]) -> bool {
+    let Some(&(first, _)) = entries.first() else {
+        return true;
+    };
+    let total = entries
+        .iter()
+        .fold(0usize, |sum, &(_, len)| sum.saturating_add(len));
+    direct_io_layout(0, first, total)
+        && entries.iter().all(|&(base, _)| direct_io_layout(0, base, 0))
+        && entries[..entries.len() - 1]
+            .iter()
+            .all(|&(_, len)| direct_io_layout(0, 0, len))
+}
+
+/// The same for a vector (the reference's iov_iter_is_aligned): every
+/// buffer on a block boundary, and every entry but the last as long as a
+/// whole number of blocks, so that the whole request is. The entries
+/// were validated by the caller; the ones that transfer nothing are
+/// skipped.
+fn direct_io_vector_error(
+    file: &crate::fs::file::File,
+    reading: bool,
+    pos: u64,
+    iov_addr: usize,
+    iovcnt: usize,
+) -> Option<i64> {
+    if file.flags.load(core::sync::atomic::Ordering::Relaxed)
+        & crate::fs::file::FileFlags::O_DIRECT
+        == 0
+    {
+        return None;
+    }
+    let mut entries: alloc::vec::Vec<(usize, usize)> = alloc::vec::Vec::new();
+    for i in 0..iovcnt {
+        let Some(iov) = crate::arch::uaccess_safe::read_user::<Iovec>(
+            iov_addr + i * core::mem::size_of::<Iovec>(),
+        ) else {
+            return Some(-(errno::EFAULT as i64));
+        };
+        let (base, len) = (iov.iov_base as usize, iov.iov_len);
+        if base != 0 && len != 0 {
+            entries.push((base, len));
+        }
+    }
+    let &(first_base, _) = entries.first()?;
+    let total = entries.iter().fold(0usize, |sum, &(_, len)| sum.saturating_add(len));
+    // One direct request over the whole vector: the position and the
+    // total length, then the rule for the entries.
+    direct_io_error(file, reading, pos, first_base, total)?;
+    if direct_io_vector_layout(&entries) {
+        None
+    } else {
+        Some(-(errno::EINVAL as i64))
+    }
+}
+
 fn read_file_core(fd: usize, file: &crate::fs::file::File, buf: usize, count: usize) -> i64 {
     // One flags load + one ops load classify this fd for every gate
     // and fast path below: the mode/O_PATH checks and the O_DIRECT
@@ -186,6 +297,12 @@ fn read_file_core(fd: usize, file: &crate::fs::file::File, buf: usize, count: us
             crate::debug::syscost::note_read_data(&file, n as usize, fd);
         }
         return n;
+    }
+    // A direct request is laid out on the blocks of the device or it is
+    // EINVAL (direct_io_error); the buffered ext4 reads above never come
+    // here.
+    if let Some(e) = direct_io_error(file, true, file.get_pos(), buf, count) {
+        return e;
     }
     // GUP O_DIRECT fast path (GUP-DIO): large direct reads on ext4 pin
     // the user pages and DMA straight into them — the staging alloc +
@@ -367,6 +484,9 @@ pub fn sys_pread64(args: SyscallArgs) -> i64 {
 
     match crate::fs::file::get_file_fd_safe(fd) {
         Some(file) => {
+                if let Some(e) = direct_io_error(&file, true, offset as u64, buf, count) {
+                    return e;
+                }
                 // GUP O_DIRECT fast path (GUP-DIO): the pread twin —
                 // fio's psync engine exercises exactly this entry.
                 // None = staged path below, untouched.
@@ -730,6 +850,12 @@ fn write_file_core(fd: usize, file: &crate::fs::file::File, buf: usize, count: u
     }
 
     // Regular file or redirected output
+    // A direct request of an ext4 file is laid out on the blocks of the
+    // device or it is EINVAL (direct_io_error). Asked here, ahead of the
+    // small-count staging, which would serve one odd byte.
+    if let Some(e) = direct_io_error(file, false, file.get_pos(), buf, count) {
+        return e;
+    }
     // Pipe fast path: transfer directly user↔ring (see the
     // matching branch in sys_read). ops was loaded once above for
     // the UART check — the is_X_file() helpers re-read the cell.
@@ -1020,6 +1146,10 @@ pub fn sys_writev(args: SyscallArgs) -> i64 {
     if let Some(e) = validate_iov_entries(iov_addr, iovcnt) {
         return e;
     }
+    // A direct vector is checked whole before anything is transferred.
+    if let Some(e) = direct_io_vector_error(&file, false, file.get_pos(), iov_addr, iovcnt) {
+        return e;
+    }
 
     // Datagram writev must gather (Linux semantics): one writev() on a
     // SOCK_DGRAM/SOCK_SEQPACKET unix socket is ONE datagram built from
@@ -1235,6 +1365,10 @@ pub fn sys_readv(args: SyscallArgs) -> i64 {
     // readv returns 0 instead of EFAULT; the reference never blocks on
     // it either).
     if let Some(e) = validate_iov_entries(iov_addr, iovcnt) {
+        return e;
+    }
+    // A direct vector is checked whole before anything is transferred.
+    if let Some(e) = direct_io_vector_error(&file, true, file.get_pos(), iov_addr, iovcnt) {
         return e;
     }
 
@@ -2150,6 +2284,9 @@ pub fn sys_pwrite64(args: SyscallArgs) -> i64 {
 
     match crate::fs::file::get_file_fd_safe(fd) {
         Some(file) => {
+            if let Some(e) = direct_io_error(&file, false, offset as u64, buf, count) {
+                return e;
+            }
             // ext4 buffered fast path (BUFW-2X, the pwrite twin of
             // write_file_core's): plain buffered pwrites on ext4 copy
             // user→page-cache-frame directly — the generic loop below
@@ -2309,6 +2446,17 @@ pub fn sys_preadv(args: SyscallArgs) -> i64 {
     if let Some(e) = validate_iov_entries(iov_addr, iovcnt) {
         return e;
     }
+    // A direct vector is checked whole before anything is transferred
+    // (one entry alone is checked by the pread that serves it).
+    if iovcnt > 1 {
+        if let Some(file) = crate::fs::file::get_file_fd_safe(fd) {
+            if let Some(e) =
+                direct_io_vector_error(&file, true, offset as u64, iov_addr, iovcnt)
+            {
+                return e;
+            }
+        }
+    }
 
     let mut total_read: isize = 0;
     // Each successive iov reads from the advancing offset (previously every
@@ -2367,6 +2515,17 @@ pub fn sys_pwritev(args: SyscallArgs) -> i64 {
     // parity; see iov_entry_error).
     if let Some(e) = validate_iov_entries(iov_addr, iovcnt) {
         return e;
+    }
+    // A direct vector is checked whole before anything is transferred
+    // (one entry alone is checked by the pwrite that serves it).
+    if iovcnt > 1 {
+        if let Some(file) = crate::fs::file::get_file_fd_safe(fd) {
+            if let Some(e) =
+                direct_io_vector_error(&file, false, offset as u64, iov_addr, iovcnt)
+            {
+                return e;
+            }
+        }
     }
 
     let mut total_written: isize = 0;
