@@ -382,8 +382,10 @@ fn tick_nohz_stop_sched_tick(cpu: usize, now: u64, grid: u64) {
     } else {
         // tick_nohz_retain_tick(): the reference's periodic tick is a
         // forwarded hrtimer that re-arms itself; this tree's LAPIC is
-        // one-shot, so the retain case re-arms the grid glue here.
-        crate::drivers::timer::set_next_trigger();
+        // one-shot, so the retain case re-arms the grid glue here, for
+        // the grid point after `now` (the interrupt's own time when it
+        // noted one: see tick_nohz_full_update_tick).
+        crate::drivers::timer::set_next_trigger_at(now);
     }
 }
 
@@ -459,18 +461,27 @@ pub fn nohz_full_setup(arg: &str) {
 }
 
 /// static void tick_nohz_full_update_tick(ts) — first gate is the
-/// reference's `if (!tick_nohz_full_cpu(...)) return;`.
-pub fn tick_nohz_full_update_tick(cpu: usize) {
+/// reference's `if (!tick_nohz_full_cpu(...)) return;`. `irq_now`: the
+/// time the timer interrupt noted at its entry, 0 when there is none.
+pub fn tick_nohz_full_update_tick(cpu: usize, irq_now: u64) {
+    // Not a full-dynticks CPU: keep the plain grid-glue arm — the
+    // LAPIC is one-shot, so every tick fire MUST re-arm. This is
+    // the pre-nohz behavior, unchanged for CPUs outside the
+    // nohz_full mask (the reference's non-nohz_full CPUs likewise
+    // keep their periodic tick). `irq_now` is the timer interrupt's
+    // own time when it noted one: the reference's `tick_nohz_handler`
+    // forwards the tick from the interrupt's time (hrtimer_forward),
+    // and so does the grid glue (drivers/timer/x86_64.rs,
+    // `set_next_trigger_at`); without a note the clock is read here.
     if !tick_nohz_full_cpu(cpu) {
-        // Not a full-dynticks CPU: keep the plain grid-glue arm — the
-        // LAPIC is one-shot, so every tick fire MUST re-arm. This is
-        // the pre-nohz behavior, unchanged for CPUs outside the
-        // nohz_full mask (the reference's non-nohz_full CPUs likewise
-        // keep their periodic tick).
-        crate::drivers::timer::set_next_trigger();
+        if irq_now != 0 {
+            crate::drivers::timer::set_next_trigger_at(irq_now);
+        } else {
+            crate::drivers::timer::set_next_trigger();
+        }
         return;
     }
-    let now = crate::drivers::timer::read_time();
+    let now = if irq_now != 0 { irq_now } else { crate::drivers::timer::read_time() };
     let grid = grid_period();
     tick_nohz_full_update_tick_at(cpu, now, grid);
 }
@@ -489,7 +500,7 @@ pub fn tick_nohz_irq_exit() {
     // decides for both paths here: solo/idle → stop at the next event;
     // a dependency present → resume the periodic tick. Non-full CPUs
     // keep the grid glue (the gate inside full_update_tick).
-    tick_nohz_full_update_tick(cpu);
+    tick_nohz_full_update_tick(cpu, crate::timer::take_timer_irq_entry());
 }
 
 /// void tick_nohz_idle_enter(void) — set inidle (state stamp; the stop

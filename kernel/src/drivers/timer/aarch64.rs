@@ -112,9 +112,18 @@ pub fn coarse_ns_since_boot() -> u64 {
 #[inline]
 fn increment_jiffies() {
     let now = read_time();
+    // The grid origin is the period's multiple at or before the time of
+    // the first call, so that a jiffy ends where a tick is armed for
+    // (timer::jiffy_grid_origin; the x86_64 twin has the measured cost
+    // of the bare first-call time).
     if JIFFIES_BASE.load(Ordering::Acquire) == 0 {
         JIFFIES_BASE
-            .compare_exchange(0, now, Ordering::AcqRel, Ordering::Acquire)
+            .compare_exchange(
+                0,
+                crate::timer::jiffy_grid_origin(now, ticks_per_period()),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
             .ok();
     }
     let base = JIFFIES_BASE.load(Ordering::Acquire);
@@ -163,9 +172,17 @@ pub fn monotonic_ns_since_boot() -> u64 {
 /// Set next timer interrupt, aligned to the NOMINAL tick grid but never
 /// later than the earliest high-resolution deadline (riscv64 twin logic)
 pub fn set_next_trigger() {
+    set_next_trigger_at(read_time());
+}
+
+/// `set_next_trigger` with the clock reading taken beforehand. The tick
+/// code of timer/nohz.rs, compiled on every architecture, arms the clock
+/// in this form; this hart's interrupt re-arms at the start of its
+/// handler, from a reading of its own.
+pub fn set_next_trigger_at(now: u64) {
     let current = read_time();
     let tpp = ticks_per_period();
-    let mut deadline = (current / tpp + 1) * tpp;
+    let mut deadline = (now / tpp + 1) * tpp;
     let hres = crate::timer::hres_next_deadline();
     if hres < deadline {
         deadline = hres.max(current + 1);

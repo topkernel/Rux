@@ -147,6 +147,56 @@ pub fn hres_next_deadline() -> u64 {
     HRES_NEXT.load(Ordering::Acquire)
 }
 
+/// The origin of the jiffy grid for a first call at `now`: the period's
+/// multiple at or before it, so that a jiffy ends where a tick is armed
+/// for. The reference aligns the two the same way
+/// (tick_init_jiffy_update: "Ensure that the tick is aligned to a
+/// multiple of TICK_NSEC"). From the bare time of that call the two
+/// grids were apart by the call's offset into its period, a jiffy
+/// ended that much after every tick, and a tick whose handler read the
+/// clock before then saw the old jiffy: its tick duty was skipped and
+/// its jiffy timers waited for the next tick (2026-12-23, x86_64: 43 of
+/// the 345 ticks of one boot ran no jiffy timer; every `select` timeout
+/// longer than one re-check slice slept over by a tick in some of its
+/// runs). 0 when `now` lies in the period at the clock's zero, which
+/// leaves the "not established" mark of the callers as it is.
+pub const fn jiffy_grid_origin(now: u64, period: u64) -> u64 {
+    (now / period) * period
+}
+
+/// The time read at the entry of the timer interrupt a CPU is handling
+/// (0: none noted). A timer handler that derives jiffies from the clock
+/// (the x86_64 LAPIC path) notes its interrupt's own time here; the
+/// re-arm at that interrupt's exit takes it back
+/// (`take_timer_irq_entry`) and names the grid point after it, not the
+/// one after a later read of the clock (drivers/timer/x86_64.rs,
+/// `set_next_trigger_at`). The cell belongs to the CPU alone: it is
+/// written in the interrupt and read once at that interrupt's exit, with
+/// interrupts off on that CPU from one to the other.
+static TIMER_IRQ_NOW: [AtomicU64; crate::config::MAX_CPUS] =
+    [const { AtomicU64::new(0) }; crate::config::MAX_CPUS];
+
+/// The timer interrupt entering on this CPU read the clock as `now`.
+pub fn note_timer_irq_entry(now: u64) {
+    let cpu = crate::arch::cpu_id() as usize;
+    if cpu < crate::config::MAX_CPUS {
+        TIMER_IRQ_NOW[cpu].store(now, Ordering::Relaxed);
+    }
+}
+
+/// The time the timer interrupt in service on this CPU noted, and the
+/// note cleared. 0 when the interrupt leaving was not a timer interrupt
+/// (an IPI's exit runs the same re-arm path) or the architecture notes
+/// none: the caller then reads the clock itself.
+pub fn take_timer_irq_entry() -> u64 {
+    let cpu = crate::arch::cpu_id() as usize;
+    if cpu < crate::config::MAX_CPUS {
+        TIMER_IRQ_NOW[cpu].swap(0, Ordering::Relaxed)
+    } else {
+        0
+    }
+}
+
 /// Derive an hres entry's first-check jiffy from its precise time-CSR
 /// deadline via the timer driver's exact grid mapping. The wheel routes
 /// hres entries by this value — callers' jiffy parameters stay

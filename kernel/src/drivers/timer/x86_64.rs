@@ -494,20 +494,47 @@ pub fn set_timer(deadline: u64) {
 /// re-evaluation path (the PIT-fallback tail and the early
 /// hres-sleep re-arm; the latter now routes through tick_nohz as well).
 pub fn set_next_trigger() {
+    set_next_trigger_at(read_time());
+}
+
+/// The grid point after `t` (review批次8 discipline): rounding UP to
+/// the next grid multiple keeps handler latency out of the cadence.
+#[inline]
+pub const fn next_grid_after(t: u64) -> u64 {
+    (t / TIME_SLICE_TICKS + 1) * TIME_SLICE_TICKS
+}
+
+/// `set_next_trigger` with the clock read taken beforehand: the timer
+/// interrupt's exit passes the time read at the interrupt's entry.
+///
+/// The reference's tick is an hrtimer that `tick_nohz_handler` forwards
+/// from the interrupt's own time (`hrtimer_forward(&ts->sched_timer,
+/// now, tick_period)`), never from a later read of the clock, and a
+/// clock event the device delivered before that expiry is programmed
+/// for the same expiry again. Two cases hang on that here. (1) An
+/// interrupt delivered a little before its grid point: jiffies are
+/// derived from the entry time and stay at the old value, so that
+/// interrupt runs no tick duty; from its entry time the re-arm names
+/// that same point again and the tick runs when the clock reaches it,
+/// where a fresh read taken after the clock crossed the point would
+/// name the one after it. (2) A handler that overran the next grid
+/// point (the host held the virtual machine for a period or more):
+/// that point lies behind, and it is armed just after the present, so
+/// the interrupt comes at once and the tick is not lost.
+pub fn set_next_trigger_at(now: u64) {
     if !timebase_precise() {
         return;
     }
-    // Grid-glued (review批次8 discipline): round UP to the next grid
-    // multiple so handler latency never accumulates into the cadence.
     let current = read_time();
-    let mut deadline = (current / TIME_SLICE_TICKS + 1) * TIME_SLICE_TICKS;
+    let mut deadline = next_grid_after(now);
     let hres = crate::timer::hres_next_deadline();
     if hres < deadline {
-        // Never arm in the past (a WRMSR count of 0 disarms; clamp to
-        // just-after-now so an already-expired hres deadline fires at
-        // once and the softirq sweep delivers it).
-        deadline = hres.max(current + 1);
+        deadline = hres;
     }
+    // Never arm in the past (a WRMSR count of 0 disarms; clamp to
+    // just-after-now so an already-expired hres deadline fires at
+    // once and the softirq sweep delivers it).
+    deadline = deadline.max(current + 1);
     set_timer(deadline);
 }
 
@@ -553,12 +580,19 @@ pub fn pre_hpet_time() -> u64 {
 /// 0 marks an hres-only fire — a deadline between grid ticks — which
 /// the trap handler turns into the light no-tick-duty exit).
 #[inline]
-fn increment_jiffies_from_timebase() -> u64 {
-    let now = read_time();
-    // Establish the grid origin on the first call.
+fn increment_jiffies_from_timebase(now: u64) -> u64 {
+    // Establish the grid origin on the first call: the period's
+    // multiple at or before `now`, so that a jiffy ends where a tick is
+    // armed for (timer::jiffy_grid_origin carries the rule and what the
+    // bare first-call time cost).
     if JIFFIES_BASE.load(Ordering::Acquire) == 0 {
         JIFFIES_BASE
-            .compare_exchange(0, now, Ordering::AcqRel, Ordering::Acquire)
+            .compare_exchange(
+                0,
+                crate::timer::jiffy_grid_origin(now, TIME_SLICE_TICKS),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
             .ok();
     }
     let base = JIFFIES_BASE.load(Ordering::Acquire);
@@ -592,9 +626,15 @@ pub fn timer_interrupt_handler() -> u64 {
             crate::timer::ww_note_tick_arrival(cpu);
         }
     }
+    // The interrupt's own time, read once at the entry (the reference's
+    // hrtimer_interrupt does the same): jiffies are derived from it, and
+    // the re-arm at the interrupt's exit takes its grid point from it
+    // through `timer::note_timer_irq_entry` (see set_next_trigger_at).
+    let irq_now = read_time();
+    crate::timer::note_timer_irq_entry(irq_now);
     let advanced = if timebase_precise() {
         // LAPIC-timer phase: idempotent, multi-CPU-safe jiffies.
-        increment_jiffies_from_timebase()
+        increment_jiffies_from_timebase(irq_now)
     } else {
         // PIT phase: the free-running channel 0 makes every IRQ exactly
         // one tick (single-CPU boot fallback).

@@ -611,6 +611,8 @@ pub mod rtc_cmos;
 // x86_64 only, see the call site in run_all_tests.
 #[cfg(all(feature = "unit-test", feature = "x86_64"))]
 pub mod wake_timer_state;
+#[cfg(all(feature = "unit-test", feature = "x86_64"))]
+pub mod tick_rearm;
 #[cfg(feature = "unit-test")]
 pub mod timer_wheel;
 #[cfg(feature = "unit-test")]
@@ -1178,6 +1180,11 @@ pub fn run_all_tests() {
     // the minimal-system boot, not this suite.
     #[cfg(feature = "x86_64")]
     wake_timer_state::test_wake_timer_state();
+
+    // The jiffy grid and the tick grid of the timer, and the point its
+    // interrupt's exit arms the clock for (tests/tick_rearm.rs).
+    #[cfg(feature = "x86_64")]
+    tick_rearm::test_tick_rearm();
 
     test_group_start("timer-wheel");
     timer_wheel::test_timer_wheel();
