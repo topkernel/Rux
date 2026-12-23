@@ -263,6 +263,24 @@ fn iface_find(name: &str) -> Option<u32> {
     IFACES.lock().iter().find(|i| i.name == name).map(|i| i.index)
 }
 
+/// Find an interface by index (presented indices only).
+fn iface_name_by_index(index: u32) -> Option<&'static str> {
+    iface_init_locked();
+    IFACES.lock().iter().find(|i| i.index == index).map(|i| i.name)
+}
+
+/// SIOCGIFNAME's answer written into the request: the interface of the
+/// index in the union names itself in the first 16 bytes, zero padded.
+/// Err(ENODEV) for an index no interface has (the reference's dev_ifname;
+/// the libc of the image turns that into ENXIO for if_indextoname).
+pub(crate) fn ifreq_name_by_index(ifreq: &mut [u8; IFREQ_SIZE]) -> Result<(), i32> {
+    let index = u32::from_le_bytes([ifreq[16], ifreq[17], ifreq[18], ifreq[19]]);
+    let name = iface_name_by_index(index).ok_or(constants::ENODEV)?;
+    ifreq[..16].fill(0);
+    ifreq[..name.len()].copy_from_slice(name.as_bytes());
+    Ok(())
+}
+
 /// Get the primary address of an interface.
 pub fn iface_get_addr(index: u32) -> Option<u32> {
     iface_init_locked();
@@ -1827,6 +1845,8 @@ const SIOCGIFMTU: u32 = 0x8921;
 const SIOCGIFHWADDR: u32 = 0x8927;
 /// SIOCGIFINDEX (0x8933)
 const SIOCGIFINDEX: u32 = 0x8933;
+/// SIOCGIFNAME (0x8910)
+const SIOCGIFNAME: u32 = 0x8910;
 /// SIOCDIFADDR (0x8936) — ifconfig `del`
 const SIOCDIFADDR: u32 = 0x8936;
 /// SIOCGIFTXQLEN (0x8942)
@@ -1843,7 +1863,7 @@ const SIOCADDRT: u32 = 0x890B;
 const SIOCDELRT: u32 = 0x890C;
 
 /// sizeof(struct ifreq) on 64-bit Linux/musl (name[16] + 24-byte union).
-const IFREQ_SIZE: usize = 40;
+pub(crate) const IFREQ_SIZE: usize = 40;
 /// sizeof(struct rtentry) on LP64 (see net_if_ioctl's SIOCADDRT comment).
 const RTENTRY_SIZE: usize = 112;
 
@@ -1867,6 +1887,7 @@ pub fn is_if_ioctl(request: u32) -> bool {
             | SIOCGIFMTU
             | SIOCGIFHWADDR
             | SIOCGIFINDEX
+            | SIOCGIFNAME
             | SIOCDIFADDR
             | SIOCGIFTXQLEN
             | SIOCSIFTXQLEN
@@ -2061,6 +2082,21 @@ pub fn net_if_ioctl(request: u32, arg: usize) -> i64 {
     // over ENODEV, matching the reference order).
     if is_if_write_ioctl(request) && !crate::security::capable(crate::security::CAP_NET_ADMIN) {
         return -(constants::EPERM as i64);
+    }
+    // SIOCGIFNAME runs the other way round from the rest: the index comes
+    // in the union and the name goes back to the head of the structure.
+    if request == SIOCGIFNAME {
+        return match ifreq_name_by_index(&mut ifreq) {
+            Ok(()) => {
+                // SAFETY: access_ok(IFREQ_SIZE) validated; exception-table copy.
+                if ua::copy_out(arg, &ifreq[..]) != 0 {
+                    -(constants::EFAULT as i64)
+                } else {
+                    0
+                }
+            }
+            Err(e) => -(e as i64),
+        };
     }
     let name_len = ifreq[..16].iter().position(|&c| c == 0).unwrap_or(16);
     let name = match core::str::from_utf8(&ifreq[..name_len]) {
