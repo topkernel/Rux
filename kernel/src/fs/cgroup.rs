@@ -931,13 +931,40 @@ fn ensure_file_iattr(node: &CgroupNode) {
     if node.file_iattr.lock().is_some() {
         return;
     }
-    let table: Box<[CgroupIattr]> = (0..CONTROL_FILES.len())
-        .map(|_| CgroupIattr::new())
-        .collect();
+    // One slot per file kind. A kind is the file's inode offset, so the
+    // last file's kind is the number of files: a table of one entry per
+    // file had no slot for it and its chmod and chown were dropped
+    // (memory.pressure_level of the OH image, whose chmod init makes).
+    let kinds = CONTROL_FILES
+        .iter()
+        .map(|&(_, kind, _)| kind as usize)
+        .max()
+        .unwrap_or(0)
+        + 1;
+    let table: Box<[CgroupIattr]> = (0..kinds).map(|_| CgroupIattr::new()).collect();
     let mut slot = node.file_iattr.lock();
     if slot.is_none() {
         *slot = Some(table);
     }
+}
+
+/// The chmod one control file of `node` carries (0: none was stored).
+#[cfg(feature = "unit-test")]
+pub(crate) fn control_file_mode(node: &CgroupNode, kind: CgroupFileKind) -> u32 {
+    load_iattr(node, kind).map_or(0, |(mode, _, _)| mode)
+}
+
+/// Store the chmod of one control file of `node`, as the setattr path does.
+#[cfg(feature = "unit-test")]
+pub(crate) fn set_control_file_mode(node: &CgroupNode, kind: CgroupFileKind, mode: u32) {
+    ensure_file_iattr(node);
+    update_iattr(node, kind, |ia| ia.mode.store(mode, Ordering::Relaxed));
+}
+
+/// Every control file of a cgroup directory: its name and its kind.
+#[cfg(feature = "unit-test")]
+pub(crate) fn control_files() -> impl Iterator<Item = (&'static str, CgroupFileKind)> {
+    CONTROL_FILES.iter().map(|&(name, kind, _)| (name, kind))
 }
 
 /// Leak a CgroupInoData box and return the raw pointer for inode.private_data.

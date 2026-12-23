@@ -858,6 +858,8 @@ pub fn run_all_tests() {
     // cgroup.procs migration permission with the opener's credentials:
     // kernel/src/tests/cgroup_membership.rs.
     cgroup_membership::test_cgroup_procs_write_permission();
+    // Every control file keeps its chmod (kernel/src/tests/cgroup_membership.rs).
+    cgroup_membership::test_cgroup_control_file_attrs();
     // timerfd_create clockid set (kernel/src/tests/timerfd_clockids.rs).
     timerfd_clockids::test_timerfd_clockids();
 

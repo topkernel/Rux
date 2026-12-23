@@ -302,3 +302,40 @@ pub fn test_cgroup_procs_write_permission() {
         let _ = cgroup::cgroup_rmdir(parent, name);
     }
 }
+
+/// Every control file keeps its chmod. The table that stores them is
+/// indexed by the file's kind, and the last file's kind is the number of
+/// files: with one slot per file that file had none, and the chmod init
+/// makes of memory.pressure_level on the OH image was dropped.
+pub fn test_cgroup_control_file_attrs() {
+    test_group_start("cgroup control file attributes");
+
+    let root = match cgroup_root() {
+        Some(r) => r,
+        None => {
+            test_skip("cgroup control file attributes", "cgroup root not initialized");
+            return;
+        }
+    };
+    let mut total = 0usize;
+    let mut kept = 0usize;
+    let mut lost = "";
+    for (name, kind) in crate::fs::cgroup::control_files() {
+        total += 1;
+        crate::fs::cgroup::set_control_file_mode(&root, kind, 0o600);
+        if crate::fs::cgroup::control_file_mode(&root, kind) == 0o600 {
+            kept += 1;
+        } else {
+            lost = name;
+        }
+        crate::fs::cgroup::set_control_file_mode(&root, kind, 0);
+    }
+    if kept == total {
+        test_pass("cgroup attributes: every control file keeps its chmod");
+    } else {
+        test_fail(
+            "cgroup attributes: every control file keeps its chmod",
+            &alloc::format!("{} of {} kept, {} lost", kept, total, lost),
+        );
+    }
+}
