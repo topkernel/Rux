@@ -438,6 +438,8 @@ pub mod mmap_fd_order;
 #[cfg(feature = "unit-test")]
 pub mod link_dir_cache;
 #[cfg(feature = "unit-test")]
+pub mod rename_dir_cache;
+#[cfg(feature = "unit-test")]
 pub mod shm_remap_pages;
 #[cfg(feature = "unit-test")]
 pub mod ext4_instance_registry;
@@ -980,6 +982,7 @@ pub fn run_all_tests() {
     mmap_fd_order::test_mmap_fd_order();
     link_dir_cache::test_link_dir_cache();
     link_dir_cache::test_link_one_inode();
+    rename_dir_cache::test_rename_dir_cache();
     shm_remap_pages::test_shm_remap_pages();
     ext4_instance_registry::test_ext4_instance_registry();
     exit_autoreap::test_exit_autoreap();

@@ -3514,7 +3514,21 @@ fn ext4_rename_wrapper(old_dir: &Inode, old_name: &[u8], new_dir: &Inode, new_na
     };
 
     match namei::ext4_rename(fs, old_dir.ino as u32, old_name, new_dir.ino as u32, new_name) {
-        Ok(()) => 0,
+        Ok(()) => {
+            // Both directories' cached Ext4Inodes are refreshed: the
+            // destination may have grown with the entry (a block appended,
+            // or the conversion to an indexed directory once the first
+            // block is full), and the lookup scans as many blocks as the
+            // cached size says. The moved name itself is found through
+            // its moved dentry; the others and the stat of the directory
+            // read the cached copy. A directory renamed into itself is
+            // refreshed once.
+            refresh_parent_dir_cache(old_dir, fs);
+            if !core::ptr::eq(old_dir, new_dir) {
+                refresh_parent_dir_cache(new_dir, fs);
+            }
+            0
+        }
         Err(e) => e,
     }
 }
