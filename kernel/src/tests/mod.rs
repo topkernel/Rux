@@ -558,6 +558,8 @@ pub mod stub_devices;
 pub mod opath_device;
 pub mod ptrace_peek;
 pub mod memfd_shmem;
+#[cfg(feature = "unit-test")]
+pub mod memfd_reopen;
 // ===== the size of the next message on an AF_UNIX socket =====
 #[cfg(feature = "unit-test")]
 pub mod unix_msg_size;
@@ -1283,6 +1285,7 @@ pub fn run_all_tests() {
     // seals are the shmem seals (tests/memfd_shmem.rs): what each seal
     // stops, and what it leaves alone.
     memfd_shmem::test_memfd_shmem();
+    memfd_reopen::test_memfd_reopen();
     // The size of the next message on an AF_UNIX socket and the
     // credentials of an accepted connection (tests/unix_msg_size.rs):
     // systemd-udevd's control channel depends on all three answers.

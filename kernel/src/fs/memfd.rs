@@ -14,9 +14,12 @@
 //! the same pages, a page never written reads as zero, and what a mapper
 //! stores is what read(2) returns.
 //!
-//! The file has no dentry and is not in the icache: it is reachable
-//! through the returned descriptor (and dup/fork of it) only, so opening
-//! it again through /proc/self/fd is not supported.
+//! The file has a dentry of its own, unhashed and without a parent (the
+//! reference's `alloc_file_pseudo`), and is not in the icache. The magic
+//! link of its descriptor, /proc/<pid>/fd/<n>, lands on that dentry, so
+//! the file can be opened again through the path; the two descriptors
+//! share the node and its seals. Until 2026-12-24 the file had no dentry
+//! and that open answered EACCES (LTP memfd_create01).
 //!
 //! Seals (F_ADD_SEALS / F_GET_SEALS) live on the node, as the reference
 //! keeps them on the shmem inode; tmpfs.rs has the checks that read them
@@ -59,26 +62,35 @@ pub fn is_memfd_file(file: &File) -> bool {
 }
 
 /// Build the file of a memfd around `node` (the reference's
-/// alloc_file_pseudo with O_RDWR and the shmem file operations). `flags`
-/// are the memfd_create flags; MFD_NONBLOCK maps onto O_NONBLOCK.
-fn memfd_file(node: &Arc<tmpfs::TmpfsNode>, flags: u32) -> Arc<File> {
+/// alloc_file_pseudo with O_RDWR and the shmem file operations): the file
+/// carries a dentry of its own, unhashed and without a parent, named the
+/// way the reference shows the file ("/memfd:<name> (deleted)"). The
+/// magic link /proc/<pid>/fd/<n> of the descriptor jumps to it, so the
+/// file can be opened again through that path. `flags` are the
+/// memfd_create flags; MFD_NONBLOCK maps onto O_NONBLOCK.
+fn memfd_file(node: &Arc<tmpfs::TmpfsNode>, name: &[u8], flags: u32) -> Arc<File> {
     let inode = tmpfs::tmpfs_make_inode(node);
     let mut file_flags = FileFlags::O_RDWR;
     if flags & MFD_NONBLOCK != 0 {
         file_flags |= FileFlags::O_NONBLOCK;
     }
+    let dentry = Arc::new(crate::fs::dentry::Dentry::new(alloc::format!(
+        "memfd:{} (deleted)",
+        alloc::string::String::from_utf8_lossy(name)
+    )));
+    dentry.set_inode(inode.clone());
     let file = Arc::new(File::new(FileFlags::new(file_flags)));
     file.set_inode(inode);
+    file.set_dentry(dentry);
     file.set_ops(&tmpfs::TMPFS_FILE_OPS);
     file
 }
 
 /// Create an anonymous memory file and install it as a new fd.
 ///
-/// `name` is advisory (the reference shows it as "/memfd:<name>
-/// (deleted)"; this kernel has no dentry for the file, so the name is
-/// kept in the registry below for the diagnostic printers). Returns the
-/// fd.
+/// `name` is advisory: the reference shows it as "/memfd:<name>
+/// (deleted)", and the dentry of the file carries that name. The registry
+/// below keeps it for the diagnostic printers too. Returns the fd.
 pub fn memfd_create(name: &[u8], flags: u32) -> Result<usize, i32> {
     // The reference kernel reads the name with strnlen_user() bounded by
     // MFD_NAME_MAX_LEN + 1 and rejects a longer name with EINVAL.
@@ -129,7 +141,7 @@ pub fn memfd_create(name: &[u8], flags: u32) -> Result<usize, i32> {
     };
     node.set_seals(seals);
 
-    let file = memfd_file(&node, flags);
+    let file = memfd_file(&node, name, flags);
     memfd_name_record(node.ino, name);
 
     // get_file_fd_install only inserts the fully initialized File into
