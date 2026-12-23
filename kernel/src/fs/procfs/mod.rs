@@ -865,6 +865,11 @@ self.create_dynamic_file("cgroups", || {
             sysctl::generate_uuid,
             self.alloc_ino(),
         )));
+        random.add_child(Arc::new(ProcFSNode::new_dynamic_file(
+            b"entropy_avail".to_vec(),
+            sysctl::generate_entropy_avail,
+            self.alloc_ino(),
+        )));
         kernel.add_child(Arc::new(ProcFSNode::new_dynamic_file(
             b"threads-max".to_vec(),
             sysctl::generate_threads_max,

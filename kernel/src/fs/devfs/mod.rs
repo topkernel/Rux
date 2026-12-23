@@ -558,6 +558,122 @@ pub(crate) static RANDDEV_OPS: crate::fs::file::FileOps = crate::fs::file::FileO
     .splice(true, true)
     .build();
 
+/// The entropy the random nodes credit their input pool with, in bits:
+/// the figure of the reference once its pool is credited, which is the
+/// state of a running system. RNDGETENTCNT and
+/// /proc/sys/kernel/random/entropy_avail report the same number, and a
+/// caller may compare them (LTP ioctl07).
+pub const RANDOM_ENTROPY_BITS: u32 = 256;
+
+const RNDGETENTCNT: u32 = 0x8004_5200; // _IOR('R', 0x00, int)
+const RNDADDTOENTCNT: u32 = 0x4004_5201; // _IOW('R', 0x01, int)
+const RNDADDENTROPY: u32 = 0x4008_5203; // _IOW('R', 0x03, int[2])
+const RNDCLEARPOOL: u32 = 0x5204; // _IO('R', 0x04)
+const RNDZAPENTCNT: u32 = 0x5205; // _IO('R', 0x05)
+const RNDRESEEDCRNG: u32 = 0x5207; // _IO('R', 0x07)
+
+/// The ioctls of the random nodes, by the File's ops identity. The
+/// reference's `random_ioctl`: RNDGETENTCNT hands out the count; the
+/// others ask for CAP_SYS_ADMIN; a request the nodes do not know is
+/// EINVAL, not ENOTTY.
+pub(crate) fn rand_file_ioctl(
+    file: &crate::fs::File,
+    request: u32,
+    arg: usize,
+) -> Option<i64> {
+    let ops = file.get_ops()?;
+    if !core::ptr::eq(ops as *const _, &RANDDEV_OPS as *const _) {
+        return None;
+    }
+    Some(rand_ioctl(request, arg))
+}
+
+fn rand_ioctl(request: u32, arg: usize) -> i64 {
+    use crate::errno::constants::{EFAULT, EINVAL, EPERM};
+    let is_admin = || crate::security::capable(crate::security::CAP_SYS_ADMIN);
+    match request {
+        RNDGETENTCNT => {
+            if crate::arch::uaccess_safe::UserPtr::new(arg).write(RANDOM_ENTROPY_BITS) {
+                0
+            } else {
+                -(EFAULT as i64)
+            }
+        }
+        RNDADDTOENTCNT => {
+            if !is_admin() {
+                return -(EPERM as i64);
+            }
+            match crate::arch::uaccess_safe::UserPtr::<i32>::new(arg).read() {
+                None => -(EFAULT as i64),
+                // The pool is credited in full: crediting more has no effect.
+                Some(count) if count < 0 => -(EINVAL as i64),
+                Some(_) => 0,
+            }
+        }
+        RNDADDENTROPY => {
+            if !is_admin() {
+                return -(EPERM as i64);
+            }
+            let count = crate::arch::uaccess_safe::UserPtr::<i32>::new(arg).read();
+            let length = crate::arch::uaccess_safe::UserPtr::<i32>::new(arg.wrapping_add(4)).read();
+            let (Some(count), Some(len)) = (count, length) else {
+                return -(EFAULT as i64);
+            };
+            if count < 0 {
+                return -(EINVAL as i64);
+            }
+            // A length is taken as the reference takes a length of a read:
+            // capped at MAX_RW_COUNT, a negative one included.
+            let len = (len as isize as usize).min(crate::arch::uaccess::MAX_RW_COUNT);
+            // The bytes are folded into the state the nodes read from, in
+            // pieces, and every byte must be there.
+            let mut done = 0usize;
+            let mut piece = [0u8; 64];
+            while done < len {
+                let take = core::cmp::min(len - done, piece.len());
+                let uncopied = crate::arch::uaccess_safe::UserSlice::new(
+                    arg.wrapping_add(8 + done),
+                    take,
+                )
+                .copy_in(&mut piece[..take]);
+                if uncopied != 0 {
+                    return -(EFAULT as i64);
+                }
+                rng_mix(&piece[..take]);
+                done += take;
+            }
+            0
+        }
+        // No effect in the reference either.
+        RNDCLEARPOOL | RNDZAPENTCNT => {
+            if !is_admin() {
+                return -(EPERM as i64);
+            }
+            0
+        }
+        // The generator of getrandom(2) has no pool to draw a new seed
+        // from and is never unseeded: the request is accepted and changes
+        // nothing.
+        RNDRESEEDCRNG => {
+            if !is_admin() {
+                return -(EPERM as i64);
+            }
+            0
+        }
+        _ => -(EINVAL as i64),
+    }
+}
+
+/// Fold bytes a caller credits the nodes with into their state.
+fn rng_mix(bytes: &[u8]) {
+    let mut state = RNG_STATE.lock_irqsave();
+    for word in bytes.chunks(8) {
+        let mut w = [0u8; 8];
+        w[..word.len()].copy_from_slice(word);
+        *state ^= u64::from_le_bytes(w).rotate_left((word.len() * 8) as u32);
+    }
+}
+
 /// D-6 shape-test accessors: expose the private char-device tables to
 /// the unit-test group `fileops-caps` without widening the runtime API.
 /// /dev/kmsg is owned by printk.rs's record-ring implementation

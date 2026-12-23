@@ -1165,6 +1165,13 @@ fn format_uuid_v4(b: &mut [u8; 16]) -> alloc::string::String {
     )
 }
 
+/// /proc/sys/kernel/random/entropy_avail: the bits of entropy the input
+/// pool of the random devices is credited with, the same number
+/// RNDGETENTCNT hands out.
+pub fn generate_entropy_avail() -> Vec<u8> {
+    alloc::format!("{}\n", crate::fs::devfs::RANDOM_ENTROPY_BITS).into_bytes()
+}
+
 pub fn generate_boot_id() -> Vec<u8> {
     static BOOT_ID: crate::sync::spinlock::Spinlock<Option<alloc::vec::Vec<u8>>> =
         crate::sync::spinlock::Spinlock::new(None);

@@ -430,6 +430,8 @@ pub mod munmap_pieces;
 #[cfg(feature = "unit-test")]
 pub mod exec_segments;
 #[cfg(feature = "unit-test")]
+pub mod random_ioctl;
+#[cfg(feature = "unit-test")]
 pub mod settimeofday_order;
 #[cfg(feature = "unit-test")]
 pub mod shm_remap_pages;
@@ -970,6 +972,7 @@ pub fn run_all_tests() {
     munmap_pieces::test_munmap_pieces();
     exec_segments::test_exec_segments();
     settimeofday_order::test_settimeofday_order();
+    random_ioctl::test_random_ioctl();
     shm_remap_pages::test_shm_remap_pages();
     ext4_instance_registry::test_ext4_instance_registry();
     exit_autoreap::test_exit_autoreap();
