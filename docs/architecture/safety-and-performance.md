@@ -7816,3 +7816,63 @@ between boots of one kernel. Tier 2, three pairs: the rows outside
 20% are the null call above and rows that eight later boards of the
 same kernel read at main's value. The stock OH image: three boots of
 each kernel, six at the lock screen.
+
+## The order of the checks of a call that sets the clock, and the
+## ioctls of the random device nodes round (2026-12-23): two
+## differences of the ABI found by LTP (ltp-exec and ltp-small lanes)
+
+Evidence: the host table of the round before (the static LTP binaries
+of the image run on the host kernel: both tests pass there); the
+reference source; the unit suites of the three architectures; the
+time, timer, ioctl and polling families of LTP (57 tests), nine runs
+on each kernel, in turn; the gate. Report:
+`docs/test/2026-12-23-settimeofday-order-and-random-device-ioctls.md`.
+
+1. **A call answers its arguments before it asks for a capability.**
+   `clock_settime` and `settimeofday` asked for CAP_SYS_TIME before
+   they looked at the time: a caller without the capability that
+   passed a second before the epoch was answered EPERM, where the
+   reference's `do_sys_settimeofday64` answers EINVAL. The order is
+   the reference's now, the range of the time too (the epoch to
+   TIME_SETTOD_SEC_MAX) and the range of the zone (fifteen hours west
+   or east); the checks are one function. LTP settimeofday02 passes.
+2. **A request of the ABI is answered by the node it names.** The
+   random device nodes left every request to the other handlers of the
+   ioctl, and `/proc/sys/kernel/random/entropy_avail` did not exist.
+   The nodes answer the requests of the reference's `random_ioctl`,
+   and the count and the file are one constant (256 bits). LTP ioctl07
+   passes.
+
+**Performance.** Nothing of the round is on a path that a load repeats: the two
+entries that set the clock run once per call that sets it, the
+requests of the random nodes once per request, and the ioctl gets one
+comparison of the file's operations after its dispatch by access token.
+The probes nearest to the change read the same on the two kernels.
+Tier 2, three pairs, six boards: `p1_clock` (clock_gettime, in the file
+of the change) 0.060 µs at the median on all six boards (means over the
+million calls 0.067 on main, 0.066 here) and `p1_null` 0.050 on all six
+(means 0.048 and 0.049 on main, 0.047 here). Tier 1:
+`op_clock_gettime` 120 ns on the first boot, 107 against 103 on main in
+the interleaved rerun of the same evening, both at the upper of the two
+levels the row has on this host; `op_null` 58 against 59.
+
+**The gate.** Tree `4b554c44c`. Builds of the three architectures rc 0; the
+minimal image boots with 2G, the riscv64 regression boot is clean. Unit
+suites x86_64 3610 of 3610, riscv64 3711 of 3711, aarch64 3440 of
+3440. LTP over the full list: 1161 PASS, 143 FAIL, 26 CRASH, 3 TIMEOUT,
+3 EXECFAIL, 2 WARN, 0 POISON, 457 TCONF, against 1158, 157, 26, 3, 3,
+1, 0, 447 on main `439f52581`: four rows pass that did not (the two of
+this round, and `clock_gettime01` and `send02`, two rows that change
+between scans of one kernel), and nine `fanotify` rows reach the TCONF
+of their class. Three rows look worse by class: `sigwaitinfo01` from
+FAIL to TIMEOUT, the same kill at the 30 s limit in both scans (killed
+on the host kernel too); `msgstress01` from PASS to WARN, its own
+runtime running out while it forked, alone twice on each kernel it
+passes twice here and passes once and warns once on main; `fanotify13`
+from TIMEOUT to TCONF, it reached its TCONF. Tier 1: 25 of 26 rows in
+band, `op_clock_gettime` 120 ns (the row has two levels on this host);
+in the interleaved rerun main read 103 and this tree 107. Tier 2, three
+pairs: the rows outside 20% are in single pairs (`p5b_dgram_recv_peek`,
+`p5c3_stream_wrecv`, `p5a_pipe`, `p5c_stream_write`, and `p6_mkdrmdir`,
+faster); no row is slower in two pairs. The stock OH image: three boots
+of each kernel, six at the lock screen, no panic.

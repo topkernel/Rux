@@ -2236,6 +2236,35 @@ Rules:
     without the new check paid 2 of the 3 ns once it was moved too.
 - [ ] A cost read between two kernels: the symbol tables compared, and
       an inert change of the same size built and measured (rule 64)?
+65. A call answers its arguments before it asks for a capability, in
+    the order the reference answers them: the object the call names
+    (EINVAL for a clock that cannot be set), the pointers (EFAULT), the
+    value (EINVAL), the capability (EPERM). `clock_settime` and
+    `settimeofday` asked for CAP_SYS_TIME first, so a caller without
+    the capability that passed a second before the epoch was answered
+    EPERM where the reference answers EINVAL. Incident (2026-12-23,
+    `kernel/src/syscall/time.rs`): LTP settimeofday02 drops the
+    capability and asks for exactly that. The range of the value is the
+    reference's too (`timespec64_valid_settod`: the epoch to
+    TIME_SETTOD_SEC_MAX), and the checks of the two entries are one
+    function.
+- [ ] A call that needs a capability: does it answer the clock, the
+      pointers and the value first, and is the range of the value the
+      reference's (rule 65)?
+66. A request of a device's ABI is answered by the device, and two
+    numbers a caller may compare come from one constant. `/dev/random`
+    and `/dev/urandom` left every request to the other handlers of the
+    ioctl (ENOTTY), and `/proc/sys/kernel/random/entropy_avail` did not
+    exist. Incident (2026-12-23, `kernel/src/fs/devfs/mod.rs`,
+    `kernel/src/fs/procfs/`): LTP ioctl07 asks the node for its entropy
+    count (RNDGETENTCNT) and reads the file. The node answers the
+    requests of the reference's `random_ioctl` (recognized by the
+    identity of its operations), the ones that change something ask for
+    CAP_SYS_ADMIN before they read their argument, and the count and
+    the file are one constant.
+- [ ] A device node with requests in the ABI: does the node answer
+      them in the order of the reference, and do the numbers a caller
+      may compare come from one constant (rule 66)?
 
 ## 6. Error handling and panic discipline
 

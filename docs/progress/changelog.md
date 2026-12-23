@@ -4,6 +4,35 @@ This document records important changes and fixes to the Rux kernel.
 
 ## [Unreleased]
 
+### 2026-12-23: a call that sets the clock asked for the capability before it looked at the value, and the random device nodes answered no ioctl (LTP settimeofday02, ioctl07)
+
+Two commits on main `439f52581`. Ledger round: "The order of the
+checks of a call that sets the clock, and the ioctls of the random
+device nodes round (2026-12-23)" in
+`docs/architecture/safety-and-performance.md`. Report:
+`docs/test/2026-12-23-settimeofday-order-and-random-device-ioctls.md`.
+
+- `clock_settime` and `settimeofday` answer the clock, the pointers
+  and the value before they ask for CAP_SYS_TIME, in the order of the
+  reference (`syscall/time.rs`); the time is in range from the epoch
+  to TIME_SETTOD_SEC_MAX and the zone within fifteen hours west or
+  east. LTP settimeofday02 passes.
+- `/dev/random` and `/dev/urandom` answer RNDGETENTCNT and the
+  requests around it as the reference's `random_ioctl` does
+  (`fs/devfs/mod.rs`, `syscall/io.rs`), and
+  `/proc/sys/kernel/random/entropy_avail` shows the same count
+  (`fs/procfs`). LTP ioctl07 passes.
+- The gate: LTP over the full list 1161 PASS, 143 FAIL, 26 CRASH, 3
+  TIMEOUT, 3 EXECFAIL, 2 WARN, 457 TCONF against 1158, 157, 26, 3, 3,
+  1, 447 on main `439f52581`; the rows that look worse by class are
+  killed at the time limit on both kernels and on the host kernel
+  (`sigwaitinfo01`), pass alone (`msgstress01`), or reached the TCONF of
+  their class (`fanotify13`). Tier 2, three pairs: `p1_null` 0.050 µs
+  and `p1_clock` 0.060 µs at the median on all six boards. Tier 1: 25 of
+  26 rows in band, `op_clock_gettime` at the upper of its two levels on
+  this host on both kernels in the interleaved rerun (107 against
+  103). The stock OH image: six boots, six at the lock screen.
+
 ### 2026-12-23: open(O_DIRECTORY | O_NOFOLLOW) followed the link, a pipe size was rounded by a rule of our own, pwrite on an appending descriptor overwrote, and the check at syscall entry reported tasks that had only moved (LTP lchown03, mknod07, mknodat02, pipe2_04, pwrite04, pwrite04_64, rename11, renameat01)
 
 Five commits on main `4c7ea6a03`. Ledger round: "Open with O_DIRECTORY on
