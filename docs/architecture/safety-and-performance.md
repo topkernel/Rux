@@ -7731,3 +7731,88 @@ boot); nine boots of the stock OH image beside nine of main's kernel,
 8 and 9 at the lit screen, the one other boot of the class the OH
 stability patrol works on (a boot that stays at the logo); over the
 three passes of the gate, 21 boots beside 21, 20 and 21.
+
+## Open with O_DIRECTORY on a link, the rounding of a pipe size, an
+## appending pwrite and the check at syscall entry round (2026-12-23):
+## three differences of the syscall interface found by LTP, and a check
+## that reported a task which had only moved to another CPU (ltp-small
+## and ltp-exec lanes)
+
+Evidence: the probe `nofollow` on the host kernel and on the kernel of
+this round; the open, fcntl, pipe, pwrite and link families of LTP
+(117 tests) alone, twice on each kernel, in turn; LTP dio_sparse alone,
+eleven boots per kernel in turn, for the check; the unit suites of the
+three architectures; the gate; 88 Tier 2 boards in turn over seven
+kernels of one tree for the null call. Report:
+`docs/test/2026-12-23-open-nofollow-pipe-size-pwrite-append-and-entry-check.md`.
+
+1. **A call that takes its own lookup path carries the flags of the
+   call.** `file_opendir` looked the name up without O_NOFOLLOW:
+   `open(link, O_DIRECTORY | O_NOFOLLOW)` on a link to a directory
+   opened the directory, where the reference answers ENOTDIR (`do_open`
+   with LOOKUP_DIRECTORY). The removal of a directory tree tells a
+   directory from a link to one with this call (the `rmobj` of the LTP
+   library): LTP lchown03, mknod07 and mknodat02 walked through a link
+   looping into its parent directory and left the tree behind. The
+   probe `nofollow` gives the same nine answers on the host kernel and
+   this one.
+2. **A size the ABI rounds is rounded by the reference's rule.**
+   F_SETPIPE_SZ answered EINVAL for a request below one page and
+   rounded the rest up to a multiple of the page size; the reference's
+   `round_pipe_size` grants one page to a request below one page and a
+   power of two above it. LTP pipe2_04 passes.
+3. **A rule that governs a write is applied before the position is
+   chosen.** pwrite64 handed the caller's offset to the buffered and the
+   direct ext4 paths before the appending rule of `File::write_at`
+   could apply: a write at offset 0 on a descriptor opened with
+   O_APPEND overwrote the start of the file. The ext4 backend is given
+   the sentinel `u64::MAX` and resolves the end of the file under its
+   own lock, as the plain write does. LTP pwrite04 and pwrite04_64
+   pass.
+4. **A check that runs with interrupts enabled compares two quantities
+   a preemption cannot part.** The check of the identity at syscall
+   entry (`CURRENT-LIE`) read the CPU number and indexed that CPU's
+   rows in two later steps; a task preempted between them and resumed
+   on the other CPU read the first CPU's record after that CPU had
+   moved on, and reported itself: eighteen false lines in eleven runs
+   of dio_sparse, no task under a foreign identity in sixteen stops
+   under gdb. The check reads the running task with the one-instruction
+   load of the slot and compares the entry frame with that task's own
+   kernel stack, two quantities that move with the task: none in
+   eleven runs taken in turn.
+
+**Performance.** The gate read the null call (`pbench p1_null`) at
+0.040 µs on main's kernel and 0.050 on this one, three pairs the same,
+about 3 ns a call. The 3 ns are not the price of the check. Eight
+boards of each of eight kernels of one tree, in turn: main 0.0440 to
+0.0446 µs a call (mean of the million calls), this tree with the old
+check 0.0441 and 0.0444; the check of this round 0.0476, the same check
+without its load of the task's stack bottom 0.0473, two other forms
+that keep the old check's loads 0.0467 and 0.0478; the old check once
+more, with 80 bytes of a function nobody calls placed in front of
+`schedule_mode`,
+0.0462 µs and 54.1 ns of wall, 2 ns above the
+same tree without those bytes. The symbol tables say what the six slower builds share:
+`schedule_mode` is 80 bytes longer (one code generation unit and LTO:
+the new line the report prints changes what is inlined there) and the
+3,587 functions after it, the whole of the syscall body, sit 80 bytes
+further. The null call of this kernel depends on where its code sits; that is
+left open and is counted as a finding, not as a cost of this round. The
+1 ns that remains is the change itself. The check under a pin
+(`percpu::pin()`) costs 9 ns a call and was let go of.
+
+**The gate.** Tree `d9967a567`. Builds of the three architectures rc
+0; the minimal image boots with 2G, the riscv64 regression boot is
+clean. Unit suites x86_64 3573 of 3573, riscv64 3674 of 3674, aarch64
+3403 of 3403. LTP over the full list: 1158 PASS, 157 FAIL, 26 CRASH, 3
+TIMEOUT, 3 EXECFAIL, 1 WARN, 0 POISON, 447 TCONF, against 1151, 150,
+26, 2, 3, 4, 0, 459 on main `4c7ea6a03`: eight rows pass that did not
+(the six of this round, `rename11` and `renameat01`), the rows that
+look worse pass alone on both kernels (one precision row, nine rows
+behind a test the runner stops at its time limit). Tier 1: 24 of 26
+rows in band on the first boot and on the isolated rerun, each time
+the host's two-level `op_clock_gettime` row or two rows that move
+between boots of one kernel. Tier 2, three pairs: the rows outside
+20% are the null call above and rows that eight later boards of the
+same kernel read at main's value. The stock OH image: three boots of
+each kernel, six at the lock screen.

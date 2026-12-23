@@ -4,6 +4,43 @@ This document records important changes and fixes to the Rux kernel.
 
 ## [Unreleased]
 
+### 2026-12-23: open(O_DIRECTORY | O_NOFOLLOW) followed the link, a pipe size was rounded by a rule of our own, pwrite on an appending descriptor overwrote, and the check at syscall entry reported tasks that had only moved (LTP lchown03, mknod07, mknodat02, pipe2_04, pwrite04, pwrite04_64, rename11, renameat01)
+
+Five commits on main `4c7ea6a03`. Ledger round: "Open with O_DIRECTORY on
+a link, the rounding of a pipe size, an appending pwrite and the check
+at syscall entry round (2026-12-23)" in
+`docs/architecture/safety-and-performance.md`. Report:
+`docs/test/2026-12-23-open-nofollow-pipe-size-pwrite-append-and-entry-check.md`.
+
+- An open with O_DIRECTORY takes its own lookup path, and that path
+  looked the name up without O_NOFOLLOW: `open(link, O_DIRECTORY |
+  O_NOFOLLOW)` on a link to a directory opened the directory, where
+  the reference answers ENOTDIR (`fs/vfs.rs`). The LTP tests whose
+  cleanup removes a link looping into its parent directory are no
+  longer classed WARN or TCONF. The probe `nofollow` gives the same
+  nine answers on the host kernel and on this one.
+- F_SETPIPE_SZ rounds a request as the reference's `round_pipe_size`
+  does: one page for a request below one page, a power of two above
+  it (`fs/pipe.rs`). LTP pipe2_04 passes.
+- pwrite on a descriptor opened with O_APPEND appends; the ext4
+  backend resolves the end of the file under its own lock
+  (`syscall/io.rs`, `fs/file.rs`). LTP pwrite04 and pwrite04_64 pass.
+- The check of the identity at syscall entry (`CURRENT-LIE`) read the
+  CPU number once and indexed that CPU's rows in two later steps, which
+  a preemption could pull apart, and reported tasks that had only moved
+  to the other CPU. It compares the entry frame with the running
+  task's own kernel stack now (`syscall/dispatch.rs`): the running task
+  comes from the one-instruction load of the slot, and the frame moves
+  with the task. Eighteen false lines in eleven runs of dio_sparse
+  before, none after.
+- The gate read the null call 3 ns slower than on main's kernel. Two
+  of the 3 ns come from a move of the code (the new line the report
+  prints makes `schedule_mode` 80 bytes longer, and the whole of the
+  syscall body sits 80 bytes further), shown with 88 boards over seven
+  kernels of one tree; 1 ns remains for the check. That the null call
+  depends on where its code sits is an open finding (report, Still
+  open).
+
 ### 2026-12-23: the sleeping mutex could lose a wake, and tasks slept behind a free lock (LTP ftest01, ftest02)
 
 Nine commits on main `daa400730`: `f1eca6756`, `15a41a6b5`,

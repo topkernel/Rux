@@ -567,6 +567,20 @@ Rules:
     NSLPARK-DEAD-TIMER panics and a sleep state written onto the
     wrong task (0a4edb48d, 62fd124da).
 
+    Second incident (2026-12-23, `kernel/src/syscall/dispatch.rs`): the
+    check of the identity at syscall entry read the CPU number and
+    passed it to two helpers that each read a row of that CPU. A task
+    preempted between the two and resumed on the other CPU read the
+    first CPU's row after that CPU had switched to its next task, and
+    the check reported a task that ran under its own identity
+    (eighteen false lines in eleven runs of LTP dio_sparse).
+    `scripts/percpu_gate.py` did not see it: the indexing was inside
+    the helpers. The check compares the entry frame with the running
+    task's own kernel stack now; the running task comes from the
+    one-instruction load of the slot, and the frame moves with the
+    task, so no CPU number is carried from one read to the next. The
+    rows of a CPU are read in the report alone, under a pin.
+
     The aggregated interface (INV-PCPU-1, docs/architecture/percpu.md):
     use `crate::percpu::pin()` / `pin_irqsave()` + `CpuPin::elem(&ARR)`
     (the reference's local_lock / get_cpu as a scoped guard), or a
@@ -2159,6 +2173,69 @@ Rules:
     `kernel/src/syscall/sched.rs`).
 - [ ] Any argument read wider than its type: a 32-bit int, `pid_t` or
       `uid_t` taken through `as i64` on the register (rule 60)?
+
+61. An open with O_DIRECTORY looks the name up with the flags of the
+    call, as every other open does. `file_opendir` had its own path
+    and dropped O_NOFOLLOW: `open(link, O_DIRECTORY | O_NOFOLLOW)` on a
+    link to a directory opened the directory, where the reference
+    answers ENOTDIR (`do_open` with LOOKUP_DIRECTORY) and `open()`
+    without O_DIRECTORY answers ELOOP (`may_open`). The removal of a
+    directory tree tells a directory from a link to one with this call
+    (the `rmobj` of the LTP library). Incident (2026-12-23,
+    `kernel/src/fs/vfs.rs`): LTP lchown03, mknod07 and mknodat02 left a
+    link looping into its parent directory and were classed WARN for
+    the tree they left behind. A difference in what an open answers is
+    shown with a probe run on the host kernel first (probe
+    `nofollow`).
+- [ ] Any path of a call that takes its own lookup: does it carry the
+      flags of the call, and is a difference in what it answers shown
+      against the host kernel (rule 61)?
+62. A size the ABI rounds is rounded by the reference's rule, read in
+    its source before a rule of our own is written. F_SETPIPE_SZ
+    answered EINVAL for a request below one page and rounded the rest
+    up to a multiple of the page size; the reference's
+    `round_pipe_size` grants one page to a request below one page and a
+    power of two above it, and nothing above `1 << 31`. Incident
+    (2026-12-23, `kernel/src/fs/pipe.rs`): LTP pipe2_04 asks for 0 and
+    stopped with EINVAL. The rounding is one function, checked on its
+    table and through a pipe.
+- [ ] A size or a limit a call rounds: is the rule the reference's, in
+      one function, and checked at both ends of the object (rule 62)?
+63. A rule that governs a write is applied before the write picks its
+    position. pwrite64 handed the caller's offset to the buffered and
+    the direct ext4 paths before the appending rule of `File::write_at`
+    could apply, so a write at offset 0 on a descriptor opened with
+    O_APPEND overwrote the start of the file; the reference resolves
+    the position of an appending write to the end of the file
+    (`generic_write_checks`, IOCB_APPEND). Incident (2026-12-23,
+    `kernel/src/syscall/io.rs`, `kernel/src/fs/file.rs`): LTP pwrite04
+    and pwrite04_64 found the file at 2048 bytes where 3072 is
+    required. The ext4 backend is given the sentinel `u64::MAX` and
+    resolves the end under its own lock, so that two appending writers
+    cannot pick the same offset.
+- [ ] A write path that takes a position: is every rule that governs
+      the write applied before the position is chosen, and is the
+      position taken under the lock that serializes writers (rule 63)?
+
+64. A cost read between two kernels is attributed before the code is
+    redesigned around it. One board of `pbench` is 50 s and the mean of
+    `p1_null` on it moves by 0.002 µs from board to board; eight boards
+    of each kernel, in turn, tell 0.001 µs apart. With one code
+    generation unit and LTO a change in one function moves every
+    function after it (`nm -n` of the two ELFs, the addresses compared
+    by symbol name), and the null call moves with the code: 80 bytes in
+    front of `schedule_mode`, which is in front of the whole of the
+    syscall body, cost it 2 ns. The test of an attribution is a build
+    that has the change's effect on the layout and none of its
+    instructions: the old code, and a function nobody calls of the same
+    size in the same place. Incident (2026-12-23): four forms of the
+    check at syscall entry were built and measured around a first form
+    that read 3 ns slower than main's kernel, and the cause was written
+    down as a load from the task structure before any symbol table was
+    compared; the four forms shared one move of the code, and a build
+    without the new check paid 2 of the 3 ns once it was moved too.
+- [ ] A cost read between two kernels: the symbol tables compared, and
+      an inert change of the same size built and measured (rule 64)?
 
 ## 6. Error handling and panic discipline
 
