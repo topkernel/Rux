@@ -388,6 +388,23 @@ fn sys_mmap_inner(args: [u64; 6]) -> i64 {
     if offset % crate::mm::page::PAGE_SIZE as u64 != 0 {
         return mmap_error::EINVAL;
     }
+    // A mapping that names a descriptor takes the descriptor before
+    // anything else is looked at: the reference's ksys_mmap_pgoff reads
+    // it with fget once the entry has checked the offset, and do_mmap
+    // answers the length, the protection and the flags after that. LTP
+    // mmap08 asks with a closed descriptor and a length of zero, and
+    // wants EBADF. fget hands out no file that was opened with O_PATH.
+    // The access mode of the file is asked below, where do_mmap asks it.
+    if map_flags & map::MAP_ANONYMOUS == 0 {
+        let open = fd >= 0
+            && match crate::fs::get_file_fd(fd as usize) {
+                Some(file) => file.flags().bits() & crate::fs::file::FileFlags::O_PATH == 0,
+                None => false,
+            };
+        if !open {
+            return mmap_error::EBADF;
+        }
+    }
     // MAP_SHARED /dev/zero mapping: the ORIGINAL open file description is
     // captured here (the fd is masked out of the generic attach below) and
     // pinned onto the resulting VMA so mprotect() can enforce the
@@ -518,7 +535,8 @@ fn sys_mmap_inner(args: [u64; 6]) -> i64 {
 
     // File-backed mapping fd validation (Linux mmap semantics):
     // - non-anonymous mapping requires an OPEN fd → EBADF for a closed
-    //   one (LTP mmap08);
+    //   one (answered above, before the length; LTP mmap08). The rows
+    //   here are reached when the descriptor was closed in between;
     // - the fd must be open for reading (the page cache fills private
     //   and shared pages alike) → EACCES for an O_WRONLY fd (LTP
     //   mmap06: every prot on a write-only fd fails);
