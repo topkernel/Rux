@@ -1517,6 +1517,22 @@ fn icache_entry_evictable(inode: &Arc<Inode>) -> bool {
 /// inode held by a dentry the search found nothing and its cost grew
 /// with the table (the stock OH boot: 150,000 held entries).
 pub fn icache_add(inode: Arc<Inode>) {
+    drop(icache_get_or_insert(inode));
+}
+
+/// Add an inode to the cache, or take the one already under its key:
+/// what comes back is the inode the cache holds from now on, the
+/// caller's own when it arrived first and the other one when it did
+/// not.
+///
+/// The reference's `inode_insert5` fails an insert that finds its key
+/// taken (EEXIST), and `iget5_locked` then keeps the inode that won and
+/// drops the one it built (`iget_failed`). A caller that went on with
+/// its own inode after a plain add found the key taken held a second
+/// in-memory inode of one on-disk inode that no lookup could reach: two
+/// lookups that missed the same directory entry together left the one
+/// that arrived second with an inode outside the cache (2026-12-24).
+pub fn icache_get_or_insert(inode: Arc<Inode>) -> Arc<Inode> {
     // Ensure cache is initialized
     icache_init();
 
@@ -1532,8 +1548,14 @@ pub fn icache_add(inode: Arc<Inode>) {
 
     let index = (hash as usize) % ICACHE_SIZE;
     let head = &inner.buckets[index];
-    if chain_find(head, ino, fs_id).is_some() {
-        return; // Already in cache
+    match chain_find(head, ino, fs_id).and_then(|link| link.inode()) {
+        // Already in cache: that inode is the one
+        Some(standing) if !standing.is_dying() => return standing,
+        // An inode whose last link went away keeps its number until it
+        // leaves the cache: nothing is inserted under it, and the arrival
+        // keeps its own (`ext4_iget` reads the disk for such a number).
+        Some(_) => return inode,
+        None => {}
     }
     // In front of the chain: the new inode's link takes the old chain,
     // the head the new inode. Nothing here allocates (INV-ICACHE-LINK).
@@ -1541,12 +1563,13 @@ pub fn icache_add(inode: Arc<Inode>) {
     if let Some(old) = old {
         inode.i_hash.set(old);
     }
-    head.set(inode);
+    head.set(inode.clone());
     inner.count += 1;
     ICACHE_LIVE.fetch_add(1, Ordering::Relaxed);
     // (perf-path lane) membership changed — invalidate the walk-side
     // generation fast path (see ICACHE_REGEN).
     ICACHE_REGEN.fetch_add(1, Ordering::Relaxed);
+    inode
 }
 
 /// An inode whose last holder outside the cache may have gone: the entry

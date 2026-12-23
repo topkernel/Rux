@@ -198,4 +198,37 @@ pub fn test_icache() {
     }
 
     inode::icache_flush();
+
+    // Test 9: an arrival that finds its key taken gets the inode the
+    // cache holds (`icache_get_or_insert`), so that no caller goes on
+    // with a second object of one on-disk inode. A plain add left the
+    // caller with its own object, which no lookup reached.
+    let mut first = inode::Inode::new(9_000_001, inode::InodeMode::new(inode::InodeMode::S_IFREG));
+    first.fs_id = 9;
+    let first = Arc::new(first);
+    let arrived_first = inode::icache_get_or_insert(first.clone());
+    let mut second = inode::Inode::new(9_000_001, inode::InodeMode::new(inode::InodeMode::S_IFREG));
+    second.fs_id = 9;
+    let second = Arc::new(second);
+    let arrived_second = inode::icache_get_or_insert(second.clone());
+    match inode::icache_lookup(9_000_001, 9) {
+        Some(found) if Arc::ptr_eq(&arrived_first, &first)
+            && Arc::ptr_eq(&arrived_second, &first)
+            && Arc::ptr_eq(&found, &first) => {
+            test_pass("an arrival that finds its key taken gets the cached inode");
+        }
+        _ => test_fail(
+            "an arrival that finds its key taken gets the cached inode",
+            "an arrival handed out a second object, or the lookup finds another one",
+        ),
+    }
+    drop((arrived_first, arrived_second, second));
+    inode::icache_remove(9_000_001, 9);
+    if inode::icache_lookup(9_000_001, 9).is_none() {
+        test_pass("the removed entry is gone");
+    } else {
+        test_fail("the removed entry is gone", "still there");
+    }
+
+    inode::icache_flush();
 }

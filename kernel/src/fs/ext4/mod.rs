@@ -3256,23 +3256,29 @@ pub static EXT4_INODE_OPS: INodeOps = INodeOps {
     destroy_inode: Some(ext4_destroy_inode),
 };
 
-/// Ext4 iget: instantiate VFS Inode from (parent, name, ino).
+/// Ext4 iget: the in-memory inode of (parent's filesystem, ino).
 ///
 /// The inode of this number that is in memory is the inode of every
 /// name of it (INV-ICACHE-IDENTITY, fs/inode.rs; the reference's
 /// iget5_locked hands back the in-memory inode). A second object made
 /// here for a number the cache holds kept a copy of the attributes of
 /// the moment of the lookup: the names of one file showed link counts
-/// and sizes of their own, and a change made through one name did not
-/// reach the others (LTP link05). One whose last link went away is not
-/// handed back: the disk is read for it, as before.
+/// and sizes of their own, a change made through one name did not
+/// reach the others (LTP link05), and a write of the kernel by inode
+/// number (the log thread's /var/log/kmsg) refreshed the cached inode
+/// alone, so the file showed the size of its first open by path for
+/// the rest of the boot (tests/kernel_write_visible.rs). One whose
+/// last link went away is not handed back: the disk is read for it, as
+/// before. What is read goes in through `icache_get_or_insert`: two
+/// lookups that missed the directory entry together take the one inode
+/// (the reference's `inode_insert5` fails a taken key, and
+/// `iget5_locked` keeps the inode that is there).
 // SAFETY: VFS callback contract; pointers are valid for the scope of this block
 fn ext4_iget(parent: &Inode, _name: &[u8], ino: Ino) -> Result<alloc::sync::Arc<Inode>, errno::Errno> {
     let fs = get_ext4_fs_from_inode(parent).map_err(errno::Errno::from_neg_i32)?;
+    let fs_id = fs as *const Ext4FileSystem as u64;
 
-    if let Some(cached) =
-        crate::fs::inode::icache_lookup(ino, fs as *const Ext4FileSystem as u64)
-    {
+    if let Some(cached) = crate::fs::inode::icache_lookup(ino, fs_id) {
         if !cached.is_dying() {
             return Ok(cached);
         }
@@ -3283,8 +3289,7 @@ fn ext4_iget(parent: &Inode, _name: &[u8], ino: Ino) -> Result<alloc::sync::Arc<
         .map_err(|_| errno::Errno::NoSuchFileOrDirectory.as_neg_i32())?;
 
     let vfs_inode = create_vfs_inode_in(fs, ino as u32, &ext4_inode);
-    crate::fs::inode::icache_add(vfs_inode.clone());
-    Ok(vfs_inode)
+    Ok(crate::fs::inode::icache_get_or_insert(vfs_inode))
 }
 
 /// open_by_handle_at support: materialize the VFS inode for an
