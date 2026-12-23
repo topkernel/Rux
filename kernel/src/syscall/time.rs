@@ -9,8 +9,8 @@
 use super::*;
 
 /// clock_gettime clock IDs
-const CLOCK_REALTIME: u32 = 0;
-const CLOCK_MONOTONIC: u32 = 1;
+pub(crate) const CLOCK_REALTIME: u32 = 0;
+pub(crate) const CLOCK_MONOTONIC: u32 = 1;
 const CLOCK_PROCESS_CPUTIME_ID: u32 = 2;
 const CLOCK_THREAD_CPUTIME_ID: u32 = 3;
 const CLOCK_MONOTONIC_RAW: u32 = 4;
@@ -550,14 +550,17 @@ fn nanosleep_impl(req: &Timespec, rem_ptr: *mut Timespec) -> i64 {
 ///
 /// # Returns
 /// Returns 0 on success, negative error code on failure
+///
+/// The order of the checks is the reference's: the clock (EINVAL for a
+/// clock that cannot be set), the pointer (EFAULT), the value (EINVAL),
+/// and the capability last (EPERM). The reference's setter for
+/// CLOCK_REALTIME is `do_sys_settimeofday64`, which checks the value
+/// before it asks `security_settime64`. A caller without CAP_SYS_TIME
+/// that passes a second before the epoch is answered EINVAL, not EPERM
+/// (the libc of the image routes `settimeofday` through this call).
 pub fn sys_clock_settime(args: SyscallArgs) -> i64 {
     let clk_id = args[0] as u32;
     let tp_ptr = args[1] as *const u8;
-
-    // CAP_SYS_TIME required to set time
-    if !crate::security::capable(crate::security::CAP_SYS_TIME) {
-        return -(errno::EPERM as i64);
-    }
 
     // Only CLOCK_REALTIME can be set
     if clk_id != CLOCK_REALTIME {
@@ -579,12 +582,48 @@ pub fn sys_clock_settime(args: SyscallArgs) -> i64 {
         return -(errno::EFAULT as i64);
     }
 
-    // Linux (posix_clock_settime): tv_nsec must be normalized.
-    if ts[1] < 0 || ts[1] > 999_999_999 {
-        return -(errno::EINVAL as i64);
+    match settod_check(Some((ts[0], ts[1])), None) {
+        Ok(()) => set_realtime_from_secs_nanos(ts[0], ts[1]),
+        Err(e) => e as i64,
+    }
+}
+
+/// The seconds a caller may set the wall clock to, exclusive: the
+/// reference's TIME_SETTOD_SEC_MAX, the last second ktime holds less
+/// thirty years, so that the monotonic clocks never overflow against
+/// the wall clock.
+pub(crate) const TIME_SETTOD_SEC_MAX: i64 = i64::MAX / 1_000_000_000 - 30 * 365 * 24 * 3600;
+
+/// The range of a time a caller may set, the reference's
+/// `timespec64_valid_settod`: no second before the epoch, a nanosecond
+/// field below one second, and a second below TIME_SETTOD_SEC_MAX.
+fn timespec_valid_settod(tv_sec: i64, tv_nsec: i64) -> bool {
+    tv_sec >= 0 && tv_sec < TIME_SETTOD_SEC_MAX && (0..1_000_000_000).contains(&tv_nsec)
+}
+
+/// The checks a call that sets the clock makes once it has read its
+/// arguments, in the order of the reference's `do_sys_settimeofday64`:
+/// the time (EINVAL), then the capability (EPERM), then the zone
+/// (EINVAL). The value is answered to a caller without CAP_SYS_TIME.
+pub(crate) fn settod_check(tv: Option<(i64, i64)>, tz_minuteswest: Option<i32>) -> Result<(), i32> {
+    if let Some((sec, nsec)) = tv {
+        if !timespec_valid_settod(sec, nsec) {
+            return Err(-(errno::EINVAL as i32));
+        }
     }
 
-    set_realtime_from_secs_nanos(ts[0], ts[1])
+    // CAP_SYS_TIME required to set time
+    if !crate::security::capable(crate::security::CAP_SYS_TIME) {
+        return Err(-(errno::EPERM as i32));
+    }
+
+    // The reference keeps the zone within plus or minus fifteen hours.
+    if let Some(minuteswest) = tz_minuteswest {
+        if minuteswest > 15 * 60 || minuteswest < -(15 * 60) {
+            return Err(-(errno::EINVAL as i32));
+        }
+    }
+    Ok(())
 }
 
 /// sys_clock_getres - Get clock resolution
@@ -1669,25 +1708,49 @@ pub fn sys_time(args: SyscallArgs) -> i64 {
 }
 
 /// sys_settimeofday - Set wall-clock time (NR 170)
+///
+/// The order of the checks is the reference's. Both arguments are read
+/// first (EFAULT); the call itself rejects a microseconds field below
+/// zero or above one second (EINVAL); `do_sys_settimeofday64` then
+/// checks the time (EINVAL), asks for CAP_SYS_TIME (EPERM) and checks
+/// the zone (EINVAL, more than fifteen hours west or east).
+///
+/// tv and tz are independent: a NULL tv with a non-NULL tz is the
+/// historical "sysclktz" call and succeeds (sets only the kernel
+/// timezone); NULL tz skips the tz part; both NULL is a no-op returning
+/// 0. OH init's SystemInit calls settimeofday(NULL, &tz) ("sysclktz 0")
+/// on every boot: the old unconditional EFAULT on NULL tv made init log
+/// a time-set failure and skip the timezone store (why-slow lane: the
+/// boot error-stream diff vs the reference kernel showed this row only
+/// on Rux).
 pub fn sys_settimeofday(args: SyscallArgs) -> i64 {
     let tv_ptr = args[0] as *const u8;
     let tz_ptr = args[1] as *const u8;
 
-    // CAP_SYS_TIME required to set time
-    if !crate::security::capable(crate::security::CAP_SYS_TIME) {
-        return -(errno::EPERM as i64);
+    // struct timeval (64-bit): { i64 tv_sec; i64 tv_usec; }
+    let mut tv: Option<(i64, i64)> = None; // (seconds, nanoseconds)
+    if !tv_ptr.is_null() {
+        if !crate::arch::uaccess::access_ok(tv_ptr as usize, 16) {
+            return -(errno::EFAULT as i64);
+        }
+        let mut val = [0i64; 2];
+        // Typed exception-table copy (SUM=0 safe, zero-fills on fault).
+        let residual = crate::arch::uaccess_safe::copy_in_t(&mut val, tv_ptr as usize);
+        if residual != 0 {
+            return -(errno::EFAULT as i64);
+        }
+        // The reference rejects the microseconds field only above one
+        // second here; exactly one second goes on and fails the range
+        // check of the time (EINVAL as well, after the zone was read).
+        if val[1] < 0 || val[1] > 1_000_000 {
+            return -(errno::EINVAL as i64);
+        }
+        tv = Some((val[0], val[1] * 1_000));
     }
 
-    // Linux (do_sys_settimeofday64) treats tv and tz INDEPENDENTLY: a
-    // NULL tv with a non-NULL tz is the historical "sysclktz" call and
-    // SUCCEEDS (sets only the kernel timezone); NULL tz skips the tz
-    // part; both NULL is a no-op returning 0. OH init's SystemInit calls
-    // settimeofday(NULL, &tz) ("sysclktz 0") on every boot — the old
-    // unconditional EFAULT on NULL tv made init log a time-set failure
-    // and skip the timezone store (why-slow lane: the boot error-stream
-    // diff vs the reference kernel showed this row only on Rux).
+    // struct timezone: { i32 tz_minuteswest; i32 tz_dsttime; }
+    let mut tz_minuteswest: Option<i32> = None;
     if !tz_ptr.is_null() {
-        // struct timezone: { i32 tz_minuteswest; i32 tz_dsttime; }
         if !crate::arch::uaccess::access_ok(tz_ptr as usize, 8) {
             return -(errno::EFAULT as i64);
         }
@@ -1696,31 +1759,21 @@ pub fn sys_settimeofday(args: SyscallArgs) -> i64 {
         if crate::arch::uaccess_safe::copy_in(&mut tz, tz_ptr as usize) != 0 {
             return -(errno::EFAULT as i64);
         }
-        let minuteswest = i32::from_le_bytes([tz[0], tz[1], tz[2], tz[3]]);
+        tz_minuteswest = Some(i32::from_le_bytes([tz[0], tz[1], tz[2], tz[3]]));
+    }
+
+    if let Err(e) = settod_check(tv, tz_minuteswest) {
+        return e as i64;
+    }
+
+    if let Some(minuteswest) = tz_minuteswest {
         SYS_TZ_MINUTESWEST.store(minuteswest, core::sync::atomic::Ordering::Relaxed);
     }
 
-    if tv_ptr.is_null() {
-        return 0; // tz-only (or no-op) call: Linux returns 0 here
+    match tv {
+        Some((sec, nsec)) => set_realtime_from_secs_nanos(sec, nsec),
+        None => 0, // tz-only (or no-op) call
     }
-    if !crate::arch::uaccess::access_ok(tv_ptr as usize, 16) {
-        return -(errno::EFAULT as i64);
-    }
-
-    // struct timeval (64-bit): { i64 tv_sec; i64 tv_usec; }
-    let mut tv = [0i64; 2];
-    // Typed exception-table copy (SUM=0 safe, zero-fills on fault).
-    let residual = crate::arch::uaccess_safe::copy_in_t(&mut tv, tv_ptr as usize);
-    if residual != 0 {
-        return -(errno::EFAULT as i64);
-    }
-
-    // Linux (do_settimeofday64): tv_usec must be normalized.
-    if tv[1] < 0 || tv[1] > 999_999 {
-        return -(errno::EINVAL as i64);
-    }
-
-    set_realtime_from_secs_nanos(tv[0], tv[1].saturating_mul(1_000))
 }
 
 /// Kernel timezone (settimeofday's tz argument, "sysclktz"). Linux keeps
