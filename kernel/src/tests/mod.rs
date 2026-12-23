@@ -979,6 +979,7 @@ pub fn run_all_tests() {
     random_ioctl::test_random_ioctl();
     mmap_fd_order::test_mmap_fd_order();
     link_dir_cache::test_link_dir_cache();
+    link_dir_cache::test_link_one_inode();
     shm_remap_pages::test_shm_remap_pages();
     ext4_instance_registry::test_ext4_instance_registry();
     exit_autoreap::test_exit_autoreap();

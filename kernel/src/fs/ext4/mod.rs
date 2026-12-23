@@ -3249,10 +3249,25 @@ pub static EXT4_INODE_OPS: INodeOps = INodeOps {
 
 /// Ext4 iget: instantiate VFS Inode from (parent, name, ino).
 ///
-/// Reads the child inode from disk using the parent's filesystem pointer.
+/// The inode of this number that is in memory is the inode of every
+/// name of it (INV-ICACHE-IDENTITY, fs/inode.rs; the reference's
+/// iget5_locked hands back the in-memory inode). A second object made
+/// here for a number the cache holds kept a copy of the attributes of
+/// the moment of the lookup: the names of one file showed link counts
+/// and sizes of their own, and a change made through one name did not
+/// reach the others (LTP link05). One whose last link went away is not
+/// handed back: the disk is read for it, as before.
 // SAFETY: VFS callback contract; pointers are valid for the scope of this block
 fn ext4_iget(parent: &Inode, _name: &[u8], ino: Ino) -> Result<alloc::sync::Arc<Inode>, errno::Errno> {
     let fs = get_ext4_fs_from_inode(parent).map_err(errno::Errno::from_neg_i32)?;
+
+    if let Some(cached) =
+        crate::fs::inode::icache_lookup(ino, fs as *const Ext4FileSystem as u64)
+    {
+        if !cached.is_dying() {
+            return Ok(cached);
+        }
+    }
 
     // Read child inode from disk
     let ext4_inode = fs.read_inode(ino as u32)
