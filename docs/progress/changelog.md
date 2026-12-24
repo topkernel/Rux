@@ -4,6 +4,41 @@ This document records important changes and fixes to the Rux kernel.
 
 ## [Unreleased]
 
+### 2026-12-24: eight differences of the ABI found by LTP in one round (LTP mmap08, link05, memfd_create01, in6_02, diotest4)
+
+Ten commits on main `7b0a629dd`. Ledger round: "Eight differences of
+the ABI found by LTP in one round" in
+`docs/architecture/safety-and-performance.md`. Report:
+`docs/test/2026-12-24-mmap-descriptor-link-directory-one-inode-memfd-dentry-ifname-seals-and-direct-layout.md`.
+
+- `mmap` takes its descriptor after the offset check and answers the
+  length after it; a descriptor opened with O_PATH is EBADF
+  (`syscall/memory.rs`). LTP mmap08 passes.
+- A hard link refreshes the cached inode of its directory and a rename
+  those of both of its directories, so a lookup finds the names a
+  directory grew with; a lookup that misses the dentry cache gives back
+  the inode the inode cache holds, so the names of one file share their
+  link count, their size and their seals (`fs/ext4/mod.rs`). LTP link05
+  passes.
+- A memfd carries a dentry and can be opened again through
+  `/proc/self/fd` (`fs/memfd.rs`); on tmpfs the write seals stop a
+  punch hole, not an allocation (`fs/vfs.rs`, `fs/tmpfs.rs`). LTP
+  memfd_create01 passes.
+- SIOCGIFNAME names the interface of its index (`net/netlink.rs`). LTP
+  in6_02 passes.
+- A direct read or write of an ext4 file is laid out on the blocks of
+  the device or EINVAL, asked by the eight entries before anything is
+  transferred; a descriptor that is not direct pays one flag test
+  (`syscall/io.rs`). LTP diotest4 passes.
+- The gate: LTP over the full list 1166 PASS, 139 FAIL, 26 CRASH, 2
+  TIMEOUT, 3 EXECFAIL, 2 WARN, 457 TCONF against 1161, 143, 26, 3, 3,
+  2, 457 on main `7b0a629dd`. Tier 1: 26 of 26 rows in band on the
+  boot taken alone after the gate (`op_write` 67 ns); Tier 2, three
+  pairs, no row slower in two pairs; the stock OH image twelve boots at
+  the lock screen. `dio_truncate` fails on both kernels, alone and in
+  the families (a direct read against a truncate): open, the first fix
+  of the next round.
+
 ### 2026-12-23: a call that sets the clock asked for the capability before it looked at the value, and the random device nodes answered no ioctl (LTP settimeofday02, ioctl07)
 
 Two commits on main `439f52581`. Ledger round: "The order of the

@@ -2261,10 +2261,110 @@ Rules:
     requests of the reference's `random_ioctl` (recognized by the
     identity of its operations), the ones that change something ask for
     CAP_SYS_ADMIN before they read their argument, and the count and
-    the file are one constant.
-- [ ] A device node with requests in the ABI: does the node answer
+    the file are one constant. Incident (2026-12-24,
+    `kernel/src/net/netlink.rs`): SIOCGIFNAME, the request that names
+    an interface by its index, was left to the other handlers of the
+    ioctl (ENOTTY); `if_indextoname()` of the libc of the image, which
+    asks the socket with it, answered an empty name and an errno that
+    is not ENXIO for the index 0. LTP in6_02 reads the three ways. The
+    request is answered as the reference's `dev_ifname` does.
+- [ ] A device node or a socket with requests in the ABI: does it answer
       them in the order of the reference, and do the numbers a caller
       may compare come from one constant (rule 66)?
+
+67. An entry brought into a directory refreshes the cached inode of
+    that directory. A lookup that misses the dentry cache scans as many
+    blocks of the directory as the cached size says; a directory that
+    grew with the entry (a block appended, or the conversion to an
+    indexed directory once the first block is full) has its new size on
+    disk only, and every name past the first block answers ENOENT. The
+    wrappers of create, mkdir, symlink and unlink refreshed theirs;
+    link refreshed the target only, and rename neither of its two.
+    Incident (2026-12-24, `kernel/src/fs/ext4/mod.rs`): LTP link05 makes
+    999 links in a fresh directory; the 171st fills the first block,
+    which becomes the index root of a nine-block directory, and from
+    then on the lookup of every link through the cached directory
+    answered ENOENT (the base file was still found, through its
+    dentry). A rename fills a block with 205 names and brings one more
+    in: the directory statted at 4096 bytes. The moved name itself is
+    found through the dentry the VFS moves with it, which hid the gap.
+- [ ] A wrapper that adds, moves or removes an entry in a directory: is
+      the cached inode of every directory that grew or shrank refreshed
+      after the change, and is it refreshed once when the two are one
+      (rule 67)?
+68. A lookup that misses the dentry cache asks the inode cache before it
+    reads the disk. The cache is the identity map of the on-disk inodes
+    (INV-ICACHE-IDENTITY, `fs/inode.rs`): one object per inode number.
+    `ext4_iget` read the inode and made a new object on every lookup;
+    `icache_add` left it out (the number was there) and the dentry of
+    the new name kept it, with a copy of the attributes of that moment.
+    The names of one file showed link counts of their own, and a link,
+    a removal or bytes written through one name did not reach the
+    others. Incident (2026-12-24, `kernel/src/fs/ext4/mod.rs`): LTP
+    link05's stat of the links read 2, 3, 4, ... where the file had 171
+    names. The reference's `iget5_locked` hands back the in-memory
+    inode.
+- [ ] A path that makes a VFS inode for an on-disk number: does it give
+      back the object the cache holds, and does the caller add the
+      object to the cache once (rule 68)?
+69. A file the ABI names through `/proc/<pid>/fd` carries a dentry. The
+    magic link jumps to the dentry of the file; without one the walk
+    falls to the printed path, which is not a path, and an open with
+    O_CREAT goes on to create a file where the name was printed. The
+    reference's memfd is an unlinked file of the kernel's internal tmpfs
+    instance made with `alloc_file_pseudo`: a dentry of its own, no
+    parent, shown as "/memfd:<name> (deleted)". Incident (2026-12-24,
+    `kernel/src/fs/memfd.rs`): LTP memfd_create01 opens the memfd
+    through the link with O_RDWR | O_CREAT | O_TRUNC to shrink it, and
+    got EACCES.
+- [ ] A file made without a name in a filesystem: does it carry a dentry
+      the magic link can jump to, and does an open through the link reach
+      the same inode and the same locks and seals (rule 69)?
+70. The rules of a call with several modes are asked where the reference
+    asks each, for the mode it governs. `vfs_fallocate` on tmpfs asked
+    the seals before it looked at the mode and refused every call under
+    F_SEAL_WRITE or F_SEAL_FUTURE_WRITE. The reference's
+    `shmem_fallocate` refuses a punch hole under the write seals, refuses
+    under F_SEAL_GROW a range that ends past the size whatever the mode,
+    and grants a plain allocation under F_SEAL_WRITE. Incident
+    (2026-12-24, `kernel/src/fs/vfs.rs`, `kernel/src/fs/tmpfs.rs`): LTP
+    memfd_create01 grows a file sealed against writing with a plain
+    fallocate, and got EPERM. The two checks are two functions, each
+    asked after the EINVAL of the mode.
+- [ ] A call whose modes have different rules: is each rule asked where
+      the reference asks it, for the mode it governs, and after the
+      checks of the arguments that come first (rule 70)?
+71. A direct request is refused for its layout before anything is
+    transferred, in every entry that takes it, by one function. A
+    descriptor opened with O_DIRECT answered a read of one byte, a
+    request at an odd position and a buffer off the block boundary as
+    plain I/O. The reference's `iomap_dio_bio_iter` takes the position,
+    the length and the buffer in multiples of the logical block size of
+    the device, and for a vector every buffer and every entry but the
+    last (`iov_iter_is_aligned`); anything else is EINVAL, and a read
+    that starts at or past the end of the file answers 0 first.
+    Incident (2026-12-24, `kernel/src/syscall/io.rs`): LTP diotest4 lost
+    six of its blocks to that. The eight entries (read, write, their
+    positional and their vector forms) ask `direct_io_error` and
+    `direct_io_vector_error` before their first transfer.
+- [ ] A rule that refuses a request on the body of the request: is it
+    asked in every entry that takes the request (the scalar, the
+    positional and the vector forms), by one function, and before the
+    first byte moves (rule 71)?
+72. The descriptor of a call is taken where the reference takes it, and
+    the rest of the arguments are answered after it. `mmap` looked at
+    the length before it took the descriptor, so a closed descriptor
+    with a length of zero was EINVAL; the reference's `ksys_mmap_pgoff`
+    reads the descriptor first (`fget`: EBADF for a closed one and for
+    one opened with O_PATH), once the entry has checked the offset, and
+    `do_mmap` answers the length, the protection and the flags after it.
+    Incident (2026-12-24, `kernel/src/syscall/memory.rs`): LTP mmap08
+    asks with a closed descriptor and a length of zero and wants EBADF.
+- [ ] A call that takes a descriptor and other arguments: is the order
+      of the checks the reference's (the entry, the descriptor, the
+      rest), and does a descriptor opened with O_PATH answer EBADF
+      (rule 72)?
+
 
 ## 6. Error handling and panic discipline
 
@@ -2801,6 +2901,19 @@ Rules:
     the first full run showed three tests that declare 10 s to 12 s
     ending TBROK with "Runtime not set!" (the product is an integer and
     was 0) and nine still over the clock.
+17. A gate runs on a tree that nobody edits while it runs. The gate
+    script builds from the working tree in its later steps (the suites
+    of the three architectures, the release kernel the performance
+    tiers boot), so a file written into the tree after the gate began
+    is in kernels that the log names by the commit the gate started
+    with. Incident (2026-12-24): the change of a pty ioctl meant for
+    the next round was written into `kernel/src/fs/pty.rs`,
+    `kernel/src/tests/mod.rs` and a new test module three minutes after
+    the gate of the round began. The tree was restored before the first
+    build that followed, and the suite logs of the architectures built
+    before hold no line of the change. A change meant for later is
+    prepared as a patch under `run/next/` and applied when the gate has
+    ended.
 
 Review for:
 - [ ] Any new waiter/pkill with a self-matching pattern?
@@ -2817,6 +2930,8 @@ Review for:
       leaves its VM to a timeout?
 - [ ] Any process lookup whose pattern matches the shell running it?
 - [ ] Heavy host I/O during a boot that is being judged?
+- [ ] A gate running on this worktree: no tracked file edited until it
+      has ended (rule 17)?
 
 ## 14. Maintenance protocol
 

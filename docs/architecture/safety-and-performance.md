@@ -7876,3 +7876,85 @@ pairs: the rows outside 20% are in single pairs (`p5b_dgram_recv_peek`,
 `p5c3_stream_wrecv`, `p5a_pipe`, `p5c_stream_write`, and `p6_mkdrmdir`,
 faster); no row is slower in two pairs. The stock OH image: three boots
 of each kernel, six at the lock screen, no panic.
+
+## Eight differences of the ABI found by LTP in one round: the descriptor
+## of mmap, the directory of a link and of a rename, the one inode behind
+## the names of a file, the dentry of a memfd, the name of an interface
+## by its index, the seals of a punch hole, the layout of a direct
+## request (2026-12-24) (ltp-exec and ltp-small lanes)
+
+Evidence: the host table of the round before (the static LTP binaries
+of the image run on the host kernel: the five tests pass there); the
+reference source; the unit suites of the three architectures (50 rows
+new, each test run once without its change); the guest probes `link05q`,
+`mfdopen` and `diolayout`; the families of this round (516 tests), three
+runs on each kernel in turn; the gate, twice. Report:
+`docs/test/2026-12-24-mmap-descriptor-link-directory-one-inode-memfd-dentry-ifname-seals-and-direct-layout.md`.
+
+1. **A call takes its descriptor where the reference takes it.** `mmap`
+   answered EINVAL for a length of zero before it looked at the
+   descriptor, where `ksys_mmap_pgoff` reads the descriptor first (EBADF
+   for a closed one and for one opened with O_PATH). LTP mmap08 passes.
+2. **The cached inode of a directory is refreshed after every entry
+   brought into it.** link refreshed the target's only and rename
+   neither of its two; a directory that grew with the entry kept its old
+   size in the cache, and the lookup of every name past the first block
+   answered ENOENT. LTP link05 passes (on the kernel of main every one
+   of its 999 stats failed).
+3. **One object per on-disk inode.** A lookup that missed the dentry
+   cache made a new VFS inode for a number the inode cache held, and
+   the names of one file showed link counts of their own:
+   INV-ICACHE-IDENTITY was written down and not kept. `ext4_iget` gives
+   back the inode the cache holds.
+4. **A file the ABI names through `/proc/<pid>/fd` carries a dentry.**
+   A memfd had none, and the open through the magic link went on to
+   create a file under procfs. LTP memfd_create01 passes.
+5. **The rules of a call with several modes are asked where the
+   reference asks each.** `fallocate` on tmpfs asked the seals before
+   the mode; the reference refuses a punch hole under the write seals
+   and grants a plain allocation under them.
+6. **A request of the ABI is answered.** SIOCGIFNAME was ENOTTY; the
+   name of the interface of an index goes back as `dev_ifname` sends
+   it. LTP in6_02 passes.
+7. **A direct request off the blocks of the device is EINVAL.** The
+   staged path served a read of one byte and a buffer off the boundary
+   as plain I/O; the eight entries ask the rule before the first
+   transfer. LTP diotest4 passes.
+
+**Performance.** The round puts one flag test on the read and the write
+path (the layout rule), one lookup of the inode cache on a lookup that
+misses the dentry cache, and one refresh of a directory's cached inode
+on a link and on a rename. The first form of the flag test read the
+file position before it looked at the flag, and Tier 1 read `op_write`
+at 86 ns against a band that ends at 82.2; with the flag tested first
+the gate reads it at 68 and the boot taken alone after the gate at 67.
+Tier 2, three pairs, six boards: `p1_null` 0.050 µs at the median on
+all six (means over the million calls 0.048, 0.047 and 0.049 on main,
+0.048, 0.049 and 0.048 here) and `p1_clock` 0.060 on all six (means
+0.066, 0.067 and 0.067 on main, 0.067, 0.068 and 0.067 here). The rows
+outside 20%: `p5b_dgram_send` slower in one pair (0.681 against 0.561,
+where main's other boards read 0.661 and 0.681) and `p6_mkdrmdir`
+faster in two (25.9 and 26.2 against 47.3 and 33.6 µs). Tier 1 on the
+boot taken alone: `op_null` 63 ns, `op_clock_gettime` 79, `op_read`
+389, `op_write` 67.
+
+**The gate.** Tree `197d2aec5`, the second run of the round (the first
+read `op_write` out of band). Builds of the three architectures rc 0;
+the minimal image boots with 2G, the riscv64 regression boot is clean.
+Unit suites x86_64 3660 of 3660, riscv64 3761 of 3761, aarch64 3490 of
+3490. The families of the round (516 tests), three runs on each kernel
+in turn: `link05`, `memfd_create01`, `in6_02` and `diotest4` from FAIL
+to PASS in all three pairs, and no other row different between the
+kernels in any pair. LTP over the full list: 1166 PASS, 139 FAIL, 26
+CRASH, 2 TIMEOUT, 3 EXECFAIL, 2 WARN, 0 POISON, 457 TCONF, against
+1161, 143, 26, 3, 3, 2, 0, 457 on main `7b0a629dd`: five rows pass that
+did not, the five of this round; `sigwaitinfo01` from TIMEOUT to FAIL,
+the same kill at the 30 s limit in both scans. `dio_truncate` passes in
+this scan and fails in two of the three family runs of this tree and
+alone on both kernels: a direct read against a truncate, a defect of
+main that this round does not touch (the report's Still open). Tier 1:
+25 of 26 rows in band, `syscalls_per_s` 5333 against 7067 ± 1413 with a
+foreign VM up at the start of the step; taken again alone right after
+the gate, 26 of 26 (7413). Tier 2: no row slower in two pairs. The
+stock OH image: three boots of each kernel in each of the two runs,
+twelve at the lock screen, no panic.
