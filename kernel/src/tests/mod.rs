@@ -560,6 +560,7 @@ pub mod ptrace_peek;
 pub mod memfd_shmem;
 #[cfg(feature = "unit-test")]
 pub mod memfd_reopen;
+pub mod dio_gate;
 #[cfg(feature = "unit-test")]
 pub mod if_name_by_index;
 #[cfg(feature = "unit-test")]
@@ -1290,6 +1291,7 @@ pub fn run_all_tests() {
     // stops, and what it leaves alone.
     memfd_shmem::test_memfd_shmem();
     memfd_reopen::test_memfd_reopen();
+    dio_gate::test_dio_gate();
     if_name_by_index::test_if_name_by_index();
     direct_io_layout::test_direct_io_layout();
     // The size of the next message on an AF_UNIX socket and the

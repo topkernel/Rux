@@ -16,6 +16,7 @@ pub mod file;
 pub mod edges;
 pub mod event_notify;
 pub mod fdreap;
+pub mod dio;
 pub mod inode;
 pub mod dentry;
 pub mod pipe;

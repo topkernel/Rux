@@ -3704,6 +3704,12 @@ pub fn ext4_file_read_vfs(file: &File, buf: &mut [u8]) -> isize {
     // at the old pos and both store pos+1 — a lost offset update
     // (LTP fork07: parent's EOF read() returned 1). Linux calls this
     // f_pos_lock. Sleeping mutex — the read may block on disk I/O.
+    //
+    // A direct read is counted from before that lock, before the size is
+    // read and a block is resolved: a truncate of the inode waits for it
+    // (fs::dio). The wait for the gate sleeps, so it comes first.
+    let _dio = (file.flags_bits() & crate::fs::file::FileFlags::O_DIRECT != 0)
+        .then(|| inode.dio_begin());
     let _pos_guard = file.io_lock.guard();
 
     // Get current file position
@@ -3891,7 +3897,7 @@ fn ext4_dio_read_gup_core(
 /// path is not applicable (caller: staged loop unchanged). `dst` must
 /// be access_ok-validated for `count`.
 pub fn ext4_file_read_dio_user_vfs(file: &File, dst: *mut u8, count: usize) -> Option<isize> {
-    let (_, fs, ext4_inode) = file_ext4(file)?;
+    let (inode, fs, ext4_inode) = file_ext4(file)?;
     // The device must express SG chains before anything else.
     if !fs.device.has_async_read_sg() {
         return None;
@@ -3899,6 +3905,10 @@ pub fn ext4_file_read_dio_user_vfs(file: &File, dst: *mut u8, count: usize) -> O
     // Pin BEFORE the io_lock (the fault-in may sleep/allocate).
     let pins = crate::mm::gup::pin_user_pages(dst as usize, count, false)?;
 
+    // Counted from here, before the size is read and a block is resolved:
+    // a truncate of the inode waits for it (fs::dio). Before the lock of
+    // the description: the wait for the gate sleeps.
+    let _dio = inode.dio_begin();
     let _pos_guard = file.io_lock.guard();
     let offset = file.get_pos() as u64;
     let file_size = ext4_inode.get_size();
@@ -3942,12 +3952,16 @@ pub fn ext4_file_pread_dio_user_vfs(
     dst: *mut u8,
     count: usize,
 ) -> Option<isize> {
-    let (_, fs, ext4_inode) = file_ext4(file)?;
+    let (inode, fs, ext4_inode) = file_ext4(file)?;
     if !fs.device.has_async_read_sg() {
         return None;
     }
     let pins = crate::mm::gup::pin_user_pages(dst as usize, count, false)?;
 
+    // Counted from here, before the size is read and a block is resolved:
+    // a truncate of the inode waits for it (fs::dio). Before the lock of
+    // the description: the wait for the gate sleeps.
+    let _dio = inode.dio_begin();
     let _io_guard = file.io_lock.guard();
     let file_size = ext4_inode.get_size();
     let to_read = core::cmp::min(count as u64, file_size.saturating_sub(offset)) as usize;
@@ -6499,6 +6513,11 @@ fn ext4_file_read_at_vfs_inner(file: &File, offset: u64, buf: &mut [u8]) -> isiz
         return errno::Errno::IOError.as_neg_i32() as isize;
     };
 
+    // A direct read is counted from before that lock, before the size is
+    // read and a block is resolved: a truncate of the inode waits for it
+    // (fs::dio). The wait for the gate sleeps, so it comes first.
+    let _dio = (file.flags_bits() & crate::fs::file::FileFlags::O_DIRECT != 0)
+        .then(|| inode.dio_begin());
     let _io_guard = file.io_lock.guard();
 
     // atime on a successful positional read, same as the shared-pos

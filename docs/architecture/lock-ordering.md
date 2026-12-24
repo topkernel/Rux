@@ -539,5 +539,36 @@ a section of an editor ends in microseconds, and a longer one belongs
 to a task that holds the big lock until it is done, so the reader
 sleeps there instead of spinning.
 
-**Document Version**: v1.6
-**Last Updated**: 2026-12-18
+### Direct reads against a truncate (2026-12-24, INV-LOCK-16)
+
+A direct read resolves its blocks without the big lock and reads them
+from the device; a truncate or a punch hole frees blocks under it. The
+blocks a read has resolved must stay the inode's until the device has
+delivered them, so the change that frees waits for the read: the inode
+counts its direct requests in flight (`Inode::dio_state`, the
+reference's i_dio_count), and the change holds the gate of the inode
+while it waits and frees (`fs::dio`). A read counts itself before it
+reads the size and resolves a block, and stops when the device has
+delivered; the gate stops the reads that come after the wait, so none
+resolves a block the change is going to free.
+
+Who sleeps holds nothing the other side needs:
+
+1. The read waits for the gate before it takes the lock of its file
+   description (`File::io_lock`) and before it touches a tree.
+2. The change waits for the count before it takes EXT4_BIG_LOCK: a
+   counted read may sleep on that lock (INV-LOCK-15), so nobody waits
+   for a read while holding it. `ext4_setattr` takes the gate before
+   its flush of the file; `vfs_fallocate` takes it for a punch hole
+   before it calls into the filesystem.
+3. The gate is held across the big lock section of the change and is
+   lifted after the lock is released. A second change of the same inode
+   waits for the gate, holding nothing.
+4. A direct write needs no count: its whole core runs under
+   EXT4_BIG_LOCK, as the change does.
+
+A context that holds a spinlock, or is no task, spins instead of
+sleeping (`fs::dio::can_wait`).
+
+**Document Version**: v1.7
+**Last Updated**: 2026-12-24

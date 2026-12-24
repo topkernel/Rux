@@ -2639,6 +2639,15 @@ fn ext4_setattr(inode: &Inode, attr: u32, arg1: u64, arg2: u64) -> i32 {
             }
         }
     }
+    // A size change may remove blocks from the inode: the direct reads
+    // in flight on it finish first, and none begins until this setattr is
+    // over (fs::dio; the reference's inode_dio_wait). The wait is made
+    // before the flush and the big lock below: a read in flight may sleep
+    // on that lock (extent::tree_read).
+    let dio_gate = (attr == setattr_attr::ATTR_SIZE).then(|| crate::fs::dio::gate(inode));
+    if let Some(gate) = &dio_gate {
+        gate.wait();
+    }
     // ext4 has no internal concurrency protection on the block
     // allocator / inode writer (review 5.5 high: EXT4_BIG_LOCK 仅覆盖
     // namei): take the big lock for the whole setattr — truncate frees

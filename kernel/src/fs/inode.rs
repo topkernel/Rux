@@ -746,6 +746,14 @@ pub struct Inode {
     /// Of those, blocked WRITE-mode breakers (see locks::break_lease).
     pub open_breaking_write: AtomicU32,
 
+    // ==================== Direct I/O ====================
+
+    /// The direct requests in flight on the inode (the low bits, the
+    /// reference's i_dio_count) and the gate a change that removes the
+    /// inode's blocks holds while it waits for them and makes its change
+    /// (the top bit). `fs::dio` is the protocol.
+    pub dio_state: AtomicU32,
+
     // ==================== Reference Counting ====================
 
     /// Reference count
@@ -855,6 +863,7 @@ impl Inode {
             open_write: AtomicU32::new(0),
             open_breaking: AtomicU32::new(0),
             open_breaking_write: AtomicU32::new(0),
+            dio_state: AtomicU32::new(0),
             ref_count: AtomicU64::new(1),
         }
     }
@@ -886,6 +895,7 @@ impl Inode {
             open_write: AtomicU32::new(0),
             open_breaking: AtomicU32::new(0),
             open_breaking_write: AtomicU32::new(0),
+            dio_state: AtomicU32::new(0),
             ref_count: AtomicU64::new(1),
         }
     }

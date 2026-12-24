@@ -7534,6 +7534,16 @@ pub fn vfs_fallocate(fd: usize, mode: i32, offset: u64, len: u64) -> Result<(), 
         return Ok(());
     }
 
+    // A punch hole frees the blocks of its range: the direct reads in
+    // flight on the inode finish first, and none begins until the punch is
+    // over (fs::dio). The wait is made here, before the punch takes the
+    // ext4 big lock: a read in flight may sleep on that lock.
+    let dio_gate = (mode & crate::fs::ext4::FALLOC_FL_PUNCH_HOLE != 0)
+        .then(|| crate::fs::dio::gate(inode));
+    if let Some(gate) = &dio_gate {
+        gate.wait();
+    }
+
     // Route to the filesystem implementation (ext4).
     let fs_ptr = inode.private_data
         .ok_or(errno::Errno::FunctionNotImplemented.as_neg_i32())?;
