@@ -772,11 +772,18 @@ absents stated plainly. Each absent names what closing looks like.
 - LSM surface: a Linux-like hook point exists; selinuxfs is a
   label-carrying compat mount, permissive by construction
   (security-posture.md). Closing: policy parse + AVC decisions.
-- Namespaces: PID and IPC namespaces real (1bde7490); net/user/mount
-  are stubs.
-- Capability enforcement breadth: 41 constants, ~18 enforced gate
-  sites (the posture row's set plus sec-r1's six) vs the reference's
-  ~120.
+- Namespaces: PID and UTS real (PID since 1bde7490), mount real as a
+  per-namespace copy of the mount table (no propagation), IPC and user
+  partial (the user namespace grants no capabilities; `capable()` has no
+  namespace argument), net a stub, cgroup and time absent (read
+  2026-12-24; the earlier "PID and IPC real, net/user/mount stubs" line
+  is superseded). Closing: the reference semantics one namespace at a
+  time (security-remediation-plan.md items 1.8 and 2.17).
+- Capability enforcement breadth: 41 constants, about 100 `capable()`
+  sites covering 32 of them (counted 2026-12-24) vs the reference's
+  ~120; the 9 without a site belong to subsystems Rux does not have.
+  Open: namespace-aware checks and file capabilities on exec
+  (security-remediation-plan.md items 1.11 and 2.17).
 
 **Absent (plainly):**
 - KASLR: the offset field and plumbing exist; no entropy source is
@@ -801,8 +808,15 @@ absents stated plainly. Each absent names what closing looks like.
   watchpoint checker is a project, the loom/Kani mirror covers the
   primitives it can.
 - eBPF-class runtime mitigation channel (security-design L6): absent.
-- kptr_restrict / kallsyms masking: /proc/kallsyms shows real
-  addresses to every reader (posture quick row).
+  The base exists (kernel/src/bpf: verifier and interpreter, tracepoint
+  and kprobe programs, every command behind CAP_BPF or CAP_SYS_ADMIN);
+  the mitigation channel is the part that is missing.
+- kptr_restrict: the knob exists (fs/procfs/sysctl.rs, default 0) and
+  /proc/kallsyms follows it; /proc/[pid]/stack and wchan do not, and
+  the test images leave the knob at 0 (posture quick rows). The item-by-
+  item comparison against the reference kernel and the rounds that
+  close the remaining gap are in
+  [../development/security-remediation-plan.md](../development/security-remediation-plan.md).
 
 ### 5.1 The irreducibility register (D-round ledger, round 5 — 2026-11-20)
 

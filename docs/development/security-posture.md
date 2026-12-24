@@ -27,10 +27,9 @@ and leak hygiene protect the boundary's enforcement machinery).
 
 | class | rows |
 |---|---|
-| ok | 7 |
+| ok | 8 |
 | quick | 3 |
 | project | 10 |
-| accepted | 1 |
 | **total** | **21** |
 
 ## The ledger
@@ -53,17 +52,17 @@ and leak hygiene protect the boundary's enforcement machinery).
 
 #### uaccess TOCTOU on user pointers — PROJECT
 
-- **State:** No wholesale audit exists. Known-good pattern: args copied ONCE into kernel memory at the ladder head (exec argv/envp via get_user loop into String; sock_fprog copied wholesale). Known-risk pattern to audit: syscalls that copy a struct containing embedded user POINTERS and later deref those pointers with the user's remaining lifetime (iovec chains, msghdr, sigaction handlers, clone args, bpf_attr — the latter ENOSYS). No kernel thread ever runs with a user mm that can be concurrently mutated by a sibling during the copy window except CLONE_VM threads sharing the mm.
+- **State:** No wholesale audit exists. Known-good pattern: args copied ONCE into kernel memory at the ladder head (exec argv/envp via get_user loop into String; sock_fprog copied wholesale). Known-risk pattern to audit: syscalls that copy a struct containing embedded user POINTERS and later deref those pointers with the user's remaining lifetime (iovec chains, msghdr, sigaction handlers, clone args; the bpf attr is copied once into a staging buffer with the tail-zero check). No kernel thread ever runs with a user mm that can be concurrently mutated by a sibling during the copy window except CLONE_VM threads sharing the mm.
 - **Reference:** Reference: copy_struct_from_user once + user_access_begin/end regions; unsafe_user_pointer pointers never live across copies.
 - **Gap class:** project
 - **Regression guard:** New: LTP io_uring/msg fault-injection rows + a grep audit pass in this lane's review coverage (per-file marks)
 
-#### SMAP/SMEP (x86_64) — PROJECT
+#### SMAP/SMEP (x86_64) — OK
 
-- **State:** NOT enabled. uaccess.rs header states it; CR0.WP IS enabled from earliest boot (F1b fix, boot.rs:95) so supervisor writes to read-only PTEs fault — half the protection exists. SMEP equivalent on riscv64 is architectural (U-mode cannot execute supervisor pages; sstatus.SUM=0 keeps user pages unreadable in S-mode, SUM convergence review SEC).
+- **State:** ENABLED. SMEP: CR4 set from CPUID.7.0:EBX[7] by enable_smep() (arch/x86_64/cpu.rs). SMAP: armed in smap_report() when CPUID.7.0:EBX[20] is set (P0-U5, 2026-12-04), the kernel page-table links being supervisor-only; the same function re-reads live CR4 on every boot and warns when the bit is missing, so a silently-off SMAP (the G1 defect class) cannot pass. User memory is reached only through the uaccess primitives inside stac/clac brackets (D-18, ~55 ns per bracket). CR0.WP is set from earliest boot.
 - **Reference:** Reference: CR4.SMAP+SMEP set at boot; stac/clac around uaccess.
-- **Gap class:** project
-- **Regression guard:** Boot tripwire + LTP full-family sweep (any missed raw user deref panics at runtime)
+- **Gap class:** ok
+- **Regression guard:** Boot-log assertion of live CR4 (smap_report) + LTP full-family sweep (a missed raw user deref faults at runtime)
 
 #### riscv64 SUM discipline — OK
 
@@ -76,10 +75,10 @@ and leak hygiene protect the boundary's enforcement machinery).
 
 #### capability set breadth (41 caps) — PROJECT
 
-- **State:** All 41 CAP_* constants present with exact Linux UAPI numbering (security/capability.rs); Cap(u64) with valid-mask enforcement; capget/capset ABI via lo/hi halves. Enforcement coverage is PARTIAL: checked at setuid/setgid exec transition (cap drop rules), kill permission, seccomp attach, mount/umount, chroot, mknod, syslog, reboot, clock_set, iopl/ioperm (x86), IPC owner override. NOT enforced (no-op or absent): CAP_NET_ADMIN/NET_RAW class gates (raw socket create unprivileged — audit pending), CAP_IPC_LOCK (mlock unbounded), CAP_SYS_RESOURCE (rlimits bypass unprivileged?).
-- **Reference:** Reference: every capable() site enumerated in Documentation/security; ~120 check sites.
+- **State:** All 41 CAP_* constants present with the UAPI numbering (security/capability.rs); Cap(u64) with valid-mask enforcement; capget/capset ABI by lo/hi halves. About 100 capable() call sites cover 32 of the 41 constants (counted 2026-12-24) against the reference's ~120; NET_ADMIN, NET_RAW, NET_BIND_SERVICE, IPC_LOCK, SYS_RESOURCE, SETFCAP, SYS_PACCT, PERFMON, BPF, DAC_OVERRIDE and DAC_READ_SEARCH are among those checked. The 9 without a site (AUDIT_CONTROL, AUDIT_READ, AUDIT_WRITE, MAC_ADMIN, MAC_OVERRIDE, CHECKPOINT_RESTORE, LEASE, BLOCK_SUSPEND, NET_BROADCAST) belong to subsystems Rux does not have. Open: capable() has no namespace argument; file capabilities are not read on exec; a per-site audit of each subsystem's gates is not done.
+- **Reference:** Reference: every capable() site enumerated in Documentation/security; ~120 check sites, each checked against the target's user namespace.
 - **Gap class:** project
-- **Regression guard:** LTP capability family (capset01-08, execve cap drops); new: per-syscall capability audit pass in this lane
+- **Regression guard:** LTP capability family (capset01-08, execve cap drops); security-remediation-plan.md items 1.11 and 2.17
 
 #### setuid/setgid exec transitions — OK
 
@@ -97,7 +96,7 @@ and leak hygiene protect the boundary's enforcement machinery).
 
 #### seccomp (engine) — OK
 
-- **State:** REAL and substantially complete (U1c landed, coordinator's 'likely no engine' was stale): classic-BPF subset interpreter (LD|W|ABS/IMM, JMP|JEQ/JGT/JGE/JSET|K, RET|K; max 4096 insns; oob-load and fall-off-end kill), gate called from BOTH trap paths BEFORE dispatch, STRICT and FILTER modes, kill actions queue SIGKILL, fork inheritance (fork.rs seccomp_dup).
+- **State:** REAL and substantially complete (U1c landed, coordinator's 'likely no engine' was stale): classic-BPF subset interpreter (LD|W|ABS/IMM, JMP|JEQ/JGT/JGE/JSET|K, RET|K; max 4096 insns; oob-load and fall-off-end kill), gate called from BOTH trap paths BEFORE dispatch, STRICT and FILTER modes, a violation raises SIGSYS with the action reset to default (seccomp_kill in process/task.rs), the filter is inherited across fork and kept across exec.
 - **Reference:** Reference: full classic BPF + cBPF-to-eBPF, filter STACKING, TSYNC, RET_TRACE, USER_NOTIF, SECCOMP_RET_KILL_PROCESS vs KILL_THREAD distinction, filter-LOG.
 - **Gap class:** ok
 - **Regression guard:** LTP prctl02/04 + the seccomp-nnp unit group (STRICT per-arch row; prctl04 rerun is merge debt behind the main panic fix)
@@ -109,12 +108,12 @@ and leak hygiene protect the boundary's enforcement machinery).
 - **Gap class:** quick
 - **Regression guard:** New unit rows (per-arch allowed sets); a STRICT-mode smoke on x86
 
-#### seccomp divergence: single filter, no TSYNC/TRACE/NOTIF — ACCEPTED
+#### seccomp: filter stacking, TSYNC and the TRAP action — PROJECT
 
-- **State:** One filter per task, new replaces old (documented in code); TSYNC/LOG/SPEC_ALLOW/TSYNC_ESRCH flag bits accepted-and-ignored (TSYNC semantics NOT applied despite being in the accept mask — a thread group calling TSYNC gets the filter only on the caller); KILL_PROCESS and KILL_THREAD both kill the current task (seccomp_kill queues SIGKILL on current only).
-- **Reference:** Reference: filters stack (all evaluated, most restrictive wins); TSYNC applies to all sharing threads with E2BIG/ESRCH shapes; KILL_PROCESS kills the thread group.
-- **Gap class:** accepted
-- **Regression guard:** documented divergence — register in design-divergences.md when the stacking work lands. Kill SIGNAL identity now matches the reference (SIGSYS, force semantics — session 2; was SIGKILL)
+- **State:** One filter per task and a new one replaces the old; TSYNC, LOG, SPEC_ALLOW and TSYNC_ESRCH are accepted and ignored (a thread group that asks for TSYNC gets the filter on the calling thread only); KILL_PROCESS and KILL_THREAD both kill the calling task; RET_TRAP, RET_TRACE and RET_USER_NOTIF are not implemented; the SIGSYS carries no siginfo. Reclassified from accepted to project on 2026-12-24 (user decision): a caller that asks for TSYNC or stacks a second filter gets a weaker sandbox than it requested. That is a behavior difference, not an internal design choice, so it is work.
+- **Reference:** Reference: filters stack (all evaluated, most restrictive wins); TSYNC applies to all sharing threads with E2BIG/ESRCH shapes; KILL_PROCESS kills the thread group; TRAP delivers SIGSYS with si_callno.
+- **Gap class:** project
+- **Regression guard:** security-remediation-plan.md round 1, item 1.4: unit rows plus a two-thread probe. The kill signal identity already matches the reference (SIGSYS, default action — session 2; was SIGKILL)
 
 ### MAC
 
@@ -150,44 +149,44 @@ and leak hygiene protect the boundary's enforcement machinery).
 - **Gap class:** project
 - **Regression guard:** LTP pidns family (runs in fleet)
 
-#### NET/USER/MOUNT/IPC namespaces — PROJECT
+#### user / network / mount / IPC / cgroup / time namespaces — PROJECT
 
-- **State:** STUBS: task.rs carries ns_net/ns_user Arcs marked '(stub)' in the comments; CLONE_NEWNET/NEWUSER return shapes unverified — audit row for this lane.
-- **Reference:** Reference: full implementations.
+- **State:** Read on 2026-12-24 (process/ns.rs, process/idmap.rs, ipc/util.rs). UTS: real. Mount: a per-namespace copy of the mount table, no propagation. IPC: SysV objects are scoped by namespace inum, with no per-namespace limits. User: uid_map, gid_map and setgroups exist; the namespace grants no capabilities and capable() has no namespace argument (security/mod.rs). Network: a stub object, devices and addresses are global. cgroup: accepted as a no-op. time: absent.
+- **Reference:** Reference: full implementations; CLONE_NEWUSER grants full capabilities inside the new namespace; capable() is checked against the target's user namespace.
 - **Gap class:** project
-- **Regression guard:** LTP namespaces family (expected FAIL — record baseline)
+- **Regression guard:** security-remediation-plan.md items 1.8 and 2.17; LTP namespaces family (record the baseline)
 
 ### information leaks
 
 #### /proc/kallsyms addresses — QUICK
 
-- **State:** REAL ADDRESSES to every reader (fs/procfs/kallsyms.rs header says so: 'Linux masks with kptr_restrict — Rux has no such knob'). Defeats KASLR by reading one file (and KASLR is off anyway).
-- **Reference:** Reference: kptr_restrict=1 zeroes addresses for unprivileged readers; kallsyms shows 0000000000000000.
+- **State:** kptr_restrict exists (fs/procfs/sysctl.rs, consumed by debug/ksyms.rs addresses_visible): 0 prints real addresses to everyone, 1 masks them unless CAP_SYSLOG, 2 masks them always. /proc/kallsyms follows the knob. The default is 0 and the test images do not raise it, so an unprivileged reader still gets real addresses on a standard boot (and KASLR is off anyway).
+- **Reference:** Reference: the same knob; a hardened distribution sets it to 1 at boot and kallsyms shows 0000000000000000.
 - **Gap class:** quick
-- **Regression guard:** grep test: unprivileged read of /proc/kallsyms yields zeros when the knob lands
+- **Regression guard:** security-remediation-plan.md item 1.14: the test images raise the knob at boot; probe that an unprivileged read then yields zeros
 
 #### KASLR — PROJECT
 
-- **State:** DISABLED (memory_layout.rs KernelMapping.kaslr_offset: '0 if KASLR disabled'; boot.S loads fixed KERNEL_ENTRY). Field and plumbing exist; no entropy source is wired at boot.
+- **State:** DISABLED. riscv64 and aarch64 carry an offset field fixed at 0 (arch/*/mm/memory_layout.rs); x86_64 has no randomization code. No entropy source is wired at boot.
 - **Reference:** Reference: CONFIG_RANDOMIZE_BASE, offset from RDRAND/trng.
 - **Gap class:** project
-- **Regression guard:** boot print of kaslr_offset twice must differ; PMP/phys window constraints on riscv64 make this a design task
+- **Regression guard:** boot print of kaslr_offset twice must differ; PMP/phys window constraints on riscv64 make this a design task; security-remediation-plan.md items 2.1 and 2.3
 
 #### kernel pointers in other /proc nodes — QUICK
 
-- **State:** NOT audited. /proc/[pid]/stat has kstkeip/kstkesp fields (pid.rs) — check they are 0; /proc/[pid]/wchan, stack (dfx) unaudited. DFX files under debugfs are root-gated by DAC only.
-- **Reference:** Reference: kptr_restrict governs all of these.
+- **State:** /proc/[pid]/stack and /proc/[pid]/wchan print kernel text addresses (symbolized) and do not consult kptr_restrict; the stack generator has no permission check, and the open path has a ptrace rule for environ only (fs/procfs/pid.rs, fs/procfs/mod.rs). /proc/modules and /proc/timer_list print zeros. DFX files under debugfs are root-gated by DAC only.
+- **Reference:** Reference: kptr_restrict governs all of these; /proc/[pid]/stack also needs the ptrace rule.
 - **Gap class:** quick
-- **Regression guard:** audit pass over procfs/pid.rs generators in this lane
+- **Regression guard:** security-remediation-plan.md items 1.1 and 1.6: probe with kptr_restrict=1 as an unprivileged reader
 
 ### attack surface
 
 #### syscalls reachable with zero caps — PROJECT
 
-- **State:** Everything except the capable()-gated set (mount/umount, chroot, mknod, setuid-family, reboot, swapon, syslog, seccomp-attach, clock_set). Raw sockets (AF_PACKET if present), bpf(ENOSYS), kexec(N/A), io_uring(present? io_uring/ dir exists — audit), userfaultfd audit pending.
+- **State:** Everything except the capable()-gated set (mount/umount, chroot, mknod, setuid-family, reboot, swapon, syslog, seccomp-attach, clock_set). Raw and packet sockets need CAP_NET_RAW. bpf(2) is real and needs CAP_BPF or CAP_SYS_ADMIN for every command (unprivileged_bpf_disabled fixed at 2); perf_event_open follows perf_event_paranoid=2; io_uring is real and has no disable knob; userfaultfd, modify_ldt and kexec return ENOSYS; /dev/mem-class device nodes do not exist (read on 2026-12-24).
 - **Reference:** Reference: distro lockdown lists; same shape otherwise.
 - **Gap class:** project
-- **Regression guard:** the per-syscall capability audit pass (privilege model row)
+- **Regression guard:** security-remediation-plan.md section 3.6: the per-site audit of the remaining gates
 
 #### debugfs/dfx exposure — OK
 
@@ -201,4 +200,5 @@ and leak hygiene protect the boundary's enforcement machinery).
 | session | changes |
 |---|---|
 | 1 (2026-10-29) | Ledger created. First hardening item: seccomp STRICT-mode x86_64 number bug + PR_SET_NO_NEW_PRIVS (quick rows). |
+| 2 (2026-12-24) | Rows read against main: SMAP/SMEP armed (ok), capability sites recounted (about 100), namespaces row rewritten, kptr_restrict row corrected, attack-surface row refreshed; seccomp filter stacking and TSYNC reclassified from accepted to project. Full comparison and the rounds: security-remediation-plan.md. |
 
