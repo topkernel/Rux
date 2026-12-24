@@ -104,11 +104,16 @@ The host is x86 with KVM — the fastest virtualization for x86 guests
 
 Two active goals, in priority order:
 
-1. **Stability of the OpenHarmony x86_64 image.** Every boot reaches
-   the lock screen, with no panic, and the slow boots are explained.
-   The half-hourly patrol works from
+1. **Stability of the OpenHarmony x86_64 image.** The minimum that
+   counts as stable is the user directive of 2026-12-24: stress tests
+   and monkey tests running in OpenHarmony for at least 72 hours with
+   no panic. A boot that reaches the lock screen is where that run
+   starts; the earlier wording of this item ("every boot reaches the
+   lock screen, with no panic, and the slow boots are explained") is
+   the floor under the bar, not the goal. The half-hourly patrol
+   works from
    `/home/william/rux-agents/irqstack/run/oh-stability-state.md`
-   (rules, state, task list). State on 2026-12-19: 48 boots, 43 at
+   (rules, state, task list). Boot state on 2026-12-19: 48 boots, 43 at
    the lock screen (38 of them at 10.1 s, the fast ones at 8.0 s),
    about 5 in 48 stayed at the logo or the animation; where the 6 s
    of a slow boot go (hilogd 0.47 s against 1.00 s, SystemUI

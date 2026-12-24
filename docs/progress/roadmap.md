@@ -33,6 +33,9 @@ The mainline unsafe collection is complete and machine-enforced.
 2. OH: interactive launcher from the lock screen (spawn-stall
    userspace races + the stranded-reader wake family)
 3. Ubuntu 24.04: past the glib freeze toward serial login
+4. OH stability bar (user directive 2026-12-24): stress tests and
+   monkey tests in the image for at least 72 hours with no panic;
+   every boot reaching the lock screen is the floor under it
 
 ## Previous Phase (2026-11-14): merge day — OH lock screen reached, Ubuntu 24.04 at graphical.target
 
