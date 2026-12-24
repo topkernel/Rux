@@ -9,13 +9,13 @@ produced by autonomous AI agents; people set the goals and review what gets merg
 Unmodified Ubuntu boots to a desktop. Unmodified OpenHarmony boots to its applications.
 No patches, no recompiles, no shims.
 
-**454,000 lines · 3 architectures · 349 system calls · 1.16% `unsafe` · LTP 1,139 / 1,869**
+**454,000 lines · 3 architectures · 349 system calls · 1.3% `unsafe` · LTP 1,139 / 1,869**
 
 [![Rust](https://img.shields.io/badge/Rust-nightly-orange.svg)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-x86__64%20%7C%20riscv64%20%7C%20aarch64-informational.svg)](#architecture)
 [![Tests](https://img.shields.io/badge/tests-LTP%201%2C139%20%C2%B7%20suite%202%2C706-brightgreen.svg)](#what-runs)
-[![unsafe](https://img.shields.io/badge/unsafe-1.16%25%20%C2%B7%2021%20audited%20files-orange.svg)](#safety)
+[![unsafe](https://img.shields.io/badge/unsafe-1.3%25%20%C2%B7%2021%20audited%20files-orange.svg)](#safety)
 [![Docs](https://img.shields.io/badge/reports-topkernel.github.io%2FRux-2EA043.svg)](https://topkernel.github.io/Rux/en/)
 
 Documentation: **[English](https://topkernel.github.io/Rux/en/)** · **[中文](https://topkernel.github.io/Rux/)**
@@ -48,7 +48,7 @@ Rux takes the kernel ABI as its specification. Syscall numbers and semantics, EL
 - **IPC.** A complete binder implementation (10,704 lines; it carries OpenHarmony's whole service mesh), unix sockets in stream, datagram and sequenced-packet modes, netlink, pipes, SysV IPC, epoll in level and edge modes, io_uring, splice. *Measured:* pipe latency 3.69 µs, pipe bandwidth 3.7× and unix bandwidth 2.1× the reference kernel's.
 - **Networking.** A TCP/IP stack written in the tree: TCP with retransmission and congestion control, UDP, ICMP, ARP, IPv4 defragmentation, a minimal IPv6, over virtio-net and loopback. *Measured:* loopback TCP latency 12.6 µs against 23.5 µs.
 - **Processes.** fork, clone3 and exec with copy-on-write, queued signals with siginfo, ptrace with register sets and single-step, UTS, mount and PID namespaces, cgroup v2 with cpu, memory and pids controllers, capabilities, an LSM framework, seccomp. *Measured:* fork 37–40 µs and exec 39–41 µs, within 5–19% of the reference.
-- **Synchronisation.** Spinlocks, rwlocks, a handoff mutex with a bounded anti-starvation path, `rt_mutex` with priority-inheritance chains, seqlocks, tree RCU. *Verified:* 8 loom models and 4 SPIN models over the futex, interrupt/preempt, lock-ordering and scheduler protocols.
+- **Synchronisation.** Spinlocks, rwlocks, a handoff mutex with a bounded anti-starvation path, `rt_mutex` with priority-inheritance chains, seqlocks, tree RCU. *Verified:* 12 loom scenarios over the sleep-mutex handoff state machine and 4 SPIN models over the futex, interrupt/preempt, lock-ordering and scheduler protocols.
 
 → [Scheduler](https://topkernel.github.io/Rux/en/architecture/scheduler.html) · [Memory](https://topkernel.github.io/Rux/en/architecture/memory.html) · [File systems](https://topkernel.github.io/Rux/en/architecture/filesystem.html) · [IPC](https://topkernel.github.io/Rux/en/architecture/ipc.html) · [Boot and the port layer](https://topkernel.github.io/Rux/en/architecture/boot.html)
 
@@ -81,9 +81,9 @@ Behind: file creation and deletion 15–21×, `open` 1.71×, `read` 1.55×, `wri
 
 ## Safety
 
-`unsafe` is **1.16%** of the kernel — 4,427 of the 382,803 lines under `kernel/src` outside the test tree — and all but 7 lines of it sit in **21 audited files**, one per subsystem. **412 files** carry `#![forbid(unsafe_code)]`, so an `unsafe` block written there does not compile, and a repository gate checks where the keyword may appear. Every region is statement-granular: code stands inside `unsafe` only where the compiler insists (E0133), and a `SAFETY:` comment names the invariant each region holds.
+`unsafe` is **1.3%** of the kernel — 4,771 of the 374,683 lines under `kernel/src` outside the test tree, counted by `scripts/tcb_ledger.py`: the 4,056 lines inside `unsafe` blocks (1.1%) and the bodies of `unsafe fn` and `unsafe impl`. All but 7 regions of it sit in **21 audited files**, one per subsystem plus one at the root; the 7, in `io_uring/mod.rs` and `mm/vmap_stack.rs`, are what the mainline gate (`scripts/gate_unsafe_mainline.py`) reports. **349 files** carry `#![forbid(unsafe_code)]`, so an `unsafe` block written there does not compile, and a repository gate checks where the keyword may appear. Every region is statement-granular: code stands inside `unsafe` only where the compiler insists (E0133), and a `SAFETY:` comment names the invariant each region holds.
 
-The claim is checked four ways: **164 Kani proofs** cover the core `unsafe` primitives for all inputs; **1,190 host-side tests**, 118 of them property-test suites, run in CI; **loom** enumerates 8 scenarios including the handoff mutex, the priority-inheritance chain and the timers; **4 SPIN models** cover the futex, interrupt/preempt, lock-ordering and scheduler protocols, and Miri runs nightly.
+The claim is checked four ways: **166 Kani proofs** cover the core `unsafe` primitives, 16 of them with a loop bound; **1,190 host-side tests**, 118 of them property-test suites, run in CI; **loom** enumerates the interleavings of the sleep-mutex handoff state machine in 12 scenarios, 2 of them with a planted defect the model has to report; **4 SPIN models** cover the futex, interrupt/preempt, lock-ordering and scheduler protocols, and Miri runs nightly.
 
 The defect record is kept without exceptions. Of 35 memory-corruption bugs adjudicated, 24 had their defect inside an audited `unsafe` block, architecture assembly or an unsafe interior. 11 were in safe code, each an ownership, reference-count, lock-protocol or stack-depth decision that safe Rust does not type-check. No pointer-expression defect — indexing overrun, iterator invalidation, wild pointer arithmetic — has appeared in safe code.
 
