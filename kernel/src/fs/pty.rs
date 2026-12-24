@@ -100,6 +100,11 @@ const TIOCSIG: u32 = 0x4004_5436;
 const TCXONC: u32 = 0x540A;
 /// TCFLSH: TCIFLUSH 0, TCOFLUSH 1, TCIOFLUSH 2.
 const TCFLSH: u32 = 0x540B;
+/// TCSBRK (0x5409) and TCSBRKP (0x5445): a break. tcdrain() asks with
+/// TCSBRK and a non-zero argument (no break, the output waited for),
+/// tcsendbreak() with TCSBRKP and the duration in its argument.
+pub(crate) const TCSBRK: u32 = 0x5409;
+pub(crate) const TCSBRKP: u32 = 0x5445;
 /// IXANY: any character restarts an output that a stop character stopped.
 const IXANY: u32 = 0o4000;
 /// EXTPROC: the line discipline passes characters through (c_lflag).
@@ -1295,6 +1300,12 @@ pub fn pty_ioctl(file: &File, request: u32, arg: usize) -> Option<i64> {
             }
             Some(0)
         }
+        // TCSBRK and TCSBRKP (tty_ioctl): a break is sent through the
+        // driver's break_ctl, and a pty has none, so send_break answers 0
+        // whatever the argument; a non-zero argument to TCSBRK sends none
+        // anyway. Neither request was known here (LTP ptem01: tcsendbreak
+        // on the master and on the slave).
+        TCSBRK | TCSBRKP => Some(0),
         FIONREAD => {
             if arg == 0 || !access_ok(arg, 4) {
                 return Some(-(EFAULT as i64));
