@@ -143,6 +143,7 @@ docs/
 │   ├── perf-gate-baseline.md / perf-report.md / perf-audit.md
 │   ├── openharmony-port-plan.md (status header 2026-11-01) / dfx-align-plan.md
 │   ├── f4-ext4-route-map.md / wildwrite-hunt.md (active hunts)
+│   ├── security-remediation-plan.md # Security gap to the reference kernel and the three rounds that close it
 │   └── rust-kernel-best-practices.md / rust-kernel-survey.md / security-posture.md / tcb-ledger.md
 └── archive/               # Historical documents (60+ files, April-era reports,
     └── ...                # closed hunts, superseded plans)

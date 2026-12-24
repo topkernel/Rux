@@ -710,6 +710,7 @@ parity (24/24 matrix vs Linux).
 
 | Priority | Feature | Description |
 |----------|---------|-------------|
+| P1 | Security remediation | The security gap to the reference kernel, item by item, and the three rounds that close it: [security-remediation-plan.md](../development/security-remediation-plan.md) |
 | P1 | PID namespace | Process isolation |
 | P1 | cgroup v1 | Basic resource control (memory, CPU) |
 | P1 | IP fragmentation | Jumbo frame support |
@@ -727,5 +728,5 @@ parity (24/24 matrix vs Linux).
 
 ---
 
-**Document Version**: v32.0
-**Last Updated**: 2026-11-14
+**Document Version**: v32.1
+**Last Updated**: 2026-12-24
