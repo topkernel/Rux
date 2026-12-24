@@ -6,11 +6,11 @@
 //!
 //! Copy cores are `rep movsb`/`rep stosb` loops bracketed with
 //! `__ex_table` entries: the kernel's higher-half mappings coexist with
-//! user space and SMAP/SMEP are not enabled, so plain string ops reach
-//! user memory, and a #PF on an unmapped/unfaultable user page lands in
-//! the fixup (see arch/x86_64/mm/exception.rs `fixup_exception`) instead
-//! of the KernelPanic path — the copy then returns a short count, exactly
-//! like the riscv64 twin's SUM-bracketed copies.
+//! user space, so inside a STAC window (and everywhere until SMAP is
+//! armed in cpu::smap_report) plain string ops reach user memory, and a
+//! #PF on an unmapped/unfaultable user page lands in the fixup (see
+//! arch/x86_64/mm/exception.rs `fixup_exception`) instead of the
+//! KernelPanic path — the copy returns a short count, as on riscv64.
 //!
 //! Restartability is the load-bearing property: the architecture
 //! guarantees that an exception in the middle of a REP string leaves

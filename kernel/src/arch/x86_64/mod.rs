@@ -40,16 +40,16 @@ pub fn init() {
     // user memory is reachable ONLY through the uaccess primitives,
     // matching the riscv64 SUM-clear semantics.
     //
-    // SMAP ARMING IS NOT ATTEMPTED (sec-r1, 2026-11-02): actually
-    // setting CR4.SMAP at any pre-IDT stage triple-faults the machine
-    // on the first kernel data access after the store — the kernel
-    // dereferences at least one U/S-mapped page in early boot. The old
-    // CPUID bug (G1: EDX[20] read instead of EBX[20]) meant the arm
-    // path never executed anywhere, which is why this latent fault was
-    // invisible. cpu::smap_report() now prints the REAL armed state
-    // (CPUID capability + live CR4) on every boot so the gap cannot
-    // pass silently again; root-causing the triple fault is filed as
-    // its own work item (run/sec-r1-notes.md).
+    // SMAP is NOT armed at this stage (sec-r1, 2026-11-02): setting
+    // CR4.SMAP before the IDT is up triple-faulted the machine on the
+    // first kernel data access after the store — the kernel page-table
+    // links then carried the user bit, and the kernel dereferenced its
+    // own U/S-mapped pages. The old CPUID bug (G1: EDX[20] read instead
+    // of EBX[20]) meant the arm path had never executed, which is why
+    // the fault was invisible. SMAP is armed later, in cpu::smap_report()
+    // (P0-U5, 2026-12-04), once the links are supervisor-only; that
+    // function also prints the REAL armed state (CPUID capability +
+    // live CR4) on every boot, so a silently-off SMAP cannot pass again.
 
     // Set up the IDT, TSS, GDT (user + TSS entries) and the syscall MSRs.
     trap::init();

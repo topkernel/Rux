@@ -354,17 +354,17 @@ pub fn wrgsbase(base: u64) {
 /// side by side, so a silently-off SMAP (the original G1 defect class)
 /// can never pass unnoticed again.
 ///
-/// ARMING IS DELIBERATELY NOT ATTEMPTED (2026-11-02 finding, sec-r1):
-/// calling enable_smap() at any pre-IDT boot stage (arch_init and
-/// fpu_init were both tested) triple-faults the machine on the FIRST
-/// kernel data access after the CR4 store — on KVM and on TCG. The
-/// kernel dereferences at least one U/S-mapped page in early boot (prime
-/// suspect: a kernel stack or per-CPU structure mapped with the user
-/// bit). Because the old CPUID bug read EDX[20] (never set anywhere),
-/// the arm path had never executed before this round; exercising it is
-/// what exposed the latent fault. Root-causing it is its own lane
-/// (see run/sec-r1-notes.md); until then this report honestly states
-/// that user-mode access prevention is ABSENT.
+/// SMAP is armed HERE, not earlier (P0-U5, 2026-12-04). The first
+/// attempt, at a pre-IDT boot stage (2026-11-02 finding, sec-r1; both
+/// arch_init and fpu_init were tried), triple-faulted the machine on
+/// the FIRST kernel data access after the CR4 store, on KVM and on TCG:
+/// the kernel page-table links then carried the user bit, so the kernel
+/// dereferenced U/S-mapped pages of its own. With the links
+/// supervisor-only the arm is safe at this point. The report stays
+/// either way: it reads live CR4, so a bit that did not set is a
+/// boot-log warning, never a silent gap. The old CPUID bug (EDX[20]
+/// instead of EBX[20]) is why the arm path never ran before that
+/// round; exercising it is what exposed the fault.
 pub fn smap_report() {
     let (_, ebx, _, _) = cpuid(7, 0);
     let present = ebx & (1 << 20) != 0;
