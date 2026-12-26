@@ -174,7 +174,13 @@ pub struct Zone {
     /// Free areas for each order (buddy allocator)
     free_area: [FreeArea; MAX_ORDER + 1],
 
-    /// Zone lock for buddy operations
+    /// Zone lock for buddy operations. Taken with the interrupts of the
+    /// CPU saved, as the reference takes `zone->lock`: the page allocator
+    /// is called from a softirq too (the socket buffers of the receive
+    /// path, once the kernel heap has no block for them), and a softirq
+    /// that ran on a CPU holding this lock would wait for it forever
+    /// (the soak of 2026-12-27: `spinlock stuck` on this lock, the word
+    /// naming the waiting CPU itself, three boots in a row).
     lock: Spinlock<()>,
 
     /// Zone initialized flag
@@ -228,7 +234,7 @@ impl Zone {
             return;
         }
 
-        let _guard = self.lock.lock();
+        let _guard = self.lock.lock_irqsave();
 
         if self.initialized.load(Ordering::Acquire) {
             return;
@@ -356,7 +362,7 @@ impl Zone {
             return None;
         }
 
-        let _guard = self.lock.lock();
+        let _guard = self.lock.lock_irqsave();
         self.alloc_pages_locked(order)
     }
 
@@ -385,7 +391,7 @@ impl Zone {
     /// which splits a higher-order block and re-seeds the order-0 list)
     /// serves the remainder with its original exact accounting.
     pub fn alloc_pages_order0_batch(&self, n: usize, out: &mut [usize]) -> usize {
-        let _guard = self.lock.lock();
+        let _guard = self.lock.lock_irqsave();
         let want = n.min(out.len());
         let mut got = 0usize;
         let mut bulk = 0usize; // pages served off the zone fast path:
@@ -833,7 +839,7 @@ impl Zone {
             return;
         }
 
-        let _guard = self.lock.lock();
+        let _guard = self.lock.lock_irqsave();
 
         // R21-2: reset the descriptor — every raw-free caller's comments
         // claim this happens here, but no store existed: pages landed on
@@ -1100,7 +1106,7 @@ impl Zone {
     pub fn alloc_single_page(&self) -> Option<usize> {
         // R31-6: serialize like alloc_pages — the sole caller (compaction)
         // runs at peak zone pressure; the unlocked twin corrupted freelists.
-        let _guard = self.lock.lock();
+        let _guard = self.lock.lock_irqsave();
         self.alloc_from_order(0, 0)
     }
 
