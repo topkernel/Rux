@@ -10235,7 +10235,13 @@ pub mod x86_64 {
                 // rule holds.
                 let (va_lo, va_hi) = crate::mm::vmap_stack::arena_range();
                 let vmap_stack_top = (top as usize) >= va_lo && (top as usize) < va_hi;
-                if !(static_boot_stack || vmap_stack_top) || top & 0xF != 0 {
+                // A block the page allocator gave the stack slab (mm/page_block.rs):
+                // once the heap has no 64 KB block left, that is where a new stack
+                // comes from (the 72-hour soak, 2026-12-27: refused here, the previous
+                // rsp0 stayed and the next entry from user mode landed on another
+                // stack). Told by the page type on the block's first frame.
+                let page_block_stack = top != 0 && crate::mm::page_block::holds((top - 1) as usize);
+                if !(static_boot_stack || vmap_stack_top || page_block_stack) || top & 0xF != 0 {
                     // Raw-uart bounded report (the old print was putchar_no_lock —
                     // blind on release builds; the campaign's sixth blind printer):
                     // a genuinely out-of-range top is corruption-class evidence.
@@ -10379,8 +10385,11 @@ pub mod x86_64 {
                     // historical width, narrower than the configured heap
                     // (tasks allocated past it classify as static).
                     let heap_lo = crate::heap_window_screen_base();
+                    // A task in a block the page allocator gave (mm/page_block.rs: the
+                    // heap had no block for it) is a heap task as well.
                     let is_static = !(heap_lo..heap_lo + 0x0800_0000)
-                        .contains(&(next.as_ptr() as usize));
+                        .contains(&(next.as_ptr() as usize))
+                        && !crate::mm::page_block::holds(next.as_ptr() as usize);
                     // Resume-boundary guard (LTP chunk@700 panic hunt, KSO census
                     // 2026-11-02): a HEAP task with NO kernel stack (fields cleared
                     // at exit-free) or a DEAD state, resumed through a stale link,

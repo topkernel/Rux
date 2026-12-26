@@ -4194,8 +4194,12 @@ impl Task {
                 // screen. Alignment: arena slots are page-aligned, so the
                 // 16-byte rule holds there too.
                 let arena_ok = crate::mm::vmap_stack::is_arena_stack(addr);
-                let bogus = (addr & 0xF != 0 && !arena_ok)
-                    || (!arena_ok && (addr + KERNEL_STACK_SIZE > he || addr < hs));
+                // A stack carved out of a block the page allocator gave the
+                // stack slab (mm/page_block.rs: the heap had no 64 KB block
+                // left) is one of the two classes' standing as well.
+                let page_block_ok = crate::mm::page_block::holds(addr);
+                let bogus = (addr & 0xF != 0 && !arena_ok && !page_block_ok)
+                    || (!arena_ok && !page_block_ok && (addr + KERNEL_STACK_SIZE > he || addr < hs));
                 if bogus {
                     const MSG: &[u8] = b"stackfree: BOGUS bottom=0x";
                     for &b in MSG { putchar(b); }

@@ -6,7 +6,16 @@
 //! for real, through the buddy's own allocation: it takes every block of
 //! the heap that could hold 64 KB (half of the heap's free memory stays
 //! in the lower orders) and gives them back at the end.
+//!
+//! The counts are compared around each step, never against their value
+//! at the start: while the heap has no large block, any allocation of
+//! the kernel's own may take a block from the page allocator. And the
+//! heap gets large blocks back while the rows run (frees of the
+//! kernel's own join their buddies), so every row drains it again
+//! first: a block it then takes out of the heap is the row's own
+//! failure, named as such.
 
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::alloc::Layout;
 use core::sync::atomic::Ordering;
@@ -20,6 +29,9 @@ use crate::mm::page_block;
 
 const GROUP: &str = "page-block";
 const BLOCK: usize = 64 * 1024;
+
+/// Live blocks, their bytes, the blocks taken since boot.
+type Counts = (usize, usize, u64);
 
 fn high_orders_free() -> usize {
     let (_, _, blocks) = buddy_free_census_lockfree();
@@ -40,19 +52,43 @@ fn take_high_orders() -> Vec<(*mut u8, Layout)> {
     held
 }
 
+/// Drain again: take the large blocks the heap got back since the last
+/// call; false when one is left that cannot be taken.
+fn keep_drained(held: &mut Vec<(*mut u8, Layout)>) -> bool {
+    held.extend(take_high_orders());
+    high_orders_free() == 0
+}
+
 fn give_back(held: Vec<(*mut u8, Layout)>) {
     for (ptr, layout) in held {
         HEAP_ALLOCATOR.dealloc(ptr, layout);
     }
 }
 
-/// Live blocks, their bytes, the blocks taken since boot.
-fn live() -> (usize, usize, u64) {
+fn live() -> Counts {
     (
         page_block::LIVE.load(Ordering::Relaxed),
         page_block::LIVE_BYTES.load(Ordering::Relaxed),
         page_block::TAKEN.load(Ordering::Relaxed),
     )
+}
+
+/// The block at `p`, of `bytes`, came from the page allocator since `t`:
+/// one more taken, one more live of at least its size, outside the heap,
+/// on a marked frame.
+fn came_from_pages(t: Counts, p: usize, bytes: usize) -> bool {
+    let now = live();
+    now.2 >= t.2 + 1
+        && now.0 >= t.0 + 1
+        && now.1 >= t.1 + bytes
+        && !in_heap_or_slab(p)
+        && block_frame(p)
+}
+
+/// The block at `p`, of `bytes`, went back to the page allocator since
+/// `held`: one live block fewer, its frame unmarked.
+fn went_back(held: Counts, p: usize) -> bool {
+    live().0 < held.0 && !block_frame(p)
 }
 
 fn in_heap_or_slab(p: usize) -> bool {
@@ -96,12 +132,15 @@ fn raw_block() -> (*mut u8, Layout) {
     (raw, Layout::from_size_align(BLOCK, 1).unwrap())
 }
 
+fn counts(a: Counts, b: Counts) -> String {
+    alloc::format!("{:?} then {:?}", a, b)
+}
+
 pub fn test_page_block() {
     test_group_start(GROUP);
 
-    let before = live();
-    let held = take_high_orders();
-    if high_orders_free() != 0 {
+    let mut held = take_high_orders();
+    if !keep_drained(&mut held) {
         give_back(held);
         test_skip(
             "with no block of 64 KB in the heap, the allocation comes from the page allocator",
@@ -111,126 +150,201 @@ pub fn test_page_block() {
     }
 
     let name = "with no block of 64 KB in the heap, the allocation comes from the page allocator";
+    keep_drained(&mut held);
+    let t = live();
     let mut v: Vec<u8> = alloc::vec![0u8; BLOCK];
     let p = v.as_mut_ptr() as usize;
-    if v.len() == BLOCK
-        && live() == (before.0 + 1, before.1 + BLOCK, before.2 + 1)
-        && !in_heap_or_slab(p)
-        && p % 4096 == 0
-        && block_frame(p)
-        && whole_range(&mut v)
-    {
+    let ok = came_from_pages(t, p, BLOCK) && p % 4096 == 0 && whole_range(&mut v);
+    let held_now = live();
+    if ok {
         test_pass(name);
     } else {
-        test_fail(name, "the block did not come from the page allocator");
+        test_fail(name, &alloc::format!("block {:#x}, counts {}", p, counts(t, live())));
     }
     drop(v);
     let name = "the free of the block returns it to the page allocator";
-    if live() == (before.0, before.1, before.2 + 1) && !block_frame(p) {
+    if ok && went_back(held_now, p) {
         test_pass(name);
     } else {
-        test_fail(name, "the block is still counted, or its frame still marked");
+        test_fail(name, &counts(held_now, live()));
     }
 
     let name = "a block of a megabyte comes the same way";
+    keep_drained(&mut held);
+    let t = live();
     let mut big: Vec<u8> = alloc::vec![0u8; 1 << 20];
-    if live() == (before.0 + 1, before.1 + (1 << 20), before.2 + 2)
-        && !in_heap_or_slab(big.as_mut_ptr() as usize)
-        && whole_range(&mut big)
-    {
+    let big_p = big.as_mut_ptr() as usize;
+    let ok = came_from_pages(t, big_p, 1 << 20) && whole_range(&mut big);
+    let held_now = live();
+    if ok {
         test_pass(name);
     } else {
-        test_fail(name, "the block did not come from the page allocator");
+        test_fail(name, &alloc::format!("block {:#x}, counts {}", big_p, counts(t, live())));
     }
     drop(big);
+    if !went_back(held_now, big_p) {
+        test_fail(name, "the megabyte did not go back");
+    }
 
     let name = "a block aligned to a word comes the same way";
+    keep_drained(&mut held);
+    let t = live();
     let mut words: Vec<u64> = alloc::vec![0u64; BLOCK / 8];
-    let wp = words.as_mut_ptr() as usize;
-    if live() == (before.0 + 1, before.1 + BLOCK, before.2 + 3)
-        && !in_heap_or_slab(wp)
-        && wp % 8 == 0
-        && whole_words(&mut words)
-    {
+    let words_p = words.as_mut_ptr() as usize;
+    let ok = came_from_pages(t, words_p, BLOCK) && words_p % 8 == 0 && whole_words(&mut words);
+    let held_now = live();
+    if ok {
         test_pass(name);
     } else {
-        test_fail(name, "the block did not come from the page allocator");
+        test_fail(name, &alloc::format!("block {:#x}, counts {}", words_p, counts(t, live())));
     }
     drop(words);
+    if !went_back(held_now, words_p) {
+        test_fail(name, "the block did not go back");
+    }
 
     let name = "a growth past the block moves it to a new one from the page allocator";
     // The growth doubles the capacity: the new block is 128 KB.
+    keep_drained(&mut held);
+    let t = live();
     let mut v: Vec<u8> = Vec::with_capacity(BLOCK);
     v.resize(BLOCK + 4096, 5);
-    if v.len() == BLOCK + 4096
+    let grew_p = v.as_mut_ptr() as usize;
+    let now = live();
+    let ok = v.len() == BLOCK + 4096
         && v.iter().all(|&b| b == 5)
-        && live() == (before.0 + 1, before.1 + 2 * BLOCK, before.2 + 5)
-    {
+        && now.2 >= t.2 + 2
+        && now.0 >= t.0 + 1
+        && now.1 >= t.1 + 2 * BLOCK
+        && !in_heap_or_slab(grew_p)
+        && block_frame(grew_p);
+    let held_now = now;
+    if ok {
         test_pass(name);
     } else {
-        test_fail(name, "the grown block is not one from the page allocator");
+        test_fail(name, &alloc::format!("block {:#x}, counts {}", grew_p, counts(t, now)));
     }
     drop(v);
+    if !went_back(held_now, grew_p) {
+        test_fail(name, "the grown block did not go back");
+    }
 
     let name = "a small object still comes from the heap";
     let mut v: Vec<u8> = alloc::vec![0u8; 64];
     v[0] = 1;
-    if in_heap_or_slab(v.as_mut_ptr() as usize) && live() == (before.0, before.1, before.2 + 5) {
+    if in_heap_or_slab(v.as_mut_ptr() as usize) {
         test_pass(name);
     } else {
         test_fail(name, "a 64-byte object came from the page allocator");
     }
     drop(v);
 
-    let mut returned = true;
+    let mut why = String::new();
     for path in 0..3 {
+        keep_drained(&mut held);
+        let taken_at = live();
         let (raw, layout) = raw_block();
-        if live() != (before.0 + 1, before.1 + BLOCK, before.2 + 6 + path as u64) {
-            returned = false;
-        }
-        match path {
-            0 => dealloc_direct(raw, layout),
-            1 => dealloc_untracked_pub(raw, layout),
-            _ => defer_dealloc(raw as usize, layout),
-        }
-        if live() != (before.0, before.1, before.2 + 6 + path as u64) {
-            returned = false;
+        let held_now = live();
+        let marked = block_frame(raw as usize) && !in_heap_or_slab(raw as usize);
+        let after = match path {
+            0 => {
+                dealloc_direct(raw, layout);
+                live()
+            }
+            1 => {
+                dealloc_untracked_pub(raw, layout);
+                live()
+            }
+            _ => {
+                defer_dealloc(raw as usize, layout);
+                live()
+            }
+        };
+        if !(held_now.2 >= taken_at.2 + 1
+            && held_now.0 >= taken_at.0 + 1
+            && held_now.1 >= taken_at.1 + BLOCK
+            && marked)
+            || after.0 >= held_now.0
+            || block_frame(raw as usize)
+        {
+            why = alloc::format!(
+                "path {}: before {:?}, held {:?}, after {:?}, marked {}",
+                path, taken_at, held_now, after, marked
+            );
         }
     }
     let name = "the other free paths return such a block";
-    if returned && live() == (before.0, before.1, before.2 + 8) {
+    if why.is_empty() {
         test_pass(name);
     } else {
-        test_fail(name, "a free path did not return the block to the page allocator");
+        test_fail(name, &why);
     }
 
     let name = "a second free of the block is refused";
+    keep_drained(&mut held);
     let (raw, layout) = raw_block();
+    let held_now = live();
+    let marked = block_frame(raw as usize);
     dealloc_direct(raw, layout);
     let at = live();
     dealloc_direct(raw, layout);
     dealloc_untracked_pub(raw, layout);
     defer_dealloc(raw as usize, layout);
-    if at == (before.0, before.1, before.2 + 9) && live() == at {
-        test_pass(name);
+    let now = live();
+    if !(marked && at.0 < held_now.0 && !block_frame(raw as usize)) || now.0 != at.0 {
+        test_fail(
+            name,
+            &alloc::format!(
+                "marked {}, the counts around the free {} and after the stale frees {}",
+                marked,
+                counts(held_now, at),
+                counts(at, now)
+            ),
+        );
     } else {
-        test_fail(name, "a frame that is not a block was passed to the page allocator");
+        test_pass(name);
     }
 
     let name = "a pointer of the heap is not taken for one";
     let mut v: Vec<u8> = alloc::vec![0u8; 8192];
     let refused = !page_block::free(v.as_mut_ptr(), 1);
     v[..].fill(9);
-    if in_heap_or_slab(v.as_mut_ptr() as usize) && refused && live() == at && v[8191] == 9 {
+    if in_heap_or_slab(v.as_mut_ptr() as usize) && refused && v[8191] == 9 {
         test_pass(name);
     } else {
         test_fail(name, "a heap pointer was taken for a block of the page allocator");
     }
     drop(v);
 
+    let name = "a block is told from its inside, and nothing else is";
+    keep_drained(&mut held);
+    let mut v: Vec<u8> = alloc::vec![0u8; BLOCK];
+    let p = v.as_mut_ptr() as usize;
+    static OUTSIDE: u64 = 0;
+    let told = (
+        page_block::holds(p),
+        page_block::holds(p + BLOCK - 1),
+        page_block::holds(p + 12345),
+        page_block::holds(&OUTSIDE as *const u64 as usize),
+        page_block::holds(0),
+        in_heap_or_slab(p),
+    );
+    if told == (true, true, true, false, false, false) {
+        test_pass(name);
+    } else {
+        test_fail(
+            name,
+            &alloc::format!(
+                "block {:#x}: inside {:?}, last byte {:?}, middle {:?}, a kernel static {:?}, zero {:?}, in the heap or slab {:?}",
+                p, told.0, told.1, told.2, told.3, told.4, told.5
+            ),
+        );
+    }
+    drop(v);
+
     give_back(held);
     let name = "the blocks the setup took are back in the heap";
-    if high_orders_free() > 0 && live() == (before.0, before.1, before.2 + 9) {
+    if high_orders_free() > 0 {
         test_pass(name);
     } else {
         test_fail(name, "the heap has no large block after they were given back");

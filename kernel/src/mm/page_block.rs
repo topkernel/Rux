@@ -106,6 +106,38 @@ pub(crate) fn is_block_frame(pfn: usize) -> bool {
         .unwrap_or(false)
 }
 
+/// Whether the byte at `addr` lies in a block the page allocator gave.
+/// A kernel object in such a block is of the same standing as one in the
+/// heap, and the screens that tell a kernel pointer from a corrupted one
+/// ask this for the addresses outside the heap (the stack top a context
+/// switch publishes, a stack bottom on its way back, a task). The type
+/// sits on the first frame of the block, which lies up to sixteen frames
+/// below the frame of `addr` for the blocks a task or a stack takes; the
+/// block's order says whether `addr` is inside it.
+pub fn holds(addr: usize) -> bool {
+    let lo = WINDOW_LO.load(Ordering::Acquire);
+    let hi = WINDOW_HI.load(Ordering::Acquire);
+    if lo == 0 || addr < lo || addr >= hi {
+        return false;
+    }
+    let phys = crate::arch::mm::virt_to_phys(crate::arch::mm::VirtAddr::new(addr as u64))
+        .bits() as usize;
+    let mut pfn = phys / PAGE_SIZE;
+    for _ in 0..16 {
+        if let Some(page) = crate::mm::edges::page_ref_of(pfn) {
+            if page.page_type() == PageType::PageBlock {
+                let base = pfn * PAGE_SIZE;
+                return phys >= base && phys - base < (PAGE_SIZE << page.order());
+            }
+        }
+        if pfn == 0 {
+            break;
+        }
+        pfn -= 1;
+    }
+    false
+}
+
 fn note_window() {
     if WINDOW_LO.load(Ordering::Acquire) != 0 {
         return;
