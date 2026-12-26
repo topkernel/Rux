@@ -340,8 +340,8 @@ pub(crate) fn parse_shebang(data: &[u8]) -> Option<(&str, Option<&str>)> {
     }
 }
 
-/// Read file content from filesystem (ext4 or rootfs)
-fn read_exec_file(path: &str) -> Option<alloc::vec::Vec<u8>> {
+/// Read file content from filesystem (ext4 or rootfs), in pieces
+fn read_exec_file(path: &str) -> Result<Option<crate::fs::file_image::FileImage>, i32> {
     // VFS-first (OH Phase 2): the raw-ext4 shortcut below resolves
     // against the ROOT ext4 superblock only — executables on other
     // mounts (/vendor/bin/hdf_devhost for every display *_host service)
@@ -349,21 +349,27 @@ fn read_exec_file(path: &str) -> Option<alloc::vec::Vec<u8>> {
     // succeeded. Open through the VFS (any mount) and read in chunks.
     if let Ok(fd) = crate::fs::vfs::file_open(path, 0 /* O_RDONLY */, 0) {
         let file = crate::fs::file::get_file_fd(fd);
-        if let Some(file) = file {
-            let data = read_file_to_vec(&file, 0);
-            // fd came from file_open on the current task's table.
-            let _ = crate::fs::file::close_file_fd(fd);
-            if !data.is_empty() {
-                return Some(data);
+        let image = file.as_ref().map(|f| crate::fs::file_image::FileImage::read_from(f));
+        // fd came from file_open on the current task's table.
+        let _ = crate::fs::file::close_file_fd(fd);
+        if let Some(result) = image {
+            if !matches!(result, Ok(None)) {
+                return result;
             }
-        } else {
-            let _ = crate::fs::file::close_file_fd(fd);
         }
     }
-    if crate::fs::ext4::is_mounted() {
+    // The raw readers hand out the whole file in one buffer; it is split
+    // into pieces here and goes away.
+    let whole = if crate::fs::ext4::is_mounted() {
         crate::fs::ext4::read_file_from_mounted(path)
     } else {
         crate::fs::read_file_from_rootfs(path)
+    };
+    match whole {
+        Some(data) => crate::fs::file_image::FileImage::from_vec(&data)
+            .map(Some)
+            .ok_or(-(crate::errno::Errno::OutOfMemory as i32)),
+        None => Ok(None),
     }
 }
 
@@ -434,57 +440,6 @@ pub(crate) fn resolve_exec_file(path: &str) -> Result<ExecFile, i32> {
         gid: inode.gid.load(Relaxed),
         size: inode.size.load(Relaxed),
     })
-}
-
-/// Read `file` to EOF straight into a `Vec`: every read lands in the
-/// vector's spare tail, grown one chunk at a time once the capacity
-/// hint is used up.
-///
-/// No on-stack chunk.  The exec readers used a 16 KiB stack buffer,
-/// equal to the whole kernel stack: with stacks aligned to the
-/// reference's 16 KiB THREAD_SIZE it overflowed on every exec (OH boot,
-/// `do_execve` → `read_file_via`, 2,856 bytes past the guard,
-/// 2026-12-05).  The vector is zero-filled up front for its whole
-/// capacity, one memset per exec.
-fn read_file_to_vec(
-    file: &crate::fs::file::File,
-    cap: usize,
-) -> alloc::vec::Vec<u8> {
-    const READ_CHUNK: usize = 16384;
-    let mut data = alloc::vec![0u8; cap];
-    let mut len = 0usize;
-    loop {
-        if len == data.len() {
-            // No spare tail: the file reached (or outgrew) its size hint.
-            // One more chunk decides between EOF and a larger file.
-            data.resize(len + READ_CHUNK, 0);
-        }
-        let n = file.read_slice(&mut data[len..]);
-        if n <= 0 {
-            break;
-        }
-        len += n as usize;
-    }
-    data.truncate(len);
-    data
-}
-
-/// Read the whole file through a kernel-internal File Arc, presized from
-/// the inode size so the doubling-growth realloc copies of the old loop
-/// disappear (the exec target is a regular file; a bogus hint only costs
-/// one wrong-size allocation, correctness never depends on it).
-/// Returns None when nothing could be read.
-fn read_file_via(
-    file: &alloc::sync::Arc<crate::fs::file::File>,
-    size_hint: u64,
-) -> Option<alloc::vec::Vec<u8>> {
-    let cap = usize::try_from(size_hint).unwrap_or(0).min(64 * 1024 * 1024);
-    let data = read_file_to_vec(file, cap);
-    if data.is_empty() {
-        None
-    } else {
-        Some(data)
-    }
 }
 
 /// ARG_MAX approximation for execve argument limits (Linux uses a 2MB-ish
@@ -606,7 +561,8 @@ fn execcost_armed(n: u64) -> bool {
 /// Core execve implementation: load and execute an ELF binary.
 /// Handles shebang (#!) scripts by recursing with the interpreter.
 fn do_execve(pathname: &str, argv: &[alloc::string::String], envp: &[alloc::string::String], recursion_depth: u32) -> u64 {
-    use crate::fs::elf::{ElfLoader, Elf64Ehdr};
+    use crate::fs::elf::Elf64Ehdr;
+    use crate::fs::file_image::FileImage;
     use alloc::string::String;
     use alloc::vec::Vec;
 
@@ -668,23 +624,30 @@ fn do_execve(pathname: &str, argv: &[alloc::string::String], envp: &[alloc::stri
     // asapi_02, pipeio, fs_fill, ...). Retry a bounded number of times,
     // then fall back to the raw path readers once, before reporting
     // ENOENT.
-    let mut program_data = read_file_via(&exec_file.file, exec_file.size);
+    // The image comes in pieces (fs/file_image.rs): the largest
+    // allocation is one piece however large the program. A read that
+    // returns nothing is retried as before; a piece that cannot be
+    // allocated is ENOMEM, as in the reference (no retry, no kill).
+    let mut program_data = FileImage::read_from(&exec_file.file);
     let mut main_attempt = 1;
-    while program_data.is_none() && main_attempt < 3 {
-        program_data = read_file_via(&exec_file.file, exec_file.size);
+    while matches!(program_data, Ok(None)) && main_attempt < 3 {
+        program_data = FileImage::read_from(&exec_file.file);
         main_attempt += 1;
     }
-    if program_data.is_none() {
+    if let Ok(None) = program_data {
         program_data = read_exec_file(full_path.as_ref());
     }
     let program_data = match program_data {
-        Some(d) => d,
-        None => return -errno::ENOENT as u64,
+        Ok(Some(d)) => d,
+        Ok(None) => return -errno::ENOENT as u64,
+        Err(e) => return e as u64,
     };
     if ec { ec_read = crate::arch::cpu::read_time(); }
 
     // Check for shebang (#!) script — binfmt_script behavior
-    if let Some((interp, opt_arg)) = parse_shebang(&program_data) {
+    let mut head = [0u8; BINPRM_BUF_SIZE];
+    let head_len = program_data.read_at(0, &mut head);
+    if let Some((interp, opt_arg)) = parse_shebang(&head[..head_len]) {
         if recursion_depth >= MAX_BINPRM_RECURSION {
             return -errno::ELOOP as u64;
         }
@@ -700,38 +663,31 @@ fn do_execve(pathname: &str, argv: &[alloc::string::String], envp: &[alloc::stri
         return do_execve(interp, &new_argv, envp, recursion_depth + 1);
     }
 
-    // Validate ELF format
-    if ElfLoader::validate(&program_data).is_err() {
+    // Validate ELF format. The header is read out of the image (the
+    // file is held in pieces, never one buffer): the checks are those of
+    // ElfLoader::validate, the entry and the header count those of the
+    // old slice readers, with the whole header table inside the image.
+    if program_data.len() < core::mem::size_of::<Elf64Ehdr>() {
         return -errno::ENOEXEC as u64;
     }
-
-    // Get entry point
-    let entry = match ElfLoader::get_entry(&program_data) {
-        Ok(e) => e,
-        Err(_) => return -errno::ENOEXEC as u64,
-    };
-
-    // Get program header count
-    let phdr_count = match ElfLoader::get_program_headers(&program_data) {
-        Ok(n) => n,
-        Err(_) => return -errno::ENOEXEC as u64,
-    };
-
-    // SAFETY: program_data is a valid slice read from a verified ELF file;
-    // from_bytes validates the ELF header structure before returning.
-    let ehdr = match Elf64Ehdr::from_bytes(&program_data) {
+    let ehdr = match program_data.ehdr() {
         Some(e) => e,
+        None => return -errno::ENOEXEC as u64,
+    };
+    if !ehdr.is_executable() || !ehdr.check_machine() {
+        return -errno::ENOEXEC as u64;
+    }
+    let entry = ehdr.e_entry;
+    let phdr_count = match program_data.phdr_count(&ehdr) {
+        Some(n) => n,
         None => return -errno::ENOEXEC as u64,
     };
     if ec { ec_parse = crate::arch::cpu::read_time(); }
 
     // Check for PT_INTERP (dynamic executable)
     let mut interp_exec: Option<ExecFile> = None;
-    let interp_data: Option<alloc::vec::Vec<u8>> = if let Some(interp_path) = ElfLoader::get_interpreter(&program_data) {
-        let interp_str = match core::str::from_utf8(interp_path) {
-            Ok(s) => s,
-            Err(_) => return -errno::ENOEXEC as u64,
-        };
+    let interp_data: Option<FileImage> = if let Some(interp_path) = program_data.interpreter_path(&ehdr) {
+        let interp_str = interp_path.as_str();
         // A dynamic executable MUST have its interpreter, opened with the
         // same exec semantics as the main file (Linux open_exec: walk +
         // MAY_EXEC; a missing or non-executable interpreter is the walk's
@@ -746,7 +702,10 @@ fn do_execve(pathname: &str, argv: &[alloc::string::String], envp: &[alloc::stri
         while attempt < 3 {
             match resolve_exec_file(interp_str) {
                 Ok(f) => {
-                    data = read_file_via(&f.file, f.size);
+                    data = match FileImage::read_from(&f.file) {
+                        Ok(d) => d,
+                        Err(e) => return e as u64,
+                    };
                     if data.is_some() {
                         interp_exec = Some(f);
                         break;
@@ -977,7 +936,7 @@ fn do_execve(pathname: &str, argv: &[alloc::string::String], envp: &[alloc::stri
             exe_file_arc.is_some(), interp_file_arc.is_some(), full_path.as_ref());
     }
 
-    let elf_result = do_execve_elf(current, &program_data, &final_argv, &final_envp, entry, phdr_count_usize, &ehdr, full_path.as_ref(), interp_data.as_deref(), secure_exec, exe_file_arc.as_ref(), interp_file_arc.as_ref());
+    let elf_result = do_execve_elf(current, &program_data, &final_argv, &final_envp, entry, phdr_count_usize, &ehdr, full_path.as_ref(), interp_data.as_ref(), secure_exec, exe_file_arc.as_ref(), interp_file_arc.as_ref());
     let ec_t1: u64 = if ec { crate::arch::cpu::read_time() } else { 0 };
     if ec {
         crate::pr_info!(

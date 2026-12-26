@@ -6,6 +6,7 @@
 //! Virtual File System (VFS)
 
 pub mod file;
+pub mod file_image;
 // The subsystem's ONE audited unsafe file (mainline minimal-first
 // consolidation, 2026-11-27): the former `unsafe_edges` collection
 // renamed to `unsafe.rs` on disk, module named `edges` per the sibling

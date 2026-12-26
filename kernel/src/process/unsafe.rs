@@ -600,32 +600,6 @@ pub fn exec_copy_user_image(root_ppn: u64, vaddr: u64, src: &[u8]) -> bool {
     true
 }
 
-/// One audited edge for the ELF program-header lookups (fs/elf.rs owns
-/// the table contract).
-///
-/// INV-PROC-EXEC-ELF-1: `ehdr`/`data` come from a validated ELF image
-/// and `index < e_phnum` at every call site (loops are bounded by
-/// e_phnum or its derived phdr_count).
-#[inline]
-pub fn exec_phdr_at(
-    ehdr: &crate::fs::elf::Elf64Ehdr,
-    data: &[u8],
-    index: usize,
-) -> Option<crate::fs::elf::Elf64Phdr> {
-    // SAFETY: INV-PROC-EXEC-ELF-1 — validated image, bounded index.
-    unsafe { ehdr.get_program_header(data, index) }
-}
-
-/// One audited edge for the ELF-header validation of a file slice.
-///
-/// INV-PROC-EXEC-ELF-1 (header arm): `from_bytes` validates
-/// magic/layout internally; None for malformed images.
-#[inline]
-pub fn exec_ehdr_from(data: &[u8]) -> Option<crate::fs::elf::Elf64Ehdr> {
-    // SAFETY: INV-PROC-EXEC-ELF-1 — self-validating parser.
-    unsafe { crate::fs::elf::Elf64Ehdr::from_bytes(data) }
-}
-
 /// The fresh-tree mapping allocator (mm/mod.rs).
 ///
 /// INV-PROC-EXEC-MAP-1: `root` is a freshly allocated page-table root

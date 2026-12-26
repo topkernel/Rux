@@ -396,16 +396,26 @@ fn load_and_setup_elf(
     // audited edge); it is not runnable yet and nothing else holds a
     // borrow of it. do_execve_elf only needs it to carry a valid kernel
     // stack + pt_regs, both allocated by Task::new_task_at.
+    // The loader takes the images in pieces (fs/file_image.rs); these two
+    // come from the initial ramdisk, each read whole into one buffer.
+    let program_image = crate::fs::file_image::FileImage::from_vec(program_data)
+        .ok_or(ElfError::InvalidFormat)?;
+    let interp_image = match interp_data.as_deref() {
+        Some(d) => Some(
+            crate::fs::file_image::FileImage::from_vec(d).ok_or(ElfError::InvalidFormat)?,
+        ),
+        None => None,
+    };
     let result = crate::process::exec::do_execve_elf(
         task,
-        program_data,
+        &program_image,
         &argv,
         &envp,
         entry,
         phdr_count,
         &ehdr,
         init_path,
-        interp_data.as_deref(),
+        interp_image.as_ref(),
         false,
         init_file_arc.as_ref(),
         interp_file_arc.as_ref(),

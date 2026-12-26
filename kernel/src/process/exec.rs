@@ -244,14 +244,14 @@ pub(crate) fn add_segment_records(
 
 pub(crate) fn do_execve_elf(
     task: &mut crate::process::task::Task,
-    program_data: &[u8],
+    program_data: &crate::fs::file_image::FileImage,
     argv: &[String],
     envp: &[String],
     entry: u64,
     phdr_count: usize,
     ehdr: &crate::fs::elf::Elf64Ehdr,
     pathname: &str,
-    interp_data: Option<&[u8]>,
+    interp_data: Option<&crate::fs::file_image::FileImage>,
     secure_exec: bool,
     exe_file: Option<&alloc::sync::Arc<crate::fs::file::File>>,
     interp_file: Option<&alloc::sync::Arc<crate::fs::file::File>>,
@@ -347,7 +347,7 @@ pub(crate) fn do_execve_elf(
     for i in 0..phdr_count {
         // SAFETY: program_data is a valid ELF file slice and i < phdr_count is bounded
         // by the ELF header's e_phnum, so the program header index is in range.
-        let phdr = crate::process::edges::exec_phdr_at(ehdr, program_data, i)
+        let phdr = program_data.phdr_at(ehdr, i)
             .ok_or(crate::errno::Errno::FunctionNotImplemented.as_neg_i32())?;
 
         // W^X (sec-r1, L4): PT_GNU_STACK decides the stack's executability
@@ -566,7 +566,7 @@ pub(crate) fn do_execve_elf(
     if ec2_on { ec2_stack = crate::arch::cpu::read_time(); }
     for i in 0..phdr_count {
         // SAFETY: Same as above — i < phdr_count and program_data is a valid ELF slice.
-        let phdr = crate::process::edges::exec_phdr_at(ehdr, program_data, i)
+        let phdr = program_data.phdr_at(ehdr, i)
             .ok_or(crate::errno::Errno::FunctionNotImplemented.as_neg_i32())?;
 
         if phdr.is_load() {
@@ -595,8 +595,7 @@ pub(crate) fn do_execve_elf(
             // alloc_and_map_to_user_table).
             // Copy file data page by page.
             if file_size > 0 {
-                let src = &program_data[offset..offset + file_size as usize];
-                if !crate::process::edges::exec_copy_user_image(user_ppn, virt_addr, src) {
+                if !program_data.copy_to_user(user_ppn, virt_addr, offset, file_size as usize) {
                     return Err(crate::errno::Errno::OutOfMemory.as_neg_i32());
                 }
             }
@@ -612,7 +611,7 @@ pub(crate) fn do_execve_elf(
     // Initial mapping was RW (no X); now set exact R/W/X from program headers.
     if ec2_on { ec2_copy = crate::arch::cpu::read_time(); }
     for i in 0..phdr_count {
-        let phdr = crate::process::edges::exec_phdr_at(ehdr, program_data, i)
+        let phdr = program_data.phdr_at(ehdr, i)
             .ok_or(crate::errno::Errno::FunctionNotImplemented.as_neg_i32())?;
 
         if phdr.is_load() && phdr.p_memsz > 0 {
@@ -715,14 +714,14 @@ pub(crate) fn do_execve_elf(
     let (actual_entry, at_base) = if let Some(interp_bytes) = interp_data {        let interp_base: u64 = INTERP_BASE as u64;  // mmap_start - 16MB
 
         // SAFETY: interp_bytes is a validated ELF interpreter file loaded earlier.
-        let interp_ehdr = crate::process::edges::exec_ehdr_from(interp_bytes)
+        let interp_ehdr = interp_bytes.ehdr()
             .ok_or(crate::errno::Errno::ExecFormatError.as_neg_i32())?;
 
         let mut interp_min_vaddr: u64 = u64::MAX;
         let mut interp_max_vaddr: u64 = 0;
         for i in 0..interp_ehdr.e_phnum as usize {
             // SAFETY: i < e_phnum and interp_bytes is a valid ELF file.
-            if let Some(phdr) = crate::process::edges::exec_phdr_at(&interp_ehdr, interp_bytes, i) {
+            if let Some(phdr) = interp_bytes.phdr_at(&interp_ehdr, i) {
                 if phdr.is_load() {
                     if phdr.p_vaddr < interp_min_vaddr { interp_min_vaddr = phdr.p_vaddr; }
                     if let Some(end) = phdr.p_vaddr.checked_add(phdr.p_memsz) {
@@ -749,7 +748,7 @@ pub(crate) fn do_execve_elf(
         // zeroing: the allocator pre-zeroes every mapped page.
         for i in 0..interp_ehdr.e_phnum as usize {
             // SAFETY: i < e_phnum and interp_bytes is a valid ELF file.
-            if let Some(phdr) = crate::process::edges::exec_phdr_at(&interp_ehdr, interp_bytes, i) {
+            if let Some(phdr) = interp_bytes.phdr_at(&interp_ehdr, i) {
                 if phdr.is_load() && phdr.p_filesz > 0 {
                     let offset = phdr.p_offset as usize;
                     let filesz = phdr.p_filesz as usize;
@@ -759,11 +758,7 @@ pub(crate) fn do_execve_elf(
                     let dst = interp_base + (phdr.p_vaddr - interp_min_vaddr);
                     // SAFETY: user_ppn is this fresh address space's root;
                     // dst lies inside the freshly mapped interp range.
-                    if !crate::process::edges::exec_copy_user_image(
-                        user_ppn,
-                        dst,
-                        &interp_bytes[offset..offset + filesz],
-                    ) {
+                    if !interp_bytes.copy_to_user(user_ppn, dst, offset, filesz) {
                         return Err(crate::errno::Errno::OutOfMemory.as_neg_i32());
                     }
                 }
@@ -788,7 +783,7 @@ pub(crate) fn do_execve_elf(
             let mut src_off = None;
             for i in 0..interp_ehdr.e_phnum as usize {
                 // SAFETY: i < e_phnum and interp_bytes is a valid ELF file.
-                if let Some(ph) = crate::process::edges::exec_phdr_at(&interp_ehdr, interp_bytes, i) {
+                if let Some(ph) = interp_bytes.phdr_at(&interp_ehdr, i) {
                     if ph.is_load()
                         && interp_ehdr.e_entry >= ph.p_vaddr
                         && interp_ehdr.e_entry + 8 <= ph.p_vaddr + ph.p_filesz
@@ -800,7 +795,7 @@ pub(crate) fn do_execve_elf(
             }
             if let Some(src_off) = src_off {
                 let mut wb = [0u8; 8];
-                wb.copy_from_slice(&interp_bytes[src_off..src_off + 8]);
+                interp_bytes.read_at(src_off, &mut wb);
                 let want = u64::from_le_bytes(wb);
                 match crate::process::edges::exec_probe_read_u64(user_ppn, entry_va) {
                     Some((ptev, ppn)) => {
@@ -818,7 +813,7 @@ pub(crate) fn do_execve_elf(
 
         // Tighten PTE permissions for interpreter segments.
         for i in 0..interp_ehdr.e_phnum as usize {
-            if let Some(phdr) = crate::process::edges::exec_phdr_at(&interp_ehdr, interp_bytes, i) {
+            if let Some(phdr) = interp_bytes.phdr_at(&interp_ehdr, i) {
                 if phdr.is_load() && phdr.p_memsz > 0 {
                     let seg_start = interp_base + phdr.p_vaddr - interp_min_vaddr;
                     let seg_end = (seg_start + phdr.p_memsz + PAGE_SIZE as u64 - 1) & !(PAGE_SIZE as u64 - 1);
@@ -890,7 +885,7 @@ pub(crate) fn do_execve_elf(
     for i in 0..phdr_count {
         // SAFETY: get_program_header bounds-checks e_phoff/idx against
         // program_data (Wave 1 central check).
-        if let Some(ph) = crate::process::edges::exec_phdr_at(ehdr, program_data, i) {
+        if let Some(ph) = program_data.phdr_at(ehdr, i) {
             if ph.is_load() && ph.p_offset <= e_phoff && e_phoff < ph.p_offset + ph.p_filesz {
                 phdr_addr = e_phoff - ph.p_offset + ph.p_vaddr;
             }
@@ -1198,7 +1193,7 @@ pub(crate) fn do_execve_elf(
         let mut first_exec_set = false;
         for i in 0..phdr_count {
             // SAFETY: i < phdr_count and program_data is a valid ELF file slice.
-            if let Some(phdr) = crate::process::edges::exec_phdr_at(ehdr, program_data, i) {
+            if let Some(phdr) = program_data.phdr_at(ehdr, i) {
                 if phdr.is_load() {
                     let seg_start = exec_load_bias + phdr.p_vaddr;
                     let seg_end = seg_start + phdr.p_memsz;
@@ -1269,13 +1264,13 @@ pub(crate) fn do_execve_elf(
         if let Some(interp_bytes) = interp_data {
             let interp_base: u64 = 0x3FBF000000u64;
             // SAFETY: interp_bytes was already validated as a valid ELF file above.
-            let interp_ehdr = crate::process::edges::exec_ehdr_from(interp_bytes)
+            let interp_ehdr = interp_bytes.ehdr()
                 .ok_or(crate::errno::Errno::ExecFormatError.as_neg_i32())?;
             let mut interp_min: u64 = u64::MAX;
             let mut interp_max: u64 = 0;
             for i in 0..interp_ehdr.e_phnum as usize {
                 // SAFETY: i < e_phnum and interp_bytes is a valid ELF file.
-                if let Some(phdr) = crate::process::edges::exec_phdr_at(&interp_ehdr, interp_bytes, i) {
+                if let Some(phdr) = interp_bytes.phdr_at(&interp_ehdr, i) {
                     if phdr.is_load() {
                         if phdr.p_vaddr < interp_min { interp_min = phdr.p_vaddr; }
                         if let Some(end) = phdr.p_vaddr.checked_add(phdr.p_memsz) {
@@ -1301,7 +1296,7 @@ pub(crate) fn do_execve_elf(
                 let mut added_any = false;
                 for i in 0..interp_ehdr.e_phnum as usize {
                     // SAFETY: i < e_phnum and interp_bytes is a valid ELF file.
-                    if let Some(phdr) = crate::process::edges::exec_phdr_at(&interp_ehdr, interp_bytes, i) {
+                    if let Some(phdr) = interp_bytes.phdr_at(&interp_ehdr, i) {
                         if !phdr.is_load() || phdr.p_memsz == 0 {
                             continue;
                         }

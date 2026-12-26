@@ -565,6 +565,7 @@ pub mod ptrace_peek;
 pub mod memfd_shmem;
 #[cfg(feature = "unit-test")]
 pub mod memfd_reopen;
+pub mod file_image;
 pub mod dio_gate;
 #[cfg(feature = "unit-test")]
 pub mod if_name_by_index;
@@ -1312,6 +1313,7 @@ pub fn run_all_tests() {
     // stops, and what it leaves alone.
     memfd_shmem::test_memfd_shmem();
     memfd_reopen::test_memfd_reopen();
+    file_image::test_file_image();
     dio_gate::test_dio_gate();
     if_name_by_index::test_if_name_by_index();
     direct_io_layout::test_direct_io_layout();
