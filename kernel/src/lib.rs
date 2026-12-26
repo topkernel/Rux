@@ -210,6 +210,17 @@ fn alloc_error_handler(layout: core::alloc::Layout) -> ! {
         taskdump_raw_line(b" (");
         taskdump_dec((cp as u64 * 4096 / 1024) as u64);
         taskdump_raw_line(b"K)\n");
+        // The blocks the page allocator gave the heap (mm/page_block.rs):
+        // how many are live, their bytes, and how many were taken since
+        // boot. A failure of a block layout with live=0 means the page
+        // allocator had no such block either.
+        taskdump_raw_line(b"ALLOCTHROW page_blocks: live=");
+        taskdump_dec(crate::mm::page_block::LIVE.load(core::sync::atomic::Ordering::Relaxed) as u64);
+        taskdump_raw_line(b" bytes=");
+        taskdump_dec(crate::mm::page_block::LIVE_BYTES.load(core::sync::atomic::Ordering::Relaxed) as u64);
+        taskdump_raw_line(b" taken=");
+        taskdump_dec(crate::mm::page_block::TAKEN.load(core::sync::atomic::Ordering::Relaxed));
+        taskdump_raw_line(b"\n");
         // Kernel-heap reclaim before this failure (the direct reclaim
         // and kswapd's heap passes, mm/buddy_allocator.rs): whether
         // anything ran and what it freed. A failure with freed=0 and

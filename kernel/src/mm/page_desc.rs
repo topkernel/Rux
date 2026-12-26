@@ -179,6 +179,9 @@ pub enum PageType {
     PageCache = 3,
     /// Anonymous page
     Anonymous = 4,
+    /// First frame of a block the page allocator gave to the kernel
+    /// heap (mm/page_block.rs)
+    PageBlock = 5,
 }
 
 /// Page descriptor
@@ -747,6 +750,7 @@ impl Page {
             2 => PageType::Slab,
             3 => PageType::PageCache,
             4 => PageType::Anonymous,
+            5 => PageType::PageBlock,
             _ => PageType::Normal,
         }
     }

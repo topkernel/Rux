@@ -6,6 +6,7 @@
 //! Memory Management Module
 
 pub mod buddy_allocator;
+pub mod page_block;
 // The subsystem's ONE audited unsafe file (mainline minimal-first
 // consolidation, 2026-11-27): the former `edges` collection renamed to
 // `unsafe.rs` on disk per the 2026-11-25 edges->unsafe.rs naming

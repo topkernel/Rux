@@ -1251,13 +1251,19 @@ impl BuddyAllocator {
         let heap_start = self.heap_start.load(Ordering::Acquire);
         let heap_end = self.heap_end.load(Ordering::Acquire);
 
+        let order = self.size_to_order(size.max(align));
+
         if ptr_addr < heap_start || ptr_addr >= heap_end {
+            // Outside both of the allocator's regions: a block the page
+            // allocator gave goes back to it (mm/page_block.rs).
+            if crate::mm::page_block::free(ptr, order) {
+                trace_kfree_at(ptr as u64);
+                return;
+            }
             crate::debug::memwatch::DEALLOC_OUTSIDE.fetch_add(1, Ordering::Relaxed);
-            refused_free_note(FR_OUT_OF_WINDOW, ptr_addr, self.size_to_order(size.max(align)), 0, 0);
+            refused_free_note(FR_OUT_OF_WINDOW, ptr_addr, order, 0, 0);
             return;
         }
-
-        let order = self.size_to_order(size.max(align));
 
         // Check if order exceeds MAX_ORDER
         if order > MAX_ORDER {
@@ -1860,7 +1866,9 @@ pub struct CombinedAllocator;
 /// crate::mm::edges) routes here after the deferred-free check
 /// declines; the deferred-free drainer calls this directly so
 /// re-deferring is impossible. The in-heap route goes through the
-/// BuddyAllocator's safe inherent dealloc (INV-MM-15).
+/// BuddyAllocator's safe inherent dealloc (INV-MM-15). A pointer in
+/// none of the two regions may be a block the page allocator gave
+/// (mm/page_block.rs); it goes back there, and any other is ignored.
 pub fn dealloc_direct(ptr: *mut u8, layout: Layout) {
     if ptr.is_null() {
         return;
@@ -1884,6 +1892,11 @@ pub fn dealloc_direct(ptr: *mut u8, layout: Layout) {
     } else if ptr_addr >= heap_start && ptr_addr < heap_end {
         // In Buddy heap area
         HEAP_ALLOCATOR.dealloc(ptr, layout);
+    } else if crate::mm::page_block::free(
+        ptr,
+        HEAP_ALLOCATOR.size_to_order(layout.size().max(layout.align())),
+    ) {
+        trace_kfree_at(ptr as u64);
     }
     // Pointers in other regions are ignored
 }
@@ -2277,11 +2290,38 @@ pub(crate) fn combined_alloc(layout: Layout) -> *mut u8 {
     if !ptr.is_null() && !heap_in_band(layout.size()) {
         return ptr;
     }
+    let mut ptr = ptr;
+    // A block (a layout the slab does not take) and no contiguous room
+    // left in the heap: the page allocator gives it (mm/page_block.rs),
+    // as the reference's kmalloc above the slab's largest object is a
+    // page allocation. Before the heap's reclaim: that frees page-sized
+    // pieces, which do not join into the block this layout needs.
+    if ptr.is_null() && !crate::mm::page_block::slab_first(&layout) {
+        ptr = page_block_alloc(layout);
+        if !ptr.is_null() {
+            return ptr;
+        }
+    }
     // The fast paths are out of memory, or this allocation came out of
     // the band above the min watermark: direct reclaim puts the heap
     // back above it before the task goes on (the reference's
     // __alloc_pages_slowpath, entered below the mark).
     combined_alloc_slow(layout, ptr)
+}
+
+/// A block from the page allocator, in the trace like any other.
+fn page_block_alloc(layout: Layout) -> *mut u8 {
+    let order = HEAP_ALLOCATOR.size_to_order(layout.size().max(layout.align()));
+    let ptr = crate::mm::page_block::alloc(layout, order);
+    if !ptr.is_null() {
+        trace_kmalloc_at(
+            crate::debug::backtrace::current_frame_pointer(),
+            ptr as u64,
+            layout.size(),
+            PAGE_SIZE << order,
+        );
+    }
+    ptr
 }
 
 /// `combined_alloc` without the slow path: slab region, then the buddy
@@ -2305,7 +2345,9 @@ fn combined_alloc_fast(layout: Layout) -> *mut u8 {
     // Without the slab, EVERY small Rust allocation (Box/Arc/String/Vec)
     // pinned a whole 4KB buddy page — a 30K-object workload exhausted the
     // 128MB heap (LTP inode02 ALLOCTHROW storm).
-    if size <= 4096 && layout.align() <= 8 && crate::mm::slab::is_slab_initialized() {
+    if crate::mm::page_block::slab_first(&layout)
+        && crate::mm::slab::is_slab_initialized()
+    {
         let ptr = crate::mm::kmalloc(size);
         if !ptr.is_null() {
             return ptr;
