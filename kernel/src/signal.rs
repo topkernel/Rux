@@ -1417,6 +1417,34 @@ pub fn do_signal(regs: *mut crate::arch::pt_regs::PtRegs) -> bool {
     // that empties the queue still reports truthfully.
     let mut delivered = false;
     loop {
+        // An attach found this task stopped and asked it to stop for its
+        // tracer (the reference's JOBCTL_TRAP_STOP and do_jobctl_trap):
+        // the stop is taken whatever the signal mask holds. A continue, a
+        // fatal signal, or a tracer that is gone withdraws the request
+        // (the reference's SIGCONT clears it when it is sent).
+        if current.ptrace_trap_stop() {
+            let withdrawn = current.tracer_pid() == 0
+                || current.pending.has(Signal::SIGCONT as i32)
+                || crate::signal::fatal_signal_pending();
+            if withdrawn {
+                crate::process::ptrace::clear_trap_stop(current);
+            } else {
+                let sig = Signal::SIGSTOP as i32;
+                // No handler frame is built for a traced stop: convert
+                // any syscall-restart sentinel, as the traced-stop path
+                // below does. The SIGSTOP of the attach is the signal of
+                // the stop when it is pending.
+                restart_syscall_no_handler(regs);
+                let info = current
+                    .pending
+                    .peek_info(sig)
+                    .unwrap_or_else(|| SigInfo::new(sig, si_code::SI_KERNEL, current.pid(), 0));
+                current.pending.remove(sig);
+                crate::process::ptrace::ptrace_stop(current, sig, info);
+                delivered = true;
+                continue;
+            }
+        }
     // SMP lost-wait fix (Linux restore_saved_sigmask discipline):
     // rt_sigsuspend parks the task with a TEMPORARY mask and arms
     // sigmask_restore. The restore must happen on EVERY trip back to
@@ -3886,8 +3914,9 @@ pub fn park_stopped_task(task: *mut crate::process::task::Task) {
         if t.state().contains(TaskState::STOPPED) {
             // schedule() returned without a resume (preempt refusal /
             // next == prev fast path). Keep parking unless a deliverable
-            // signal needs a disposition decision.
-            if t.pending.first_unmasked(t.sigmask).is_none() {
+            // signal needs a disposition decision, or an attach asked
+            // for a trace stop, which no mask holds back.
+            if t.pending.first_unmasked(t.sigmask).is_none() && !t.ptrace_trap_stop() {
                 continue;
             }
         }

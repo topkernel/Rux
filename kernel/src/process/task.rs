@@ -1640,6 +1640,13 @@ pub struct Task {
     /// and answered; they are not loaded into the processor.
     pub ptrace_dr: [AtomicU64; 8],
 
+    /// An attach found the task stopped and asked it to stop for its
+    /// tracer instead (the reference's JOBCTL_TRAP_STOP, with
+    /// JOBCTL_TRAPPING while the tracer waits): the task leaves its stop
+    /// for a trace stop whatever its signal mask holds, and the attach
+    /// returns once the task is stopped for its tracer.
+    pub ptrace_trap_stop: core::sync::atomic::AtomicBool,
+
     /// Signal number re-injected by PTRACE_CONT: do_signal() delivers it
     /// WITHOUT re-intercepting it into another trace stop (0 = none).
     ptrace_sigdeliver: AtomicU32,
@@ -2041,6 +2048,7 @@ macro_rules! task_field_inits {
             tracer_pid: AtomicU32::new(0),
             ptrace_options: AtomicU64::new(0),
             ptrace_dr: [const { AtomicU64::new(0) }; 8],
+            ptrace_trap_stop: core::sync::atomic::AtomicBool::new(false),
             ptrace_sigdeliver: AtomicU32::new(0),
             ptrace_siginfo: Spinlock::new(None::<crate::signal::SigInfo>),
             ss_addr: AtomicU64::new(0),
@@ -4695,6 +4703,20 @@ impl Task {
     #[inline]
     pub fn set_tracer_pid(&self, pid: u32) {
         self.tracer_pid.store(pid, Ordering::Release);
+    }
+
+    /// Whether an attach asked this task to stop for its tracer and the
+    /// task has not done it yet.
+    #[inline]
+    pub fn ptrace_trap_stop(&self) -> bool {
+        self.ptrace_trap_stop.load(Ordering::Acquire)
+    }
+
+    /// Set the request of an attach (ptrace::clear_trap_stop withdraws it
+    /// and wakes a tracer that waits for it).
+    #[inline]
+    pub fn set_ptrace_trap_stop(&self, on: bool) {
+        self.ptrace_trap_stop.store(on, Ordering::Release);
     }
 
     /// Set PTRACE_SETOPTIONS word.

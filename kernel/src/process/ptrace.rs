@@ -435,6 +435,10 @@ pub fn ptrace_stop(task: *mut Task, sig: i32, info: SigInfo) {
         t.set_stop_signal(sig);
         t.stop_reported().store(false, core::sync::atomic::Ordering::Release);
         t.set_state(TaskState::new(TaskState::STOPPED));
+        // Every trap clears the stop an attach asked for (the reference
+        // clears JOBCTL_TRAP_STOP here, after the task is traced): the
+        // tracer that waits in its attach goes by the wake below.
+        t.set_ptrace_trap_stop(false);
 
         let tracer_pid = t.tracer_pid();
         if tracer_pid != 0 {
@@ -453,6 +457,66 @@ pub fn ptrace_stop(task: *mut Task, sig: i32, info: SigInfo) {
         // need_resched and relied on the (disabled) trap-exit preemption
         // check, so a traced task never actually stopped.
         crate::signal::park_stopped_task(task);
+    }
+}
+
+/// Withdraw the stop an attach asked of `task`, and wake a tracer that
+/// waits in its attach for it (the reference clears JOBCTL_TRAP_STOP and
+/// JOBCTL_TRAPPING when a continue, a fatal signal or the tracer's death
+/// comes first, or when the tracer resumes the task).
+pub(crate) fn clear_trap_stop(task: *mut Task) {
+    let t = crate::process::edges::borrow_task(task);
+    if !t.ptrace_trap_stop() {
+        return;
+    }
+    let tracer_pid = t.tracer_pid();
+    t.set_ptrace_trap_stop(false);
+    drop(t);
+    if let Some(tr) = crate::process::task_ref::TaskRef::lookup(tracer_pid) {
+        crate::process::exit::wake_group_chldexit(&tr);
+        crate::signal::signal_wake_up(tr.as_ptr());
+    }
+}
+
+/// The tracer (the running task) sleeps until the task it attached to
+/// while that task was stopped is stopped for it (the reference's
+/// wait_on_bit on JOBCTL_TRAPPING, killable). ptrace_stop clears the
+/// request and wakes the child-exit queue of the tracer; so does
+/// clear_trap_stop. A task that died, or a fatal signal for the tracer,
+/// ends the wait. A tracer without a child-exit queue does not wait.
+fn wait_for_trap_stop(tracer: *mut Task, target: *mut Task) {
+    let Some(me) = crate::sched::current() else {
+        return;
+    };
+    let Some(queue) = me.chldexit_queue() else {
+        return;
+    };
+    loop {
+        {
+            let t = crate::process::edges::borrow_task(target);
+            let gone = !t.ptrace_trap_stop() || t.state().is_dead();
+            drop(t);
+            if gone || crate::signal::fatal_signal_pending() {
+                return;
+            }
+        }
+        queue.prepare_to_wait(tracer, false, true);
+        // Re-check after registering (the lost-wakeup discipline).
+        let gone = {
+            let t = crate::process::edges::borrow_task(target);
+            let gone = !t.ptrace_trap_stop() || t.state().is_dead();
+            drop(t);
+            gone
+        };
+        if gone {
+            queue.finish_wait(tracer);
+            return;
+        }
+        // R54: re-arm IRQs across the schedule so timers and IPIs reach
+        // this CPU.
+        crate::arch::cpu::restore_irq(true);
+        crate::sched::schedule();
+        queue.finish_wait(tracer);
     }
 }
 
@@ -561,13 +625,32 @@ fn dispatch_request(
         if cur_tracer != 0 && cur_tracer != my_pid {
             return -EPERM; // already traced by someone else
         }
-        // SAFETY: atomics.
-        crate::process::edges::borrow_task(target).set_tracer_pid(my_pid);
-        // Stop the tracee: queue SIGSTOP — do_signal() sees tracer_pid set
-        // and routes it to ptrace_stop instead of the default stop.
-        // SAFETY: pending set is lock-protected.
-        crate::process::edges::borrow_task(target).pending.add(Signal::SIGSTOP as i32);
+        {
+            let t = crate::process::edges::borrow_task(target);
+            // SAFETY: atomics.
+            t.set_tracer_pid(my_pid);
+            // Stop the tracee: queue SIGSTOP — do_signal() sees tracer_pid set
+            // and routes it to ptrace_stop instead of the default stop.
+            // SAFETY: pending set is lock-protected.
+            t.pending.add(Signal::SIGSTOP as i32);
+            // A task that is stopped already leaves its stop for a trace
+            // stop, whatever its signal mask holds (the reference's
+            // JOBCTL_TRAP_STOP): without the request a task that has
+            // SIGSTOP blocked would sleep on, and the tracer's next
+            // request would find nothing stopped.
+            if is_stopped {
+                t.set_ptrace_trap_stop(true);
+            }
+        }
         crate::signal::signal_wake_up(target);
+        if is_stopped {
+            // The reference's JOBCTL_TRAPPING: the attach returns once the
+            // task is stopped for its tracer, so the next request of the
+            // tracer finds it stopped (LTP ptrace08 and ptrace10 attach to
+            // a task that raised SIGSTOP and write its registers at once;
+            // the first write answered ESRCH).
+            wait_for_trap_stop(_current, target);
+        }
         return 0;
     }
 
@@ -588,6 +671,7 @@ fn dispatch_request(
                 let t = crate::process::edges::borrow_task(target);
                 t.set_tracer_pid(0);
                 t.set_ptrace_options(0);
+                t.set_ptrace_trap_stop(false);
                 t.clear_single_step();
             }
             #[cfg(feature = "x86_64")]
@@ -611,6 +695,7 @@ fn dispatch_request(
             if !is_stopped {
                 return -ESRCH;
             }
+            clear_trap_stop(target);
             // Re-inject the stashed signal when data names one.
             let sig = data as i32;
             if sig >= 1 && sig <= 64 {
@@ -681,6 +766,7 @@ fn dispatch_request(
 
         PTRACE_KILL => {
             // Historical alias: deliver a SIGKILL to the tracee.
+            clear_trap_stop(target);
             // SAFETY: pending set is lock-protected.
             crate::process::edges::borrow_task(target).pending.add(Signal::SIGKILL as i32);
             crate::signal::signal_wake_up(target);

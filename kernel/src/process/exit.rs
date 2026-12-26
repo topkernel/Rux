@@ -1658,6 +1658,7 @@ pub fn do_exit(exit_code: i32) -> ! {
                 // (same discipline as send_signal_to_pgid's in-walk use).
                 t.set_tracer_pid(0);
                 t.set_ptrace_options(0);
+                t.set_ptrace_trap_stop(false);
                 t.clear_single_step();
                 if t.state().contains(TaskState::STOPPED) {
                     crate::signal::signal_wake_up(t as *const Task as *mut Task);
