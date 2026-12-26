@@ -455,6 +455,8 @@ pub mod pty_packet;
 #[cfg(feature = "unit-test")]
 pub mod pty_break;
 #[cfg(feature = "unit-test")]
+pub mod fifo_open;
+#[cfg(feature = "unit-test")]
 pub mod pty_devpts;
 #[cfg(feature = "unit-test")]
 pub mod wait_chldexit;
@@ -1015,6 +1017,7 @@ pub fn run_all_tests() {
     test_group_start("pty_packet");
     pty_packet::test_pty_packet_mode();
     pty_break::test_pty_break();
+    fifo_open::test_fifo_open();
     test_group_start("pty_devpts");
     pty_devpts::test_pty_devpts();
     wait_chldexit::test_wait_chldexit();

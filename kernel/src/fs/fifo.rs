@@ -39,8 +39,14 @@ pub struct FifoPeer {
     readers: AtomicUsize,
     /// Open writer fds (O_WRONLY / O_RDWR).
     writers: AtomicUsize,
-    /// Wait queue for blocking opens (reader waiting for a writer and
-    /// vice versa) — woken on every counter transition 0↔n.
+    /// Opens of each end since the peer was made (the reference's
+    /// r_counter and w_counter). A blocking open waits for the number of
+    /// opens of the other end to move: it moves when a partner opens,
+    /// even when the partner closes again at once.
+    reader_opens: AtomicUsize,
+    writer_opens: AtomicUsize,
+    /// Wait queue for blocking opens (a reader waiting for a writer and
+    /// vice versa), woken when an end goes from no descriptor to one.
     open_queue: WaitQueueHead,
 }
 
@@ -50,6 +56,8 @@ impl FifoPeer {
             pipe: Arc::new(Pipe::new()),
             readers: AtomicUsize::new(0),
             writers: AtomicUsize::new(0),
+            reader_opens: AtomicUsize::new(0),
+            writer_opens: AtomicUsize::new(0),
             open_queue: WaitQueueHead::new(),
         }
     }
@@ -86,6 +94,7 @@ pub fn forget(fs_id: u64, ino: u64) {
 /// Blocking wait until `pred()` holds, interruptible by signals.
 /// Mirrors the pipe read/write wait discipline (prepare_to_wait + recheck
 /// to avoid the lost-wakeup race). Returns Err(EINTR) on a pending signal.
+/// The caller counts its own end before it calls this (fifo_open_file).
 fn wait_event_open(peer: &FifoPeer, pred: impl Fn() -> bool) -> Result<(), i32> {
     loop {
         if pred() {
@@ -117,52 +126,95 @@ fn wait_event_open(peer: &FifoPeer, pred: impl Fn() -> bool) -> Result<(), i32> 
     }
 }
 
-/// Open one end of a FIFO. POSIX semantics (Linux fifo_open):
-/// - O_RDONLY blocking: waits until at least one writer opened the FIFO;
-///   O_RDONLY|O_NONBLOCK: succeeds immediately (a later read blocks/EAGAINs).
-/// - O_WRONLY blocking: waits until at least one reader opened the FIFO;
-///   O_WRONLY|O_NONBLOCK with no reader: ENXIO.
-/// - O_RDWR: succeeds immediately (Linux behavior; also the classic
-///   avoid-blocking trick).
+/// Open one end of a FIFO, in the order of the reference's `fifo_open`: the
+/// end is counted and the partners are woken before anything is waited for.
+/// - O_RDONLY blocking: waits, when no writer is open, until a writer has
+///   opened; O_RDONLY|O_NONBLOCK: succeeds at once (a later read blocks
+///   or answers EAGAIN).
+/// - O_WRONLY blocking: waits, when no reader is open, until a reader has
+///   opened; O_WRONLY|O_NONBLOCK with no reader: ENXIO.
+/// - O_RDWR: both ends are counted and nothing is waited for.
 pub fn fifo_open_file(peer: &Arc<FifoPeer>, flags: u32) -> Result<Arc<File>, i32> {
     let nonblock = flags & FileFlags::O_NONBLOCK != 0;
-    match flags & FileFlags::O_ACCMODE {
-        FileFlags::O_RDONLY => {
-            if !nonblock {
-                wait_event_open(peer, || peer.writers() > 0)?;
-            }
-        }
-        FileFlags::O_WRONLY => {
-            if nonblock {
-                if peer.readers() == 0 {
-                    return Err(errno::Errno::NoSuchDeviceOrAddress.as_neg_i32()); // ENXIO
-                }
-            } else {
-                wait_event_open(peer, || peer.readers() > 0)?;
-            }
-        }
-        _ => {
-            // O_RDWR (or O_PATH-ish accmode 3): both counters below.
-        }
-    }
-
     let accmode = flags & FileFlags::O_ACCMODE;
-    if accmode == FileFlags::O_RDONLY || accmode == FileFlags::O_RDWR {
+
+    // Each end is counted before anything is waited for, and the partners
+    // are woken when its count leaves zero: the reference's fifo_open raises
+    // r_counter and readers (or w_counter and writers) and calls
+    // wake_up_partner before wait_for_partner. The wait came first here: a
+    // reader waited for a writer and the writer for the reader, neither was
+    // counted, and both slept for good (LTP pipeio, killed at the time
+    // limit of the runner in every run).
+    let count_reader = |peer: &Arc<FifoPeer>| {
+        peer.reader_opens.fetch_add(1, Ordering::AcqRel);
         let prev = peer.readers.fetch_add(1, Ordering::AcqRel);
-        // Mirror on the shared pipe: this count survives FIFO unlink (the
-        // registry entry does not) and drives the close-side decision.
+        // Mirror on the shared pipe: this count survives an unlink of the
+        // FIFO (the registry entry does not) and drives the close decision.
         peer.pipe.fifo_readers.fetch_add(1, Ordering::AcqRel);
         if prev == 0 {
             peer.pipe.reopen_read();
             peer.open_queue.wake_up_all();
         }
-    }
-    if accmode == FileFlags::O_WRONLY || accmode == FileFlags::O_RDWR {
+    };
+    let count_writer = |peer: &Arc<FifoPeer>| {
+        peer.writer_opens.fetch_add(1, Ordering::AcqRel);
         let prev = peer.writers.fetch_add(1, Ordering::AcqRel);
         peer.pipe.fifo_writers.fetch_add(1, Ordering::AcqRel);
         if prev == 0 {
             peer.pipe.reopen_write();
             peer.open_queue.wake_up_all();
+        }
+    };
+    // An open that is interrupted after it was counted takes its count
+    // back (the reference's err_rd and err_wr): the same state as an open
+    // followed by a close.
+    let uncount_reader = |peer: &Arc<FifoPeer>| {
+        peer.reader_opens.fetch_sub(1, Ordering::AcqRel);
+        peer.readers.fetch_sub(1, Ordering::AcqRel);
+        if peer.pipe.fifo_readers.fetch_sub(1, Ordering::AcqRel) == 1 {
+            peer.pipe.close_read();
+        }
+    };
+    let uncount_writer = |peer: &Arc<FifoPeer>| {
+        peer.writer_opens.fetch_sub(1, Ordering::AcqRel);
+        peer.writers.fetch_sub(1, Ordering::AcqRel);
+        if peer.pipe.fifo_writers.fetch_sub(1, Ordering::AcqRel) == 1 {
+            peer.pipe.close_write();
+        }
+    };
+
+    match accmode {
+        FileFlags::O_RDONLY => {
+            count_reader(peer);
+            if !nonblock && peer.writers() == 0 {
+                // wait_for_partner on the counter of the writers.
+                let cur = peer.writer_opens.load(Ordering::Acquire);
+                if let Err(e) = wait_event_open(peer, || peer.writer_opens.load(Ordering::Acquire) != cur) {
+                    uncount_reader(peer);
+                    return Err(e);
+                }
+            }
+        }
+        FileFlags::O_WRONLY => {
+            // POSIX: a writer that does not block answers ENXIO when
+            // nobody has the FIFO open for reading.
+            if nonblock && peer.readers() == 0 {
+                return Err(errno::Errno::NoSuchDeviceOrAddress.as_neg_i32()); // ENXIO
+            }
+            count_writer(peer);
+            if peer.readers() == 0 {
+                // wait_for_partner on the counter of the readers.
+                let cur = peer.reader_opens.load(Ordering::Acquire);
+                if let Err(e) = wait_event_open(peer, || peer.reader_opens.load(Ordering::Acquire) != cur) {
+                    uncount_writer(peer);
+                    return Err(e);
+                }
+            }
+        }
+        _ => {
+            // O_RDWR (or O_PATH, whose access mode is 3): both ends.
+            count_reader(peer);
+            count_writer(peer);
         }
     }
 
