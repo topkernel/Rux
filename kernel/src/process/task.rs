@@ -1633,6 +1633,13 @@ pub struct Task {
     /// PTRACE_SETOPTIONS word (recorded; no option changes behavior yet).
     pub ptrace_options: AtomicU64,
 
+    /// The debug registers a tracer reads and writes through PTRACE_PEEKUSR
+    /// and PTRACE_POKEUSR (`u_debugreg` of the reference's `struct user`):
+    /// 0 to 3 the breakpoint addresses, 6 DR6 as the reference keeps it
+    /// (`virtual_dr6`, 0 until a tracer writes), 7 DR7. They are stored
+    /// and answered; they are not loaded into the processor.
+    pub ptrace_dr: [AtomicU64; 8],
+
     /// Signal number re-injected by PTRACE_CONT: do_signal() delivers it
     /// WITHOUT re-intercepting it into another trace stop (0 = none).
     ptrace_sigdeliver: AtomicU32,
@@ -2033,6 +2040,7 @@ macro_rules! task_field_inits {
             exit_maxrss_kb: AtomicU64::new(0),
             tracer_pid: AtomicU32::new(0),
             ptrace_options: AtomicU64::new(0),
+            ptrace_dr: [const { AtomicU64::new(0) }; 8],
             ptrace_sigdeliver: AtomicU32::new(0),
             ptrace_siginfo: Spinlock::new(None::<crate::signal::SigInfo>),
             ss_addr: AtomicU64::new(0),

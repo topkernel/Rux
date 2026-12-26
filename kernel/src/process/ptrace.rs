@@ -89,9 +89,9 @@ pub const EBREAK_INSN: u64 = 0x0010_0073;
 /// The user area a tracer reads through PTRACE_PEEKUSR, in bytes. Its
 /// first GREGSET_BYTES are the register set. On x86_64 the reference's
 /// `struct user` (asm/user_64.h) goes on with the FP state and the
-/// segment fields to u_debugreg[8] at offset 848 and ends at 928: a
-/// read there answers 0 (no hardware breakpoint or watchpoint is set
-/// up through the debug registers), and a read past the end is EIO.
+/// segment fields to u_debugreg[8] at offset 848 and ends at 928: the
+/// debug registers are read and written there (`get_debugreg`,
+/// `set_debugreg`), and a request past the end is EIO.
 #[cfg(feature = "x86_64")]
 pub const USER_SIZE: usize = 928;
 #[cfg(not(feature = "x86_64"))]
@@ -103,6 +103,11 @@ const U_DEBUGREG: usize = 848;
 /// DR6 with no trap latched: the reference's DR6_RESERVED.
 #[cfg(feature = "x86_64")]
 const DR6_RESERVED: u64 = 0xffff_0ff0;
+/// The bits of DR7 the processor reserves (10 to 15, and 32 and up). A
+/// write of DR7 is decoded without them; the register keeps the value as
+/// it was written (the reference's DR_CONTROL_RESERVED).
+#[cfg(feature = "x86_64")]
+const DR_CONTROL_RESERVED: u64 = 0xffff_ffff_0000_fc00;
 
 const EPERM: i64 = 1;
 const ESRCH: i64 = 3;
@@ -323,6 +328,91 @@ pub fn process_vm_copy(
 }
 
 // ==================== gregset access ====================
+
+// ==================== debug registers (x86_64) ====================
+
+/// The debug registers of a task as ptrace keeps them: `u_debugreg[8]`.
+#[cfg(feature = "x86_64")]
+pub type DebugRegs = [core::sync::atomic::AtomicU64; 8];
+
+/// u_debugreg[n] as PTRACE_PEEKUSR answers it (the reference's
+/// ptrace_get_debugreg): an address register holds what was written to it,
+/// or 0; there is no DR4 or DR5 and both read 0; DR6 holds what was
+/// written, with its reserved bits when nothing was; DR7 holds what was
+/// written.
+#[cfg(feature = "x86_64")]
+pub(crate) fn get_debugreg(dr: &DebugRegs, n: usize) -> u64 {
+    use core::sync::atomic::Ordering;
+    match n {
+        0..=3 => dr[n].load(Ordering::Acquire),
+        6 => dr[6].load(Ordering::Acquire) ^ DR6_RESERVED,
+        7 => dr[7].load(Ordering::Acquire),
+        _ => 0,
+    }
+}
+
+/// Whether DR7 can hold `val` for the address registers in `dr` (the
+/// reference's ptrace_write_dr7 through its breakpoints): an enabled
+/// breakpoint needs a type the processor has, an execute breakpoint is
+/// one byte, and a data breakpoint is 1, 2, 4 or 8 bytes. The control
+/// bits of a breakpoint are looked at when it is enabled or when its
+/// address was written.
+#[cfg(feature = "x86_64")]
+fn dr7_is_valid(dr: &DebugRegs, val: u64) -> bool {
+    use core::sync::atomic::Ordering;
+    let data = val & !DR_CONTROL_RESERVED;
+    for i in 0..4 {
+        let enabled = (data >> (2 * i)) & 0x3 != 0;
+        let written = dr[i].load(Ordering::Acquire) != 0;
+        if !enabled && !written {
+            continue;
+        }
+        // Per breakpoint: two bits of type at 16 + 4 * i, then two of length.
+        let control = (data >> (16 + 4 * i)) & 0xf;
+        let (len, kind) = (control & 0xc, control & 0x3);
+        let ok = match kind {
+            0 => len == 0, // execute: one byte
+            1 | 3 => true, // write, or read and write
+            _ => false,    // 2: I/O, which the processor does not have
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+/// The value a tracer writes to u_debugreg[n] of a traced task (the
+/// reference's ptrace_set_debugreg): 0, or -EINVAL and -EIO. A breakpoint
+/// address must be a user address: the reference registers the breakpoint
+/// for user space only and answers EINVAL. DR6 is taken as it comes. A DR7
+/// that fails `dr7_is_valid` leaves the register as it was. There is no
+/// DR4 and no DR5.
+#[cfg(feature = "x86_64")]
+pub(crate) fn set_debugreg(dr: &DebugRegs, n: usize, val: u64) -> i64 {
+    use core::sync::atomic::Ordering;
+    match n {
+        0..=3 => {
+            if val >= crate::arch::x86_64::mm::memory_layout::TASK_SIZE as u64 {
+                return -EINVAL;
+            }
+            dr[n].store(val, Ordering::Release);
+            0
+        }
+        6 => {
+            dr[6].store(val ^ DR6_RESERVED, Ordering::Release);
+            0
+        }
+        7 => {
+            if !dr7_is_valid(dr, val) {
+                return -EINVAL;
+            }
+            dr[7].store(val, Ordering::Release);
+            0
+        }
+        _ => -EIO,
+    }
+}
 
 // ==================== stop / notify machinery ====================
 
@@ -639,14 +729,13 @@ fn dispatch_request(
                 }
                 word = u64::from_ne_bytes(buf[i..i + 8].try_into().unwrap());
             }
-            // x86_64, the rest of `struct user`: u_debugreg[6] (DR6) carries
-            // the reserved bits with no trap latched; the other debug
-            // registers read 0. A tracer reads DR6 after every single-step
-            // stop to tell a watchpoint hit from the step, and reports an
+            // x86_64, the rest of `struct user`: u_debugreg, one word of
+            // the eight. A tracer reads DR6 after every single-step stop
+            // to tell a watchpoint hit from the step, and reports an
             // error for the whole stop when the read fails.
             #[cfg(feature = "x86_64")]
-            if i == U_DEBUGREG + 6 * 8 {
-                word = DR6_RESERVED;
+            if i >= U_DEBUGREG {
+                word = get_debugreg(&crate::process::edges::borrow_task(target).ptrace_dr, (i - U_DEBUGREG) / 8);
             }
             peek_result(Some(word), data, |at, word| ua::write_user(at, word))
         }
@@ -655,8 +744,23 @@ fn dispatch_request(
             if !is_stopped {
                 return -ESRCH;
             }
-            if addr % 8 != 0 || addr as usize >= GREGSET_BYTES {
+            if addr % 8 != 0 {
                 return -EIO;
+            }
+            let i = addr as usize;
+            if i >= USER_SIZE {
+                return -EIO;
+            }
+            // x86_64, u_debugreg: the debug registers. The words of
+            // `struct user` between the register set and them are not
+            // written (the reference answers EIO there too).
+            #[cfg(feature = "x86_64")]
+            if i >= GREGSET_BYTES {
+                return if i >= U_DEBUGREG {
+                    set_debugreg(&crate::process::edges::borrow_task(target).ptrace_dr, (i - U_DEBUGREG) / 8, data)
+                } else {
+                    -EIO
+                };
             }
             // Pinned + stopped; frame quiescent
             // (INV-PROC-PTRACE-GREG-1). Read the set, replace the one word,

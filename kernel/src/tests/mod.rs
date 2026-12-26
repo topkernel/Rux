@@ -564,6 +564,8 @@ pub mod stub_devices;
 #[cfg(feature = "unit-test")]
 pub mod opath_device;
 pub mod ptrace_peek;
+#[cfg(all(feature = "unit-test", feature = "x86_64"))]
+pub mod ptrace_debugreg;
 pub mod memfd_shmem;
 #[cfg(feature = "unit-test")]
 pub mod memfd_reopen;
@@ -1313,6 +1315,10 @@ pub fn run_all_tests() {
     // a ptrace peek request (tests/ptrace_peek.rs): the result is 0 and the
     // word is in the tracer's buffer, -1 and -2 included.
     ptrace_peek::test_ptrace_peek();
+    // The debug registers of a traced task (tests/ptrace_debugreg.rs): what
+    // a write takes and what a read answers.
+    #[cfg(feature = "x86_64")]
+    ptrace_debugreg::test_ptrace_debugreg();
     // A memfd is an unlinked file of the internal tmpfs instance and its
     // seals are the shmem seals (tests/memfd_shmem.rs): what each seal
     // stops, and what it leaves alone.
