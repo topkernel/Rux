@@ -2134,19 +2134,26 @@ fn sys_mount_inner(args: SyscallArgs, ph: &mut MntPhases) -> i64 {
         }
         return match ph.t(6, || crate::fs::vfs::vfs_move_mount(&source_abs, target)) {
             Ok(()) => {
-                // Keep the /proc/mounts row pointed at the new target.
-                // Try BOTH the raw and the cwd-normalized source: a
-                // relative MS_MOVE source (".") only matches the
+                // The /proc/mounts row follows the mount to the new
+                // target. Try BOTH the raw and the cwd-normalized source:
+                // a relative MS_MOVE source (".") only matches the
                 // registry's absolute mountpoint via source_abs.
-                let existing = ph
-                    .t(7, || {
-                        crate::fs::mount::get_mounts()
-                            .into_iter()
-                            .find(|(_, mp, _, _)| *mp == source_abs || mp == source)
-                    })
-                    .map(|(device, _, fs_type, flags)| (device, fs_type, flags));
-                if let Some((device, fs_type, flags)) = existing {
+                let existing = ph.t(7, || {
+                    crate::fs::mount::get_mounts()
+                        .into_iter()
+                        .find(|(_, mp, _, _)| *mp == source_abs || mp == source)
+                        .map(|(device, mp, fs_type, flags)| (device, mp, fs_type, flags))
+                });
+                if let Some((device, old, fs_type, flags)) = existing {
                     ph.t(7, || {
+                        // The row of the old mountpoint goes with the
+                        // mount (the move_mount path does the same): a
+                        // row left behind made the old path read as
+                        // mounted, and its unmount answered EINVAL (LTP
+                        // mount06 unmounts what it moved).
+                        if old != target {
+                            crate::process::ns::ns_unregister_mount(&old);
+                        }
                         crate::fs::mount::register_mount(&device, target, &fs_type, &flags)
                     });
                 }
