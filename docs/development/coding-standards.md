@@ -949,6 +949,19 @@ Review for:
     reference protocol keeps the timing of the mechanism it extends: a
     pick decides whom an unlock wakes, and the lock changes hands only
     through the hand-off that the waiter itself demands.
+26. A reader that holds a file's blocks outside the big lock is counted,
+    and a change that frees the inode's blocks waits for the count
+    under a gate. A direct read resolves its blocks and reads them from
+    the device with no lock; a truncate freed the blocks under the
+    request, and the reader was handed the bytes another file had put
+    into them (LTP dio_truncate: three of four runs alone on the kernels
+    of the rounds before, at offset 0 twice). The reference counts its
+    direct requests (i_dio_count), and its truncate waits for them
+    (inode_dio_wait). Incident (2026-12-24, `kernel/src/fs/dio.rs`,
+    `kernel/src/fs/ext4/mod.rs`, `kernel/src/fs/vfs.rs`): the count is
+    taken before the size is read, the wait is taken before the big
+    lock (a counted read may sleep on that lock), and the gate of the
+    inode stops the reads that come after the wait (INV-LOCK-16).
 - [ ] Any publication where a reader takes "absent" for "on the
       device" (a new block's extent before its buffer, an evicted entry
       before its write): are the bytes in place and visible before the
@@ -959,6 +972,9 @@ Review for:
 - [ ] A step that writes the owner word (a hand-off, a pick): does it
       run only while the word still names the task that runs it, never
       after the release (rule 25)?
+- [ ] A path that uses a file's blocks with no lock: counted on the
+      inode before it reads the size, and does every change that frees
+      the inode's blocks wait for the count under the gate (rule 26)?
 
 ## 4. Scheduler and task lifecycle
 
@@ -2499,6 +2515,14 @@ Rules:
     free, so LTP mallocstress did not end. Measure a walk at 1 TB of
     untouched range before it lands: a range whose pages were never
     touched costs microseconds there.
+11. A rule that concerns one kind of descriptor is asked behind the flag
+    that tells the kind, with nothing else read first. The layout rule
+    of a direct request was called from every read and write, and the
+    call read the file position before it looked at O_DIRECT: a write
+    of one byte to /dev/null paid a load, a call and a second load, and
+    Tier 1 read `op_write` at 86 ns against a band that ends at 82.2
+    (2026-12-24, `kernel/src/syscall/io.rs`). With the flag that the
+    entry already loads tested first, the row read 68.
 
 Review for:
 - [ ] Gate tier satisfied and the domain check reported?
@@ -2512,6 +2536,9 @@ Review for:
 - [ ] Any walk or loop over an address range: does it step over what
       an absent upper-level entry covers, and is a per-piece cost paid
       per piece of state (rule 10)?
+- [ ] A check added to a path that repeats: is the cheapest test that
+      can refuse it first, and is it asked only of the calls it
+      concerns (rule 11)?
 
 ## 8. Observability
 

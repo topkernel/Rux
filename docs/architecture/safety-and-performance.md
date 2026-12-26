@@ -7972,3 +7972,69 @@ foreign VM up at the start of the step; taken again alone right after
 the gate, 26 of 26 (7413). Tier 2: no row slower in two pairs. The
 stock OH image: three boots of each kernel in each of the two runs,
 twelve at the lock screen, no panic.
+
+## A direct read against a truncate: the blocks it resolved changed hands
+## under the request; and a pty answers the requests that send a break
+## (2026-12-24) (ltp-exec lane)
+
+Evidence: LTP dio_truncate alone, on the debug kernels of this tree and
+of the rounds before; the guest probes `diogrow` (a growing direct
+writer and no truncate) and the thirty-two-reader form of the same
+test; the unit suites of the three architectures (20 rows new, each
+test run once without its change); the gate. Report:
+`docs/test/2026-12-24-direct-read-against-truncate-and-pty-break.md`.
+
+1. **A change that frees the blocks of an inode waits for the direct
+   reads that hold them.** A direct read resolves its blocks without the
+   ext4 big lock and reads them from the device; a truncate took the
+   lock, freed the blocks and returned, a second file took the blocks
+   and wrote them, and the reader was handed the bytes of the second
+   file (LTP dio_truncate, with sixteen readers: three of four runs
+   alone on the kernels of the rounds before; thirty-two readers fail
+   at 256 KiB on the first run). The reference counts its direct
+   requests (`i_dio_count`) and its truncate waits for the count
+   (`inode_dio_wait`) before a block goes. The inode counts on one word
+   (`fs/dio.rs`): a read counts itself before it reads the size and
+   resolves a block; a truncate or a punch hole holds the gate of the
+   inode, waits for the count, frees, and lifts the gate. The wait is
+   taken before the big lock because a counted read may sleep on that
+   lock (INV-LOCK-16).
+2. **The requests that send a break to a pty answer 0.** `tcsendbreak`
+   asks with TCSBRKP and `tcdrain` with TCSBRK; the ioctl of a pty left
+   both unanswered, where the reference's `send_break` answers 0 when
+   the driver has no `break_ctl`, as a pty has not. LTP ptem01 passes.
+
+**Performance.** A direct read pays two atomics on the word of its
+inode: one before it reads the size, one when the device has delivered.
+A truncate or a punch hole pays one compare-and-swap for the gate, one
+load for the count and no wake when nothing was in flight, which is the
+usual case. The buffered read and write paths do not touch the word.
+Tier 1 on the boot taken alone on a quiet host: `op_null` 67 ns,
+`op_clock_gettime` 85, `op_read` 395, `op_write` 72, `syscalls_per_s`
+7908. Tier 2, three pairs with the calibration equal in each: no row
+slower in two pairs (the first pair has six rows slower and one faster,
+the third one slower and one faster; the boards of one kernel alone
+cover those rows, the report lists them).
+
+**The gate.** Tree `76db683ea`. Builds of the three architectures rc
+0; the minimal image boots with 2G, the riscv64 regression boot is
+clean. Unit suites x86_64 3680 of 3680, riscv64 3781 of 3781, aarch64
+3510 of 3510. The families of path, descriptor and direct I/O (516
+tests), three runs on each kernel in turn: no row different between
+the kernels in any pair. LTP over the full list: 1166 PASS, 149 FAIL,
+26 CRASH, 3 TIMEOUT, 3 EXECFAIL, 1 WARN, 447 TCONF against 1166, 139,
+26, 2, 3, 2, 457 on main: `ptem01` from FAIL to PASS; the twelve rows
+that read worse in the scan were taken alone twice and read as in the
+scan of main (`fanotify13` spent its 30 s formatting a loop device
+while the host swapped; the report's The gate). Tier 1: 25 of 26 rows
+in band in the gate, `fork_per_s` 0.13 against 0.07 ± 0.01; alone on a
+quiet host 25 of 26 rows in band (7908 syscalls per second,
+`op_write` 72 ns), `fork_per_s` 0.10. The kernel of round 11, taken
+alone the same way right after, reads 0.07. The row counts the tasks
+the guest creates in the window, threads included: a trace of the
+window (`sched:sched_process_fork`, two boots of each kernel in turn)
+finds only threads that the FFRT worker pool of the OH userspace
+starts, two and six on the kernel of round 11 and two and four on
+this one. Tier 2, three pairs, no row slower in two pairs. The stock
+OH image: three boots of each kernel, six at the lock screen, no
+panic.

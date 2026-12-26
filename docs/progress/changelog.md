@@ -4,6 +4,35 @@ This document records important changes and fixes to the Rux kernel.
 
 ## [Unreleased]
 
+### 2026-12-24: a direct read against a truncate that frees the blocks it resolved (LTP dio_truncate); the break requests of a pty (LTP ptem01)
+
+Three commits on main `257c08bd2`. Ledger round: "A direct read against
+a truncate" in `docs/architecture/safety-and-performance.md`. Report:
+`docs/test/2026-12-24-direct-read-against-truncate-and-pty-break.md`.
+
+- The direct reads of an ext4 file count themselves on one word of the
+  inode, and a truncate or a punch hole holds the gate of the inode and
+  waits for the count before it frees a block (`fs/dio.rs`,
+  `fs/ext4/file.rs`, `fs/ext4/mod.rs`, `fs/vfs.rs`; INV-LOCK-16 in
+  `docs/architecture/lock-ordering.md`). LTP dio_truncate passes, alone
+  and with thirty-two readers.
+- A pty answers TCSBRK and TCSBRKP with 0 (`fs/pty.rs`). LTP ptem01
+  passes.
+- The guest probe of a direct reader against a growing direct writer is
+  in the archive (`userspace/probes/probes.tar.gz`).
+- The gate: LTP over the full list 1166 PASS, 149 FAIL, 26 CRASH, 3
+  TIMEOUT, 3 EXECFAIL, 1 WARN, 447 TCONF against 1166, 139, 26, 2, 3, 2,
+  457 on main; the twelve rows that read worse in the scan read as in
+  the scan of main when taken alone. Tier 1: 25 of 26 rows in band in
+  the gate and 25 of 26 on the boot taken alone on a quiet host
+  (`op_write` 72 ns), `fork_per_s` 0.13 and 0.10 against 0.07 ± 0.01
+  (0.07 on the kernel of round 11 taken alone the same way; the row
+  counts the tasks the guest creates in the window, and a trace of the
+  window finds only threads that the FFRT worker pool of the OH
+  userspace starts, two and six on that kernel and two and four on this
+  one). Tier 2: three pairs, no row slower in two pairs. The stock OH
+  image six boots at the lock screen.
+
 ### 2026-12-24: eight differences of the ABI found by LTP in one round (LTP mmap08, link05, memfd_create01, in6_02, diotest4)
 
 Ten commits on main `7b0a629dd`. Ledger round: "Eight differences of
