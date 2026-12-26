@@ -88,7 +88,9 @@ impl FileImage {
 
     /// Split a buffer that some other reader already holds (the raw
     /// readers below the VFS); the buffer's one allocation goes away
-    /// with it.
+    /// with it. An empty buffer is an empty image (a file of no bytes:
+    /// the header check of the caller answers ENOEXEC), not a missing
+    /// one; `None` says a piece could not be allocated.
     pub fn from_vec(data: &[u8]) -> Option<Self> {
         let mut image = FileImage {
             pieces: Vec::new(),
@@ -101,9 +103,6 @@ impl FileImage {
             piece[..take].copy_from_slice(&rest[..take]);
             rest = &rest[take..];
             image.push(piece, take);
-        }
-        if image.len == 0 {
-            return None;
         }
         Some(image)
     }

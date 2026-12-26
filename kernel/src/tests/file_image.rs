@@ -170,6 +170,18 @@ pub fn test_file_image() {
         test_fail(name, "a header was read out of other bytes");
     }
 
+    // The LTP test execve03 execs a file of no bytes and wants ENOEXEC:
+    // the reader that hands out an empty buffer answered (the file is
+    // empty); that is an empty image, whose header check fails, not a
+    // missing one (which read as ENOENT) nor a failed allocation (which
+    // read as ENOMEM, LTP 2026-12-27).
+    let name = "an empty buffer is an empty image, not a missing one";
+    match FileImage::from_vec(&[]) {
+        Some(empty) if empty.is_empty() && empty.ehdr().is_none() => test_pass(name),
+        Some(_) => test_fail(name, "an image came out with bytes"),
+        None => test_fail(name, "the empty buffer read as a missing image"),
+    }
+
     let name = "a file larger than one piece is read whole through the reader";
     let Ok(fd) = memfd::memfd_create(b"image-test", MFD_ALLOW_SEALING) else {
         test_skip(name, "the memfd was not made");
