@@ -1250,7 +1250,8 @@ tracepoints! {
     /// delivery chain (the r13 hunt). layer 1 = ip_rcv (version/ihl/
     /// hdr_len/checksum/tot_len classes), layer 2 = udp_rcv (header
     /// parse, UDP checksum — stated vs computed values name a
-    /// build-side checksum bug vs an in-flight rewrite).
+    /// build-side checksum bug vs an in-flight rewrite; reason 9: no
+    /// memory for the copy that goes to the receive queue).
     EVENT_NET_PKT_DROP / net_pkt_drop_fmt / trace_net_pkt_drop :
         "net", "pkt_drop", 37,
     print: "\"skb=%pL layer=%u reason=%u ucsum=%#x computed=%#x\", REC->skb, REC->layer, REC->reason, REC->ucsum, REC->computed",

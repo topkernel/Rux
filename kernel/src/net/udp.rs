@@ -80,6 +80,21 @@ pub struct UdpPacket {
     pub ttl: u8,
 }
 
+impl UdpPacket {
+    /// A copy of a received datagram for a receive queue, or `None`
+    /// when there is no memory for it. The receive paths make it before
+    /// they take the socket table lock: under it interrupts are off, and
+    /// an allocation that fails there is a panic (the 72-hour soak,
+    /// 2026-12-27: a 58 KB datagram with no 64 KB block left in the
+    /// kernel heap).
+    fn copy_of(data: &[u8]) -> Option<alloc::vec::Vec<u8>> {
+        let mut copy = alloc::vec::Vec::new();
+        copy.try_reserve_exact(data.len()).ok()?;
+        copy.extend_from_slice(data);
+        Some(copy)
+    }
+}
+
 /// UDP Socket structure
 #[repr(C)]
 pub struct UdpSocket {
@@ -191,10 +206,15 @@ impl UdpSocket {
     /// Returns whether the datagram was actually queued (false = budget
     /// drop — net:udp_deliver records fd=-2 for this outcome).
     pub fn enqueue_packet(&mut self, packet: UdpPacket) -> bool {
-        if self.recv_bytes + packet.data.len() > UDP_RCVBUF_BUDGET {
+        if self.recv_bytes + packet.data.len() > UDP_RCVBUF_BUDGET
+            || self.recv_buffer.len() >= UDP_RCVBUF_PACKETS
+        {
             return false; // receive buffer full — drop
         }
         self.recv_bytes += packet.data.len();
+        // Inside the ring reserved when the socket was made
+        // (udp_socket_alloc): no allocation here, where the caller holds
+        // the table lock with interrupts off.
         self.recv_buffer.push_back(packet);
         true
     }
@@ -291,6 +311,14 @@ pub static UDP_TABLE_LOCK: crate::sync::spinlock::Spinlock<()> =
 /// cannot grow recv_buffer without bound (remote OOM).
 pub const UDP_RCVBUF_BUDGET: usize = 128 * 1024;
 
+/// The datagrams one socket's receive queue holds at most, whatever
+/// their size. The queue's ring is reserved to this count when the
+/// socket is made, so the receive path never allocates for it under the
+/// table lock, where interrupts are off. The reference bounds the count
+/// the same way through the bytes: every datagram costs at least its
+/// skb against sk_rcvbuf.
+pub const UDP_RCVBUF_PACKETS: usize = 128;
+
 /// Allocate UDP socket
 ///
 /// # Returns
@@ -299,11 +327,20 @@ pub fn udp_socket_alloc() -> Result<i32, i32> {
     // SAFETY: UDP_SOCKET_TABLE is a global static accessed under
     // UDP_TABLE_LOCK (R24).
     let _g = UDP_TABLE_LOCK.lock_irqsave();
-    match udp_table_mut().alloc() {
-        Ok(fd) => Ok(fd as i32),
+    let table = udp_table_mut();
+    let fd = match table.alloc() {
+        Ok(fd) => fd,
         // W3: protocol table exhausted → EMFILE (Linux), not EIO
-        Err(_) => Err(-24), // EMFILE
+        Err(_) => return Err(-24), // EMFILE
+    };
+    let Some(socket) = table.get_mut(fd) else {
+        return Ok(fd as i32);
+    };
+    if socket.recv_buffer.try_reserve(UDP_RCVBUF_PACKETS).is_err() {
+        table.free(fd);
+        return Err(-12); // ENOMEM
     }
+    Ok(fd as i32)
 }
 
 /// Free UDP socket
@@ -899,6 +936,24 @@ pub fn udp_rcv6(
     let src_port = UdpPort::from_be(udp_hdr.source);
     let dest_port = UdpPort::from_be(udp_hdr.dest);
 
+    // The copy for the receive queue is made before the table lock is
+    // taken, and fallibly: under the lock interrupts are off, and an
+    // allocation that fails there is a panic. The reference has the
+    // datagram in its skb by here, and drops the frame at the driver
+    // when that allocation fails.
+    let Some(copy) = UdpPacket::copy_of(data) else {
+        crate::trace::trace_net_pkt_drop(skb.data as u64, 2, 9, 0, 0);
+        return Err(());
+    };
+    let packet = UdpPacket {
+        data: copy,
+        src_addr: 0,
+        src_port,
+        src_addr6: *src6,
+        dst_addr: 0,
+        ttl: 0,
+    };
+
     let mut delivered_fd: Option<i32> = None;
     let mut trace_fd: i32 = -1;
     let mut trace_qlen: u32 = 0;
@@ -918,14 +973,6 @@ pub fn udp_rcv6(
                             || (socket.remote_ip6 == *src6
                                 && socket.remote_port == src_port))
                     {
-                        let packet = UdpPacket {
-                            data: alloc::vec::Vec::from(data),
-                            src_addr: 0,
-                            src_port: src_port,
-                            src_addr6: *src6,
-                            dst_addr: 0,
-                            ttl: 0,
-                        };
                         let queued = socket.enqueue_packet(packet);
                         trace_fd = if queued { i as i32 } else { -2 };
                         trace_qlen = socket.recv_buffer.len() as u32;
@@ -1536,6 +1583,25 @@ pub fn udp_rcv(skb: &SkBuff, src_ip: u32, dest_ip: u32, ttl: u8) -> Result<(), (
     // R24 (HIGH-6): serialize table iteration/enqueue against syscalls
     // (alloc/free/bind/send/recv) — the NetRx softirq runs concurrently on
     // the 4-CPU kernel. Leaf lock: nothing below re-enters UDP.
+    //
+    // The copy for the receive queue is made before the lock is taken,
+    // and fallibly: under it interrupts are off, and an allocation that
+    // fails there is a panic (the 72-hour soak, 2026-12-27: a 58 KB
+    // datagram with no 64 KB block left in the kernel heap). The
+    // reference has the datagram in its skb by here, and drops the
+    // frame at the driver when that allocation fails.
+    let Some(copy) = UdpPacket::copy_of(data) else {
+        crate::trace::trace_net_pkt_drop(skb.data as u64, 2, 9, 0, 0);
+        return Err(());
+    };
+    let packet = UdpPacket {
+        data: copy,
+        src_addr: src_ip,
+        src_port,
+        src_addr6: crate::net::ipv6::IPV6_ADDR_UNSPECIFIED,
+        dst_addr: dest_ip,
+        ttl,
+    };
     let mut delivered_fd: Option<i32> = None;
     // net:udp_deliver outcome fields (captured under the table lock —
     // the queue length read races the consumer otherwise).
@@ -1563,14 +1629,6 @@ pub fn udp_rcv(skb: &SkBuff, src_ip: u32, dest_ip: u32, ttl: u8) -> Result<(), (
                             || (socket.remote_ip == src_ip && socket.remote_port == src_port))
                     {
                         // Put data into socket's receive buffer
-                        let packet = UdpPacket {
-                            data: alloc::vec::Vec::from(data),
-                            src_addr: src_ip,
-                            src_port: src_port,
-                            src_addr6: crate::net::ipv6::IPV6_ADDR_UNSPECIFIED,
-                            dst_addr: dest_ip,
-                            ttl,
-                        };
                         let queued = socket.enqueue_packet(packet);
                         trace_fd = if queued { i as i32 } else { -2 };
                         trace_qlen = socket.recv_buffer.len() as u32;

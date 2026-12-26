@@ -50,10 +50,20 @@ use core::alloc::Layout;
 /// Allocate the skb head block. Caller obligation: `layout` has
 /// non-zero size and valid (16) alignment — checked by the caller
 /// before this edge.
+///
+/// Fallible: null comes back to the caller when there is no block, the
+/// answer every caller of `SkBuff::alloc` already has. The `alloc` of
+/// the alloc crate would have no caller left to answer: it hands a null
+/// to the allocation error handler, which kills the task or, with
+/// interrupts off (the UDP socket table lock, 2026-12-27), panics. The
+/// global allocator is asked through its trait method, which is what
+/// the fallible containers of the alloc crate do.
 #[inline]
 pub fn alloc_raw(layout: Layout) -> *mut u8 {
     // SAFETY: INV-NET-ALLOC-1 — non-zero size, valid alignment.
-    unsafe { alloc::alloc::alloc(layout) }
+    unsafe {
+        core::alloc::GlobalAlloc::alloc(&crate::mm::buddy_allocator::GLOBAL_COMBINED, layout)
+    }
 }
 
 /// Free the skb head block. Caller obligation: `p` came from
