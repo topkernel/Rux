@@ -59,6 +59,7 @@ pub mod mounts;
 pub mod loadavg;
 pub mod self_proc;
 pub mod pid;
+pub mod pagemap;
 pub mod diskstats;
 pub mod interrupts;
 pub mod kallsyms;
@@ -234,6 +235,9 @@ pub enum PidFileKind {
     /// /proc/[pid]/setgroups — whether setgroups(2) is allowed in the
     /// task's user namespace.
     Setgroups,
+    /// /proc/[pid]/pagemap: one 8-byte entry per virtual page, made at
+    /// the read from the page tables of the task (pagemap.rs).
+    Pagemap,
 }
 
 /// ProcFS node type
@@ -493,6 +497,8 @@ impl ProcFSNode {
                 PidFileKind::Wchan => pid::generate_wchan(pid),
                 PidFileKind::Syscall => pid::generate_syscall(pid),
                 PidFileKind::Statm => pid::generate_statm(pid),
+                // The entries of the pagemap are made at the read.
+                PidFileKind::Pagemap => Vec::new(),
                 // Symlinks handled by get_link_target()
                 PidFileKind::Exe | PidFileKind::Cwd | PidFileKind::Root => Vec::new(),
             };
@@ -1669,6 +1675,7 @@ fn procfs_lookup(dir: &Inode, name: &[u8]) -> Result<Ino, errno::Errno> {
             b"wchan" => PidFileKind::Wchan,
             b"syscall" => PidFileKind::Syscall,
             b"statm" => PidFileKind::Statm,
+            b"pagemap" => PidFileKind::Pagemap,
             b"root" => PidFileKind::Root,
             _ => {
                 // /proc/[pid]/fd — the fd subdirectory (review 5.7: used to
@@ -2105,6 +2112,7 @@ fn procfs_iget(parent: &Inode, name: &[u8], ino: Ino) -> Result<Arc<Inode>, errn
             b"wchan" => PidFileKind::Wchan,
             b"syscall" => PidFileKind::Syscall,
             b"statm" => PidFileKind::Statm,
+            b"pagemap" => PidFileKind::Pagemap,
             b"root" => PidFileKind::Root,
             _ => {
                 // /proc/[pid]/fd directory (review 5.7): a synthetic
@@ -2184,6 +2192,9 @@ fn procfs_iget(parent: &Inode, name: &[u8], ino: Ino) -> Result<Arc<Inode>, errn
         let is_symlink = matches!(kind, PidFileKind::Exe | PidFileKind::Cwd | PidFileKind::Root);
         let mode = if is_symlink {
             InodeMode::new(InodeMode::S_IFLNK | 0o777)
+        } else if kind == PidFileKind::Pagemap {
+            // Readable by the owner only (S_IRUSR in the reference).
+            InodeMode::new(InodeMode::S_IFREG | pagemap::MODE)
         } else if kind == PidFileKind::OomScoreAdj
             || matches!(kind, PidFileKind::UidMap | PidFileKind::GidMap | PidFileKind::Setgroups)
         {
@@ -2742,6 +2753,9 @@ fn procfs_get_file_ops(inode: &Inode) -> Option<&'static crate::fs::file::FileOp
             if node.content_generator == Some(crate::printk::generate_kmsg) {
                 return Some(&crate::printk::PROC_KMSG_OPS);
             }
+            if matches!(node.pid_file_kind, Some(PidFileKind::Pagemap)) {
+                return Some(&pagemap::PROC_PAGEMAP_OPS);
+            }
         }
         Some(&PROCFS_FILE_OPS)
     } else if inode.mode.is_directory() {
@@ -2795,6 +2809,21 @@ fn procfs_open(inode: &Inode, file: &crate::fs::File) -> i32 {
     // the shared printk ring cursor (see PROC_KMSG_OPS / pa9-pa10).
     if node.content_generator == Some(crate::printk::generate_kmsg) {
         return crate::printk::proc_kmsg_open();
+    }
+
+    // /proc/[pid]/pagemap keeps no content: the entries are made at the
+    // read from the page tables of the task the description opened.
+    if matches!(node.pid_file_kind, Some(PidFileKind::Pagemap)) {
+        let Some(pid) = node.pid else {
+            return errno::Errno::NoSuchProcess.as_neg_i32();
+        };
+        return match pagemap::open(pid) {
+            Ok(ptr) => {
+                file.set_private_data(ptr);
+                0
+            }
+            Err(e) => e,
+        };
     }
 
     // ptrace_may_access gate for /proc/[pid]/environ (review 5.7: environ
@@ -2858,6 +2887,7 @@ fn generate_pid_dir_entries(pid: u64) -> alloc::vec::Vec<crate::fs::inode::VfsDi
         (b"stat", file_type::DT_REG),
         (b"schedstat", file_type::DT_REG),
         (b"maps", file_type::DT_REG),
+        (b"pagemap", file_type::DT_REG),
         (b"environ", file_type::DT_REG),
         (b"comm", file_type::DT_REG),
         (b"cgroup", file_type::DT_REG),
