@@ -811,6 +811,22 @@ absents stated plainly. Each absent names what closing looks like.
   The base exists (kernel/src/bpf: verifier and interpreter, tracepoint
   and kprobe programs, every command behind CAP_BPF or CAP_SYS_ADMIN);
   the mitigation channel is the part that is missing.
+- The reclaim daemon of the reference's memory controller (`zswapd` in
+  mm/zswapd.c, working by the per-cgroup score and ratios and the
+  available-buffer targets): absent. The files the memory manager
+  service opens exist since 2026-12-23 (`memory.app_score`,
+  `memory.zswapd_single_memcg_param`, `memory.avail_buffers`;
+  fs/cgroup.rs) and store and report what is written to them, and
+  nothing is reclaimed by those values: under memory pressure this
+  kernel has the page cache and the OOM killer, no graded reclaim of
+  anonymous memory. The other files of the reference's two tables
+  (mm/memcg_control.c, mm/zswapd_control.c: `memory.name`,
+  `memory.force_shrink_anon`, `memory.force_swapin`,
+  `memory.ub_ufs2zram_ratio`, `memory.active_app_info_list`, the
+  zswapd pressure event and the rest) are not there; the service did
+  not open one of them in the boots of 2026-12-23. Closing: the daemon
+  in the reference's shape, then the files as a service opens them,
+  each through the gate.
 - kptr_restrict: the knob exists (fs/procfs/sysctl.rs, default 0) and
   /proc/kallsyms follows it; /proc/[pid]/stack and wchan do not, and
   the test images leave the knob at 0 (posture quick rows). The item-by-
@@ -8038,3 +8054,190 @@ starts, two and six on the kernel of round 11 and two and four on
 this one. Tier 2, three pairs, no row slower in two pairs. The stock
 OH image: three boots of each kernel, six at the lock screen, no
 panic.
+
+## Memory controller interface round (2026-12-23): a service of the image
+## could not start, and every boot paid 3.6 s before its first
+## application (irqstack lane)
+
+Evidence: in every boot the application manager's first load task sat
+3.6 s in its queue (queued at 2.46 s, run at 6.12 s). Its init thread
+was inside a synchronous call to the I18n ability, whose start retried
+its call to the memory manager service three times, 1.2 s a try; the
+service had failed its init on three files the kernel did not have,
+had published nothing, and every lookup of it timed out. Report:
+`docs/test/2026-12-23-memcg-reclaim-interface.md`.
+
+What is fixed, the commits `07b20908e` and `88fd6508e` on main `928b833cb`:
+
+1. **The files are there, with the reference's rules.**
+   `memory.app_score`, `memory.zswapd_single_memcg_param` and, in the
+   root cgroup alone, `memory.avail_buffers` (fs/cgroup.rs, the values
+   in sched/cgroup.rs): the score an unsigned number up to 1000 read
+   with `kstrtoull(text, 0)`; the ratios three numbers up to 100 each,
+   read as the reference's `sscanf` reads them; the buffers four
+   numbers that may not cross. The service's init writes them and
+   reads the first two back; it failed before on ENOENT
+   (`MemMgrService::OnStart init failed`). The values are stored and
+   reported; the reference's reclaim daemon that acts on them is in
+   the gap register of section 5.
+2. **The attribute table of the control files has a slot per kind of
+   file.** The last file's kind is the number of files; the chmod and
+   chown of `memory.pressure_level` were answered 0 and dropped.
+
+Neither is a memory-corruption defect. The property added is one of
+the interface: a service of the image comes up because every path it
+opens in its init exists and answers as the reference answers. What
+goes away is a fixed wait of 3.6 s before the first application of a
+boot.
+
+Measured after the round, the kernel before it in brackets; the kernel
+before is main `4c7ea6a03`, built in a worktree of its own and run in
+the same hour on the same stock OH image (x86_64, KVM): from the
+request for the first application to SystemUI's `onCreate` 0.164 s in
+one instrumented boot (6.089 and 6.129 s in two before); the lock
+screen at 8.0 s in 10 of 12 boots, at 8.1 s in one and at 9.1 s in
+one (main: 10.1 s in 7 of 12, 9.0 s in 4, 13.1 s in one).
+
+The gate of 2026-12-23 (logs `run/gate-memcg.log`,
+`run/gate-memcg-ab.log`, `run/gate-memcg-ab3.log`): builds of the three
+architectures rc=0; the suites 3538 of 3538, 3639 of 3639 and 3368 of
+3368; the full LTP list 1150 PASS against 1147 and 151 FAIL against
+163, its one worse test (select02) a timing test that fails on main as
+well (the round after this one has the cause); Tier 1 in four boots in
+turn inside the bands, except clock_gettime at 108 to 111 ns against a
+band of 85.5 +-17.1, on both kernels alike; Tier 2 in six pairs with
+no row 20 percent slower in the median; the boot series of the same
+hour 12 of 12 at the lock screen against 12 of 12 (8.0 s in 10 against
+10.1 s in 7). The minimal boot check at 4 GB read rc=1: the boot
+reached its end and the line the driver waits for was not captured.
+
+## Timer grid round (2026-12-24): a tick of the timer ran no sweep now
+## and then, and a timeout that slept in ticks woke one tick late
+## (irqstack lane)
+
+Evidence: LTP select02 ("slept for too long") failed in some boots and
+passed in others, on the kernel before as well (eight runs from the
+shell: 1 failed in one boot, 2 in another). The probe `slov` sleeps the
+list of its durations: a late wake of the 25 ms sleep ended on a tick's
+grid point 14 to 68 us after it, and a trace with
+`timer:timer_expire_entry` showed ticks with a jiffy timer pending and
+no expiry (9 of 1190 in one boot). The jiffy column of the trace put
+the origin of that boot 11.5 us after the multiple of the period.
+Report: `docs/test/2026-12-24-tick-jiffy-grid-origin.md`.
+
+What is fixed, the commit `d10a7faad` on main `928b833cb`:
+
+1. **The jiffy grid and the tick grid are one grid.** The timer
+   interrupt is armed for the multiples of the period of the clock and
+   jiffies are derived from the clock, `(now - origin) / period`. The
+   origin was the clock reading of the first call, a different point
+   inside the period in every boot, so a jiffy ended a few
+   microseconds after every tick's point; a tick handler that read the
+   clock inside those microseconds saw the old jiffy, ran no tick duty
+   and swept no timer. The origin is now the period's multiple at or
+   before the first call (`timer::jiffy_grid_origin`, the three timer
+   drivers), as the reference's `tick_init_jiffy_update` aligns its
+   first jiffy.
+2. **The tick is forwarded from the interrupt's own time** (x86_64).
+   The interrupt notes the reading of its entry and the re-arm at its
+   exit names the grid point after it (`set_next_trigger_at`), as
+   `tick_nohz_handler` forwards its tick with `hrtimer_forward`: an
+   interrupt delivered before its point gets that point again, and a
+   handler that overran the next point gets it at once. The number of
+   clock readings a tick costs is unchanged.
+
+Neither is a memory-corruption defect. The property added is one of
+timing: every tick runs its sweep, in every boot, so a timeout that
+sleeps in ticks is late by no tick. What goes away is a tick lost at a
+rate that changed from boot to boot.
+
+Measured after the round, the kernel before it in brackets (main
+`4c7ea6a03`, release kernels, the LTP image, one boot after the other;
+`run/slovtable.py`): sleeps of 25 ms that ended 0.5 to 10 ms late on a
+tick's grid point, 0 of 17000 in four boots [74 of 6150, 117 of 6150,
+133 of 3000 and 2 of 450]; ticks with a jiffy timer pending and no
+expiry in the trace of a 25 ms loop, 0 of 2500 [9 of 1190]; select02
+eight times from the shell, 8 runs passed [6]. A boot that ran while
+another lane built a kernel on the host read 75 late wakes of another
+class (0.5 to 19 ms late, none on a grid point).
+
+The merge gate (2026-12-27, the landing tree against the kernel of main
+`928b833cb`, one virtual machine at a time, the performance boards on a
+host without a virtual machine of another lane): builds of the three
+architectures rc=0; the suites x86_64 3699 of 3699, riscv64 3796 of
+3796, aarch64 3525 of 3525; the LTP full list 1167 PASS, 147 FAIL, 26
+CRASH, 3 TIMEOUT, 3 EXECFAIL, 2 WARN, 447 TCONF against 1167, 148, 26,
+3, 3, 1, 447 on main (select02 and pselect01_64 pass on both; the row
+that reads worse is msgstress01, the one that reads better send02); the
+stock OH image twelve boots at the lock screen at 8.0 s (main: 10.1 s in
+5, 9.0 in 6, 8.0 in 1); Tier 1 25 of 26 rows in band, the one out
+(`op_clock_gettime` 106 ns) at the same value on the board of main taken
+right after; taken once more alone right after the gate, that row reads
+77 ns and the row out of band is `syscalls_per_s` 8484, four over its
+upper edge; Tier 2 eight pairs, the median ratio of every row
+between 0.95 and 1.04 (`p4_fork_exit` 1.007, `p4_fork_exec` 1.007,
+`p7_sleep1ms` 1.003).
+Found on the way (report, "Found on the way"): with the origin on the
+multiple every tick runs the scheduler tick, where main skipped the
+tick of an interrupt that came earlier than the first one. LTP
+msgstress01, which the scan's runner gives four seconds to fork 29,860
+processes, ended them inside the four seconds in 2 of 4 boots on main
+and in 0 of 4 on the tree; the half of this commit that moves the
+origin alone reads 0 of 4, the half that re-arms from the interrupt's
+time alone 2 of 4. In the other boots the forking parent is starved by
+the wake storm of the pairs a preemption separated, on main as on the
+tree. Not fixed in this round; the scheduler under such a load is the
+next round.
+
+## Inode identity round (2026-12-24): the insert side of one inode per
+## on-disk inode, and the writes of the kernel to a file visible by
+## path (irqstack lane)
+
+Evidence: on the LTP image the file read once at 65 s read 1380 bytes
+at every later read and neither of two later lines was seen, and under
+the gdb stub on the release kernel of before the first open by path
+added a second in-memory inode for the inode number the cache held,
+the close of that file sent the cache's inode out, and the nine flushes
+of the log thread that followed found nothing to refresh. The lookup
+half was landed the same day from LTP link05 (the round "Eight differences of the ABI found by LTP in one
+round", item 3: `ext4_iget` gives back the inode the cache holds).
+Report:
+`docs/test/2026-12-24-kernel-write-iget-identity.md`.
+
+What this round adds, the commit `3ef25c132` on main `928b833cb`:
+
+1. **The insert goes through the cache.** After the lookup half, what
+   `ext4_iget` reads from the disk was still added with a plain add,
+   which leaves the cache as it is when the number is there. Two
+   lookups that miss the same directory entry together both read the
+   disk and build an inode: the first is entered, the second is not and
+   its caller goes on with it, and the walk replaces a same-name child,
+   so the directory entry can hold an inode that is not in the cache.
+   `icache_get_or_insert` hands an arrival back the inode the cache
+   holds from now on: the reference's `inode_insert5` failing a taken
+   key, with `iget5_locked` keeping the inode that is there. An inode
+   whose last link went away keeps its number until it leaves the cache,
+   and an arrival under it keeps its own, as the plain add left it.
+   The race is read from the code (the walk's miss arm is not
+   serialized); it was not reproduced.
+2. **A test of the kernel-side writer.** `kernel_write_visible`: on the
+   root filesystem, through the entries the log thread uses, a line, an
+   open by path with its close, a second line, then the size by path
+   and the bytes of a second open. Three of its checks fail on the tree
+   before the lookup half.
+
+Neither is a memory-corruption defect: the second inode was a sound
+object that nothing updated any more. The property is one of
+coherence: after any open by path, a write of the kernel to the file
+is visible to the next open.
+
+Measured after the round, the kernel before it in brackets (the LTP
+image, a line to `/dev/kmsg` at 65 s and at 101 s): the size `stat`
+reports at 65, 101 and 135 s, 1380, 1411 and 1442 bytes when the
+file was read once at 65 s [1380, 1380, 1380], and 1411 and 1442
+bytes when it was not read before the first line [1411, 1411]
+(2026-12-27, the merge gate).
+
+The merge gate (2026-12-27): the suites of the three architectures carry
+the test; link05 passes in the full list on both kernels; the log file
+sequence on the landing tree reads both lines.

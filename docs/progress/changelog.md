@@ -4,6 +4,88 @@ This document records important changes and fixes to the Rux kernel.
 
 ## [Unreleased]
 
+### 2026-12-24: the writes of the kernel to a file stayed invisible by path once the file had been opened by path (the insert side of one inode per on-disk inode)
+
+One commit on main `928b833cb`: `3ef25c132`. Report:
+`docs/test/2026-12-24-kernel-write-iget-identity.md`. Ledger round:
+"Inode identity round (2026-12-24)" in
+`docs/architecture/safety-and-performance.md`.
+
+- The same defect as the one LTP link05 showed (one on-disk inode, two
+  in-memory inodes), seen from a writer of the kernel: the log thread
+  writes /var/log/kmsg by inode number and refreshes the inode the
+  inode cache holds. The directory entry of the file held a second
+  inode that `ext4_iget` had built, and the file showed the bytes of
+  the moment of its first read for the rest of the boot (1380 bytes
+  through nine later writes). The lookup half is on main
+  (`790640ea7`: `ext4_iget` gives back the inode the cache holds).
+  This is the insert half: what `ext4_iget` reads goes in through
+  `icache_get_or_insert`, which hands back the inode the cache holds,
+  so that two lookups which miss the same directory entry together
+  take one inode (the reference's `inode_insert5` fails a taken key
+  and `iget5_locked` keeps the inode that is there). An inode whose
+  last link went away keeps its number, and an arrival under it keeps
+  its own, as before. Suite test `kernel-side write visible by path`
+  (three checks fail on the tree before main's lookup) and `icache`
+  test 9.
+
+### 2026-12-24: a tick of the timer ran no timer sweep now and then, and a timeout that slept in ticks woke one tick late (LTP select02)
+
+One commit on main `928b833cb`: `d10a7faad`. Report:
+`docs/test/2026-12-24-tick-jiffy-grid-origin.md`.
+
+- The jiffy grid starts on a multiple of the tick period. The timer
+  interrupt is armed for the multiples of the period of the clock, and
+  jiffies are derived from the clock as `(now - origin) / period`; the
+  origin was the clock reading of the first call, a different point
+  inside the period in every boot. Every jiffy ended a few
+  microseconds after the tick's point, and a tick's handler that read
+  the clock inside those microseconds saw the old jiffy, ran none of
+  the tick's duty and swept no timer: the timers of that tick expired
+  one tick later. In four boots of the kernel before, 326 of 15750
+  sleeps of 25 ms ended 0.5 to 10 ms late on a tick's point; with the
+  origin on the period's multiple, 0 of 17000. select02, which failed
+  in 2 of 8 runs on the kernel before, passed 8 of 8. The three timer
+  drivers take the origin from `timer::jiffy_grid_origin`, as the
+  reference's `tick_init_jiffy_update` aligns its first jiffy.
+- On x86_64 the re-arm at the interrupt's exit names the grid point
+  after the interrupt's own clock reading (`set_next_trigger_at`), the
+  way the reference's `tick_nohz_handler` forwards its tick: an
+  interrupt delivered before its point gets that point again, and a
+  handler that overran the next point gets it at once. Suite test
+  `timer: the jiffy grid, the tick grid and the re-arm`
+  (`kernel/src/tests/tick_rearm.rs`); probe `slov`.
+
+### 2026-12-23: the memory manager service of the OH image could not start, and the first application of a boot came 3.6 s late
+
+Two commits on main `928b833cb`: `07b20908e` and `88fd6508e`. Report:
+`docs/test/2026-12-23-memcg-reclaim-interface.md`.
+
+- The memory controller carries the three files the image's memory
+  manager service writes in its init, as the reference's legacy
+  memory controller has them: `memory.app_score` (an unsigned number
+  up to 1000), `memory.zswapd_single_memcg_param` (three numbers up
+  to 100 each) and, in the root cgroup alone, `memory.avail_buffers`
+  (four numbers: target, minimum, high mark, swap threshold; a
+  minimum or a target above the high mark is EINVAL). A cgroup starts
+  with the reference's score 300 and ratios 60 10 50. Without the
+  files the service's init failed, it published no system ability,
+  every process that asked for it waited 1.2 s and failed, and the
+  application manager's init (which waits for the I18n ability, which
+  retries its call to the service three times) took 3.6 s longer:
+  the first application of a boot started that late, and the lock
+  screen came at 10.1 s in 38 of 43 boots. With the files: from the
+  request to SystemUI's `onCreate` 6.09 s and 6.13 s before, 0.16 s
+  after; twelve boots of the series driver, twelve at the lock
+  screen at 8.0 s. The values are stored and reported; the
+  reference's reclaim daemon that acts on them does not exist here
+  (the gap register of the ledger).
+- The table that keeps the chmod and chown of a cgroup's control
+  files had no slot for the last file (its kind is the number of
+  files), so the chmod init makes of `memory.pressure_level` was
+  dropped. Suite tests `cgroup memcg interface` and `cgroup control
+  file attributes`; probe `memcgscore`.
+
 ### 2026-12-24: a direct read against a truncate that frees the blocks it resolved (LTP dio_truncate); the break requests of a pty (LTP ptem01)
 
 Three commits on main `257c08bd2`. Ledger round: "A direct read against
@@ -32,7 +114,6 @@ a truncate" in `docs/architecture/safety-and-performance.md`. Report:
   userspace starts, two and six on that kernel and two and four on this
   one). Tier 2: three pairs, no row slower in two pairs. The stock OH
   image six boots at the lock screen.
-
 ### 2026-12-24: eight differences of the ABI found by LTP in one round (LTP mmap08, link05, memfd_create01, in6_02, diotest4)
 
 Ten commits on main `7b0a629dd`. Ledger round: "Eight differences of
@@ -133,6 +214,7 @@ at syscall entry round (2026-12-23)" in
   kernels of one tree; 1 ns remains for the check. That the null call
   depends on where its code sits is an open finding (report, Still
   open).
+
 
 ### 2026-12-23: the sleeping mutex could lose a wake, and tasks slept behind a free lock (LTP ftest01, ftest02)
 

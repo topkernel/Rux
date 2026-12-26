@@ -161,6 +161,12 @@ Review for:
       checked with `offset_of!` on the structure's type on every
       architecture, and is an entry that stands for none distinct
       from every place the structure uses (rule 10)?
+- [ ] A table indexed by a kind that is also a list's
+      position: is it sized by the kinds, not by the list (the first
+      kind of a cgroup control file is 1, so the last is the number of
+      files), and does a test write and read the last slot
+      (2026-12-23, fs/cgroup.rs: the chmod of the last control file was
+      dropped)?
 
 ## 2. Memory safety and ownership
 
@@ -672,6 +678,20 @@ Rules:
     hole. Files written at 2 s of uptime read back as zeros 100 s later;
     in the suite, 1000 written bytes came back as 1000 zeros (the
     inode cache section of lock-ordering.md, INV-ICACHE-IDENTITY).
+    The same fork on the insert side, and seen from a writer of the
+    kernel (2026-12-24): rule 68 covers the lookup. After it, what
+    `ext4_iget` read was still added with a plain add, which leaves the
+    cache as it is when the number is there; two lookups that miss the
+    same directory entry together leave the second with an inode
+    outside the cache, and the walk replaces a same-name child. The log
+    thread writes /var/log/kmsg by inode number and refreshes the cached
+    inode alone: a directory entry holding the other object showed the
+    size of the file's first read for the rest of the boot (1380 bytes
+    through nine later writes). The reference's `inode_insert5` fails a
+    taken key, and `iget5_locked` keeps the inode that is there. What
+    is read goes in through `icache_get_or_insert`, which hands back
+    the object that stands. Suite tests `kernel-side write visible by
+    path` and `icache` (test 9).
 16. A count that guards a resource pool has the scope of that pool, and
     every path that makes the reserved resource real settles the
     reservation. The delayed-allocation reservations of ext4 are counted
@@ -746,6 +766,11 @@ Review for:
       identity drop an entry that another structure still holds, or one
       that carries unwritten state (INV-ICACHE-IDENTITY)? Is there a
       suite test that pressures that cache with more arrivals than slots?
+- [ ] A path that builds an object of an identity the cache stands
+      for (an in-memory inode for an inode number): does it take the
+      cache's object when there is one and insert through
+      `icache_get_or_insert` (rule 15)? Does a test write by number
+      between two opens by path?
 - [ ] Any alloc/dealloc inside an irqsave section?
 - [ ] Any spin-while-holding-waiting-for-others? (K2 class)
 - [ ] Any new "heal" writing state on suspicion instead of a positive
@@ -2189,7 +2214,6 @@ Rules:
     `kernel/src/syscall/sched.rs`).
 - [ ] Any argument read wider than its type: a 32-bit int, `pid_t` or
       `uid_t` taken through `as i64` on the register (rule 60)?
-
 61. An open with O_DIRECTORY looks the name up with the flags of the
     call, as every other open does. `file_opendir` had its own path
     and dropped O_NOFOLLOW: `open(link, O_DIRECTORY | O_NOFOLLOW)` on a
@@ -2287,7 +2311,6 @@ Rules:
 - [ ] A device node or a socket with requests in the ABI: does it answer
       them in the order of the reference, and do the numbers a caller
       may compare come from one constant (rule 66)?
-
 67. An entry brought into a directory refreshes the cached inode of
     that directory. A lookup that misses the dentry cache scans as many
     blocks of the directory as the cached size says; a directory that
@@ -2381,6 +2404,70 @@ Rules:
       rest), and does a descriptor opened with O_PATH answer EBADF
       (rule 72)?
 
+
+73. The kernel paths a service of the image opens are part of its
+    interface, and which ones it opens is read from the service's own
+    code, not from the init jobs alone. The memory manager service of
+    the OH image (foundation/resourceschedule/memmgr, `memmgrservice`,
+    system ability 1901) writes `memory.app_score`,
+    `memory.zswapd_single_memcg_param` and `memory.avail_buffers` of
+    `/dev/memcg` in its init and reads the first two back. A kernel
+    without them fails the init (`ReclaimStrategyManager::Init`), the
+    service publishes nothing, and every client that asks for it
+    waits six times 200 ms and fails (`GetSystemAbilityWrapper`).
+    The three legacy memory files of the `/dev/memcg` parity
+    (`c2eed7357`) were chosen from the init jobs that chmod them; no
+    one had opened the service. The bill was 3.6 s before the first
+    application of a boot (2026-11-17 to 2026-12-23): the I18n
+    ability's start retried its `SetCritical` three times inside one
+    synchronous call, and the application manager's init waited for
+    that call (fs/cgroup.rs, sched/cgroup.rs). When a service of the
+    image does not come up under this kernel, list every path its
+    code opens (the `WriteToFile`, `ReadFromFile`, `/proc`, `/sys`
+    and cgroup paths of its sources), give each the behaviour the
+    reference has, and let the service's own log line say that it
+    started. Suite tests, group `cgroup memcg interface`; probe
+    `memcgscore` (`scripts/test/memcgscore_boot.py`).
+- [ ] A file of the image's interface added for parity: was it taken
+      from what a service of the image opens in its code, and does the
+      service's log say it came up on the running system (rule 73)?
+- [ ] A file that stores a value the reference acts on with a daemon
+      this kernel does not have: is the gap in the ledger's register
+      (rule 73: `zswapd`)?
+74. Two quantities derived from one clock start on the same grid, and
+    an interrupt that decides "nothing new" from the clock takes the
+    decision from a reading that cannot lie before the boundary it
+    waits for. The timer interrupt is armed for the multiples of the
+    period of the clock; jiffies are derived from the clock as
+    `(now - origin) / period`, and the origin was the clock reading of
+    the first call to that division: a different point inside the
+    period in every boot. A jiffy ended a few microseconds after every
+    tick's point; a tick handler that read the clock inside those
+    microseconds saw the old jiffy, ran no tick duty and swept no
+    timer, and a timeout that slept in ticks woke one tick late. The
+    rate was the boot's own (326 of 15750 sleeps of 25 ms in four boots
+    of the kernel before, 0 of 17000 after; select02 failed in 2 of 8
+    runs in one boot and 1 of 8 in another). The reference aligns its
+    first jiffy to a multiple of the period (`tick_init_jiffy_update`)
+    and forwards its tick from the interrupt's own time
+    (`tick_nohz_handler`, `hrtimer_forward`). The origin comes from
+    `timer::jiffy_grid_origin`, and on x86_64 the re-arm at the
+    interrupt's exit names the grid point after the reading of its
+    entry (`drivers/timer/x86_64.rs`, `set_next_trigger_at`). Unit
+    tests `kernel/src/tests/tick_rearm.rs`; probe `slov` (a late wake
+    that ends on a tick's grid point is a tick that ran no sweep).
+- [ ] A counter or a grid derived from a clock (a jiffy, a period
+      count, a bucket): is its origin computed from the period, not
+      taken from the time of a first call, and does a test place its
+      first boundary on the point the interrupt is armed for (rule 74)?
+- [ ] An interrupt handler that skips its work when a counter did not
+      advance: can the clock reading it compares lie before the
+      boundary the interrupt was armed for, in some boots more than in
+      others (rule 74)?
+- [ ] A timing test that fails in some boots and passes in others: is a
+      value that differs from boot to boot (the time of a first call,
+      an address) part of its arithmetic, and does the probe print
+      where each late wake ended (rule 74)?
 
 ## 6. Error handling and panic discipline
 
