@@ -172,7 +172,26 @@ pub mod tests;
 fn alloc_error_handler(layout: core::alloc::Layout) -> ! {
     use crate::debug::taskdump::{taskdump_dec, taskdump_raw_line};
 
-    taskdump_raw_line(b"\nALLOCTHROW size=");
+    // Every failure prints its first line. The census below it (some
+    // twenty lines through the raw console, interrupts off) prints for
+    // the first eight failures and then once in five seconds: on a
+    // fragmented heap the soak of 2026-12-27 had about one failure a
+    // second, 6200 lines in three minutes.
+    static FAILURES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    static CENSUS_AT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    let failure = FAILURES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    let census = {
+        let now = crate::drivers::timer::get_jiffies();
+        if failure < 8 || now.saturating_sub(CENSUS_AT.load(core::sync::atomic::Ordering::Relaxed)) >= 5 * crate::drivers::timer::HZ {
+            CENSUS_AT.store(now, core::sync::atomic::Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
+    };
+    taskdump_raw_line(b"\nALLOCTHROW #");
+    taskdump_dec(failure as u64);
+    taskdump_raw_line(b" size=");
     taskdump_dec(layout.size() as u64);
     taskdump_raw_line(b" align=");
     taskdump_dec(layout.align() as u64);
@@ -192,7 +211,7 @@ fn alloc_error_handler(layout: core::alloc::Layout) -> ! {
     // cache is the one consumer that can lawfully hold gigabytes, so
     // "heap full" without the cache number names nothing. 2026-12-01
     // ubx11 face: heap 976MB free=0K — which consumer holds it?
-    {
+    if census {
         let (heap_size, free_bytes, blocks) = crate::mm::buddy_free_census_lockfree();
         taskdump_raw_line(b"\nALLOCTHROW heap: size=");
         taskdump_dec((heap_size / 1024) as u64);
@@ -272,6 +291,7 @@ fn alloc_error_handler(layout: core::alloc::Layout) -> ! {
     // live-per-call-site table is the evidence that names the consumer.
     // Pure atomics and raw UART (see dump_heap_ledger): no allocator lock,
     // no allocation, safe to print while the heap is dead full.
+    if census {
     if crate::debug::memwatch::armed() {
         crate::debug::memwatch::dump_heap_ledger();
     }
@@ -287,6 +307,7 @@ fn alloc_error_handler(layout: core::alloc::Layout) -> ! {
     taskdump_raw_line(b" rawframes:");
     boot_edges::rawframes_line();
     taskdump_raw_line(b"\n");
+    }
 
     // Scope the blast radius: process-context failures kill the offending
     // TASK (the kernel survives), everything else panics as before. The
