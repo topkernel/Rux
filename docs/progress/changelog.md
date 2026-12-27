@@ -4,6 +4,65 @@ This document records important changes and fixes to the Rux kernel.
 
 ## [Unreleased]
 
+### 2026-12-27: a block the kernel heap has no contiguous room for comes from the page allocator, and the UDP receive path allocates nothing under the socket table lock
+
+Five commits on main `bc473b51c`: `3ba608427` (the blocks),
+`420a24445` (the UDP receive path), `cbb21a962` (the census print),
+`2ba2adf9c` (the pointer screens), `5460dd13b` (the zone lock).
+Report: `docs/test/2026-12-27-heap-blocks-from-the-page-allocator.md`.
+Ledger round: "Heap block round (2026-12-27)" in
+`docs/architecture/safety-and-performance.md`.
+
+- The kernel heap is a fixed region that nothing in moves, and under
+  the load of the 72-hour soak it had 122 MB free and no block above
+  32 KB at 162 s. The UDP receive path copied every datagram into one
+  block under the socket table lock with the interrupts off, where a
+  failed allocation is a panic: two boots ended there on a 38 KB and a
+  58 KB datagram.
+- A layout the slab does not take and the heap has no block for comes
+  from the page allocator (`mm/page_block.rs`): `alloc_pages` without
+  waiting, through the linear mapping, the page type `PageBlock` on the
+  first frame as the credential of its free. In the soak the page
+  allocator gave the heap 20795 blocks in the first 155 s.
+- The copy of a datagram is made before the lock and fallibly (a
+  datagram without memory is dropped, `net:pkt_drop` reason 9); the
+  ring of the receive queue is reserved when the socket is made (128
+  datagrams at most); the allocation of an skb head is fallible.
+- The R64 screen of the context switch, the stack bottom screen of
+  `free_kernel_stack` and the heap-or-static class of a task know a
+  block of the page allocator: the stack slab's block comes from there
+  once the heap has none, and the first boot on the change panicked on
+  the refused stack top.
+- The zone lock is taken with the interrupts of the CPU saved, as the
+  reference takes it: the NetRx softirq takes it now, and a softirq
+  that `irq_exit` runs inline on a CPU holding it waited for itself
+  (three boots of the soak in a row).
+- The census of an allocation failure prints for the first eight
+  failures and then once in five seconds, with the live page blocks.
+
+### 2026-12-27: the program of an exec is read in pieces, not in one block the size of the file
+
+Two commits on main `bc473b51c`: `cf71e4a6e` (the change) and
+`94cd2c4cc` (a file of no bytes is ENOEXEC). Report:
+`docs/test/2026-12-27-exec-image-in-pieces.md`. Ledger round: "Exec
+image round (2026-12-27)" in
+`docs/architecture/safety-and-performance.md`.
+
+- The exec path read the whole program file, and then its dynamic
+  loader, into one allocation of the file's size; a buddy block is a
+  power of two, so the stress program of the soak (538624 bytes)
+  needed a whole megabyte of the kernel heap. Two minutes into the
+  72-hour soak the heap had 467 MB free and no block above 256 KB:
+  every exec of the program failed, the task was killed by the
+  allocation error path, and the shell's own commands failed the same
+  way (8542 failures in the boot that hung).
+- The image is a row of pieces of at most 32 KB, each fallible
+  (`fs/file_image.rs`); the headers are read through the pieces and
+  the segments are copied into the new address space one piece a time.
+  A piece that cannot be allocated is ENOMEM for the exec.
+- A file of no bytes answers ENOEXEC again (LTP execve03 read ENOMEM in
+  the first gate of the change).
+
 ### 2026-12-24: the writes of the kernel to a file stayed invisible by path once the file had been opened by path (the insert side of one inode per on-disk inode)
 
 One commit on main `928b833cb`: `3ef25c132`. Report:

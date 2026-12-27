@@ -570,5 +570,19 @@ Who sleeps holds nothing the other side needs:
 A context that holds a spinlock, or is no task, spins instead of
 sleeping (`fs::dio::can_wait`).
 
-**Document Version**: v1.7
-**Last Updated**: 2026-12-24
+### The zone lock and a softirq (2026-12-27, INV-LOCK-17)
+
+The page allocator's zone lock (`mm::zone::Zone::lock`) is taken with
+the interrupts of the CPU saved at every one of its five places, as the
+reference takes `zone->lock`. The NetRx softirq allocates from the page
+allocator (the socket buffer of a datagram, once the kernel heap has no
+block for it: `mm::page_block`), and `irq_exit` runs a softirq inline
+on a CPU that has had no softirq window for twenty milliseconds,
+whatever that CPU holds: a plain lock taken by the interrupted section
+and again by the softirq waits for itself, and the lock word names the
+waiting CPU (`spinlock stuck ... locked=0x03` on cpu 2, three boots of
+the soak of 2026-12-27). The rule for every lock a softirq handler may
+take is in the coding standard, section 3, rule 27.
+
+**Document Version**: v1.8
+**Last Updated**: 2026-12-27

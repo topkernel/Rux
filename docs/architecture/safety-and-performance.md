@@ -8241,3 +8241,141 @@ bytes when it was not read before the first line [1411, 1411]
 The merge gate (2026-12-27): the suites of the three architectures carry
 the test; link05 passes in the full list on both kernels; the log file
 sequence on the landing tree reads both lines.
+
+## Exec image round (2026-12-27): the program of an exec is read in
+## pieces, not in one block the size of the file (irqstack lane)
+
+Evidence: in the first run of the 72-hour soak (the kernel of main
+`bc473b51c`) every boot lost its commands inside two minutes. The heap
+had 467 to 632 MB free and its largest block was 256 KB or 512 KB; the
+stress program is 538624 bytes and a buddy block is a power of two (a
+whole megabyte); `ALLOCTHROW -> SIGKILL current task` came 8542 times
+in the boot that hung and 2444, 5206, 2398 and 2872 times in the four
+that lost their heartbeat, the last ones for the shell's own commands
+(`SOAK-HB 40 up= cpu=? procs=`). Report:
+`docs/test/2026-12-27-exec-image-in-pieces.md`.
+
+What this round adds, the commits `cf71e4a6e` and `94cd2c4cc` on main
+`bc473b51c`:
+
+1. **The largest allocation of an exec is one piece.**
+   `kernel/src/fs/file_image.rs` holds the program and its interpreter
+   as rows of pieces of at most 32 KB, each reserved fallibly. A piece
+   that cannot be allocated is ENOMEM, the error the caller reports,
+   not a killed task. The reference reads a file through the page cache
+   and never needs it contiguous.
+2. **A file of no bytes is ENOEXEC.** The first gate of the change read
+   ENOMEM in LTP execve03: the empty buffer of the raw readers was
+   taken for a failed allocation. Alone on each kernel three times:
+   main PASS three times and the tree FAIL three times; PASS three
+   times after the fix.
+3. **Nine unit tests** of the group `file-image`: the bytes across the
+   ends of pieces, a header table that straddles two pieces, a file of
+   three pieces read through the real reader, an empty file, an empty
+   buffer.
+
+Neither defect is a memory-corruption defect: the failed allocation was
+answered by the error path of the allocator. The property is one of
+availability: a kernel heap that cannot be kept unfragmented does not
+take the machine's commands away.
+
+Measured after the round, the kernel before it in brackets (the soak,
+the first boot): the first heartbeat with complete numbers at 93.4 s [a
+heartbeat without numbers from 40 s on]; no failed allocation of an
+exec up to 162 s, where that boot ended on the UDP datagram of the next
+round [8542 failures and more].
+
+**The gate.** Tree `5460dd13b` (the exec image in pieces on the landing
+tree together with the blocks of the next round): builds of the three
+architectures rc 0; the minimal rootfs with 2G, 4G and 8G rc 0; the
+suites x86_64 3719, riscv64 3816, aarch64 3545, all passed; the LTP
+full list 1166 PASS, 148 FAIL against main's 1167, 147 (the one test
+is send02, PASS six times of six alone on each kernel); twelve boots of
+the OH image at the lock screen at 8.0 s; Tier 1: 26 of 26 rows in
+band; Tier 2: no median farther from main's than 8 percent (`p4_fork_exec`
+70.41 against 72.15 us). Report: "The merge gate" of
+`2026-12-27-heap-blocks-from-the-page-allocator.md`.
+
+## Heap block round (2026-12-27): a block the heap has no room for
+## comes from the page allocator, nothing is allocated under the UDP
+## table lock, and the zone lock saves the interrupts (irqstack lane)
+
+Evidence: on the kernel with the exec image in pieces two boots of the
+soak ended at 162 s and 210 s, `ALLOCTHROW size=37826` and `57910`,
+`comm=soak:udp`, with the heap at 122 MB and 218 MB free and no block
+above 32 KB (`blocks[o0..]=17824 1263 324 1113 0 0 0 0`), in
+`PANIC: Allocation error` under the socket table lock. Report:
+`docs/test/2026-12-27-heap-blocks-from-the-page-allocator.md`.
+
+What this round adds, five commits on main `bc473b51c`:
+
+1. **Blocks from the page allocator, with a credential for their
+   free** (`3ba608427`, `kernel/src/mm/page_block.rs`, safe code). A
+   layout the slab does not take and the heap has no block for is taken
+   from the page allocator, as the reference's kmalloc above its
+   largest slab object is. The first frame of the block carries the
+   page type `PageBlock`: a free hands the page allocator only a
+   pointer whose frame says so, and the type goes back to Normal before
+   the block is returned. A pointer that belongs to nobody is left
+   alone, as before.
+2. **Nothing is allocated under the UDP table lock**
+   (`420a24445`). The copy of a datagram is made before the lock and
+   fallibly; a datagram without memory is dropped and recorded
+   (`net:pkt_drop`, reason 9). The ring of the receive queue is
+   reserved when the socket is made (128 datagrams at most). The
+   allocation of an skb head answers None to its caller instead of the
+   allocation error path.
+3. **The zone lock saves the interrupts** (`5460dd13b`): the reference's
+   `spin_lock_irqsave(&zone->lock)`. With (1) the NetRx softirq takes
+   that lock, and a softirq that `irq_exit` runs inline on a CPU
+   holding it waited for itself: three boots of the soak in a row,
+   `spinlock stuck ... locked=0x03`, the word naming the waiting CPU.
+4. **The pointer screens know the class** (`2ba2adf9c`): the R64 screen
+   of the context switch, the stack bottom screen of
+   `free_kernel_stack` and the heap-or-static class of a task take a
+   block of the page allocator beside the heap window, the boot stacks
+   and the vmap arena. The first boot on (1) alone panicked on a stack
+   top outside the window.
+5. **The census print of a failure** (`cbb21a962`): eight times in
+   full, then once in five seconds (about one failure a second on the
+   fragmented heap before).
+6. **Eleven unit tests** of the group `page-block`, on the state made
+   for real: every block of the heap that could hold 64 KB is taken
+   through the buddy's own allocation, and the blocks of 64 KB and of a
+   megabyte, the growth, the three free paths, the refused second free
+   and the told-apart pointer are checked against the counts around
+   each step.
+
+The first two defects are ones of availability where the reference
+drops or answers; the third is a deadlock, a hang class. None is a
+memory-corruption defect. The property the round lands: a failed
+allocation is the caller's answer in every context that can reach the
+allocation error path with the interrupts off, and the heap's
+fragmentation no longer decides what the kernel can allocate.
+
+Measured in the soak (the same workload, the kernel of each step): the
+page allocator gave the heap 20795 blocks in the first 155 s of a boot
+(about 134 a second; 29 live, 4.0 MB, at that moment) and 39089 in the
+first 250 s, 4550595 in 42.9 minutes (305 live, 13.5 MB, at the end);
+the nineteen modes of the workload read no error from 60 s to the end
+of that boot, apart from the five reports of `trunc`, which is its own
+check (a store into a page past the end of a cut file raises SIGBUS),
+where the kernel before lost its commands.
+
+**The gate.** Tree `5460dd13b`: builds of the three architectures rc
+0; the minimal rootfs with 2G, 4G and 8G rc 0; the suites x86_64 3719,
+riscv64 3816, aarch64 3545, all passed; the LTP full list 1166 PASS,
+148 FAIL against main's 1167, 147 (send02, alone PASS six times of
+six on each kernel); twelve boots of the OH image at the lock screen
+at 8.0 s. Tier 1: 26 of 26 rows in band on this tree (reclaim 0.00 per
+second, MemFree 1598 MB, TERM 8, REFUSED 0, tick 100 per second, null
+66 against main's 64 ns, clock_gettime 90 against 81, read 390 against
+386, write 70 against 72, nanosleep at the 99th percentile 1.039
+against 1.044 ms); main's board of the same morning has `fork_per_s`
+out of band, the host's noise row. Tier 2, eight pairs in turn: no
+median farther from main's than 8 percent (`p2_ctxsw` 0.155 against
+0.160 us, `p4_fork_exec` 70.41 against 72.15, `p4_fork_exit` 40.64
+against 40.35, `p5a_pipe` 0.300 against 0.320, `p5b_dgram_send` 0.661
+against 0.671, `p6_mkdrmdir` 44.59 against 41.17, `p6_unlink` 12.06
+against 11.64, `p6_write_fsync` 6252 against 6270). Report: "The
+merge gate" of `2026-12-27-heap-blocks-from-the-page-allocator.md`.

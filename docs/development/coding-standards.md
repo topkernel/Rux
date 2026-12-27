@@ -453,6 +453,36 @@ Review for:
 - [ ] Any record typed as file-backed: does the fault find its file
       where the record keeps it, and is every part of a segment that is
       not file data an anonymous record (rule 19)?
+20. A file's size is not an allocation's size. The bytes a path reads
+    out of a file to serve one call are taken in bounded pieces, each
+    fallible, never in one block of the file's size. Incident
+    (2026-12-27, `kernel/src/syscall/process.rs`): exec read the whole
+    program, and then its interpreter, into one allocation, and a buddy
+    block is a power of two, so a program of 538624 bytes needed a
+    whole megabyte of the kernel heap. The heap is a fixed region that
+    nothing in it moves; two minutes into the 72-hour soak it had
+    467 MB free and no block above 256 KB, every exec of the stress
+    program failed, the allocation error path killed the task, and the
+    shell's own commands failed the same way. The image is a row of
+    pieces of at most 32 KB now (`kernel/src/fs/file_image.rs`), as the
+    reference reads a file through the page cache.
+21. A new source of kernel memory is entered in every screen that
+    enumerates where a kernel object may live. Incident (2026-12-27,
+    `kernel/src/arch/unsafe.rs`, the R64 screen of the context switch;
+    `kernel/src/process/task.rs`): with the blocks from the page
+    allocator a kernel stack was no longer always inside the heap
+    window; the screen refused its top, the previous `rsp0` stayed, and
+    the next entry from user mode ran on another stack (a panic two
+    minutes into the first boot on the change). `page_block::holds` is
+    the class the screens take beside the heap window, the boot stacks
+    and the vmap arena. Before a new source lands, the code is read for
+    every comparison of an object's address with the heap's bounds.
+- [ ] Any new reader of a file's content for one call: what is the
+      largest allocation it makes, and is that bound independent of the
+      file's size (rule 20)?
+- [ ] A new source of memory for kernel objects: which screens compare
+      an object's address with the heap's bounds, and does each know the
+      new class (rule 21)?
 
 ## 3. Concurrency and lock discipline
 
@@ -1000,6 +1030,20 @@ Review for:
 - [ ] A path that uses a file's blocks with no lock: counted on the
       inode before it reads the size, and does every change that frees
       the inode's blocks wait for the count under the gate (rule 26)?
+27. A lock that a softirq handler may take is taken with the
+    interrupts of the CPU saved in every context. `irq_exit` runs a
+    softirq inline on a CPU that has had no softirq window for twenty
+    milliseconds, whatever that CPU holds: a plain lock taken there by
+    the interrupted section and again by the softirq waits for itself
+    forever, and the lock word names the waiting CPU. Incident
+    (2026-12-27, `kernel/src/mm/zone.rs`): the zone lock was a plain
+    spinlock until the receive path of the network began to allocate
+    from the page allocator; three boots of the soak ended in
+    `spinlock stuck` on that lock, `locked=0x03` on cpu 2. The
+    reference takes `zone->lock` with `spin_lock_irqsave`.
+- [ ] A lock taken by a softirq handler, or a new path that makes a
+      softirq take one: is it taken with the interrupts saved in every
+      context (rule 27)?
 
 ## 4. Scheduler and task lifecycle
 
@@ -2524,11 +2568,24 @@ Rules:
    built for had completed, a 280-byte node allocated under the page
    cache lock found 0 K free and pid 1 was killed. The band above the
    min watermark (mm/buddy_allocator.rs `heap_in_band`) is the reserve.
+9. An allocation made with the interrupts off is fallible, and its
+   caller answers it: the allocation error path has no task to kill
+   there and panics. Incident (2026-12-27, `kernel/src/net/udp.rs`,
+   `kernel/src/net/unsafe.rs`): the receive path copied every datagram
+   into a `Vec` under the socket table lock, and the queue's ring could
+   grow under the same lock; with the kernel heap out of 64 KB blocks a
+   38 KB datagram ended a boot at 162 s and a 58 KB one the next at
+   210 s. The copy is made before the lock with `try_reserve_exact` and
+   a datagram without memory is dropped; the ring is reserved when the
+   socket is made; `alloc_skb` allocates through the trait method of
+   the global allocator, so its `None` is real.
 
 Review for:
 - [ ] Any errno wrapping that hides a lower-level distinct cause?
 - [ ] Any new slow path: which callers cannot take it, and what do
       they find when it is needed?
+- [ ] Any allocation under a lock taken with the interrupts saved, or
+      in a softirq: fallible, with the caller's answer (rule 9)?
 - [ ] Any new corrective write to suspicious-but-unproven state?
 - [ ] Panic-path changes keep the printer non-sleeping and
       re-entrancy-safe?

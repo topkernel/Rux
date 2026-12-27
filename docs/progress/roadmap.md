@@ -35,7 +35,13 @@ The mainline unsafe collection is complete and machine-enforced.
 3. Ubuntu 24.04: past the glib freeze toward serial login
 4. OH stability bar (user directive 2026-12-24): stress tests and
    monkey tests in the image for at least 72 hours with no panic;
-   every boot reaching the lock screen is the floor under it
+   every boot reaching the lock screen is the floor under it. The
+   first run (2026-12-27, 06:13) lost every boot inside three
+   minutes to the kernel heap: the image of an exec in one block and
+   a UDP datagram copied under the socket table lock. Both are fixed
+   the same day (`docs/test/2026-12-27-exec-image-in-pieces.md`,
+   `docs/test/2026-12-27-heap-blocks-from-the-page-allocator.md`);
+   the run starts again on that kernel, and the clock with it.
 
 ## Previous Phase (2026-11-14): merge day — OH lock screen reached, Ubuntu 24.04 at graphical.target
 

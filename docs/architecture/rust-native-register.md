@@ -1602,3 +1602,72 @@ assertions); the `ftlike` and `diostale` probes of the archive.
 **Guard.** Tier 2's fs rows; LTP ftest01, ftest05, ftest07, dio_read,
 writev03 and the fsync and msync families in the full list; the two
 probes; INV-LOCK-14 and INV-LOCK-15 in `docs/architecture/lock-ordering.md`.
+
+## AA. A kernel heap that does not move keeps its large blocks: the page allocator behind the buddy, the page type as the credential of a free, and the state of the soak made by the allocator itself (irqstack lane, 2026-12-27, evidence-backed)
+
+**Engineering, not translation.** The reference has one page allocator
+for everything: its slab pages and its large kmalloc come from it, and
+it compacts. Rux's kernel heap is a fixed region of one gigabyte under
+a buddy of its own, which no compaction can mend, and which buys the
+heap the band for allocations under a lock (entry Y). The round kept
+that heap and gave the buddy a second source for exactly the class it
+cannot serve, with a free that needs no header:
+
+- *A credential on the frame, not a header before the block.* A block
+  the page allocator gives the heap carries the page type `PageBlock`
+  on its first frame. The free path hands a pointer to the page
+  allocator only when its frame says so, and turns the type back before
+  the block is returned: no byte of the block is spent, a pointer that
+  belongs to nobody is still left alone, and a second free of the same
+  block is refused by the frame itself.
+- *The fast path is untouched.* The heap is asked first (the slab,
+  then the buddy). The page allocator is asked once, for a layout the
+  slab does not take and the heap has no block for, and before the
+  heap's reclaim, which frees page-sized pieces that cannot join into
+  the missing block.
+- *The state of the soak, made by the allocator.* The unit tests do not
+  mock the fragmented heap: they take every block of the heap that could
+  hold 64 KB through the buddy's own allocation, check each row against
+  the counts around it, and give the blocks back. Every row drains the
+  heap again first, because the kernel's own frees give the heap large
+  blocks back while the rows run.
+- *The same credential tells the pointer screens.* The R64 screen of
+  the context switch, the stack bottom screen and the heap-or-static
+  class of a task enumerate the addresses a kernel object may have;
+  `page_block::holds` is the fourth class beside the heap window, the
+  boot stacks and the vmap arena.
+
+**Mechanism.** `kernel/src/mm/page_block.rs`
+(`#![forbid(unsafe_code)]`): `alloc`, `free`, `holds`, `slab_first` and
+the three counts; `kernel/src/mm/buddy_allocator.rs`: the ask in
+`combined_alloc`, the hand-over in `dealloc_direct` and
+`dealloc_untracked`; `kernel/src/mm/page_desc.rs`: `PageType::PageBlock`.
+Tests: `kernel/src/tests/page_block.rs` (eleven rows).
+
+**Measured evidence.**
+- Before: in the 72-hour soak the heap had 122 MB free and no block
+  above 32 KB at 162 s, 218 MB at 210 s; the UDP receive path, which
+  copied every datagram into one block under the socket table lock,
+  panicked both boots (`ALLOCTHROW size=37826` and `57910`,
+  `comm=soak:udp`).
+- After: in the soak the page allocator gave the heap 20795 blocks in
+  the first 155 s of a boot (29 live, 4.0 MB, at that moment), 39089 in
+  the first 250 s and 430038 in the first 642 s (99 live, 4.5 MB): the
+  allocations are short-lived, and each of them was a killed task or a
+  panic on the kernel before.
+- Cost, the merge gate of 2026-12-27 (the landing tree `5460dd13b`
+  against the kernel of main, eight boards of each in turn): Tier 1's
+  26 rows in band, page allocations 1617 against 1496 per second and
+  the page fault rows of pbench equal at 0.010 us (the zone lock now
+  saves the interrupts; a page is not allocated on the fast path of a
+  syscall); `p4_fork_exec` 70.41 against 72.15 us and `p4_fork_exit`
+  40.64 against 40.35 us (the exec image in pieces); `p5b_dgram_send`
+  0.661 against 0.671 us; null 66 against 64 ns, read 390 against
+  386 ns, write 70 against 72 ns. The page allocator is asked only
+  when the heap has no block: 4550595 times in 42.9 minutes of the
+  soak, never in a quiet boot's rows.
+
+**Guard.** The unit tests of the group `page-block`; the `page_blocks`
+line of the census of an allocation failure; the soak; Tier 1's
+allocation rows and Tier 2's `p4_fork_exec`, `p4_fork_exit` and
+`p5b_dgram_send` (the paths that take the zone lock).
