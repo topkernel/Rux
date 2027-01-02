@@ -1044,6 +1044,20 @@ Review for:
 - [ ] A lock taken by a softirq handler, or a new path that makes a
       softirq take one: is it taken with the interrupts saved in every
       context (rule 27)?
+28. A waiter that needs a partner is counted before it waits. A blocking
+    open of a FIFO waited for the other end and counted its own end after it:
+    a reader waited for a writer and the writer for the reader, neither was
+    counted, and both slept for good (LTP pipeio, killed at the time limit of
+    the runner in every scan; 2026-12-27, `kernel/src/fs/fifo.rs`). The
+    reference's `fifo_open` raises its own counters, wakes the partners, and
+    only then waits (`wait_for_partner`) on a counter of the other end, which
+    moves when a partner opens even if it closes again at once. Two sides that
+    each wait for the other publish themselves first, and the wait watches
+    what the partner's arrival changes.
+- [ ] Two waiters that wait for each other's end of something (an open,
+      a connection, a rendezvous): is each counted or published before it
+      waits, and does the wait watch the counter that the partner's arrival
+      moves (rule 28)?
 
 ## 4. Scheduler and task lifecycle
 
@@ -1175,6 +1189,23 @@ Rules:
     every run. A change to the wakeup decision is measured on a pinned
     sender and receiver pair, on LTP starvation, and on the context
     switch and pipe rows of pbench.
+13. A request that makes a task stop for its caller returns when the task
+   has stopped. `PTRACE_ATTACH` of a task that was already stopped queued a
+   stop and returned at once; the task left its stop and stopped for the
+   tracer in its own time, and the next request of the tracer found nothing
+   stopped and answered ESRCH (LTP ptrace08 and ptrace10, 2026-12-27,
+   `kernel/src/process/ptrace.rs`). The reference sets `JOBCTL_TRAP_STOP` and
+   `JOBCTL_TRAPPING`, wakes the task, and returns from `wait_on_bit` once the
+   task is traced. A request on the task is taken by its signal path whatever
+   the mask holds, `ptrace_stop` clears it once the task is stopped and wakes
+   the tracer's queue, and the attach sleeps there; a continue, a fatal
+   signal, the tracer's death or a resume request withdraws it.
+14. A standard signal carries no siginfo: `pending.add` sets a bit. A stop
+   that took the bit away only when `peek_info` found a payload left the
+   SIGSTOP of an attach pending, and after the detach the task went back to
+   its group stop instead of running on (LTP ptrace08, 2026-12-27,
+   `kernel/src/signal.rs`). Consume with `remove` on every path; `peek_info`
+   only supplies the payload.
 
 Review for:
 - [ ] Any path that re-links a task, rewrites a current slot or
@@ -1200,6 +1231,11 @@ Review for:
       wakee cannot influence: measured on a pinned sender and receiver
       pair, on LTP starvation, and on the context switch and pipe rows
       (rule 12)?
+- [ ] A request after which the caller goes on at once with another
+      request on the same task: does the first return only when the task is in
+      the state the second needs (rule 13)?
+- [ ] A pending signal that a path consumes: is the bit removed whatever
+      `peek_info` answers (rule 14)?
 
 ## 5. Syscall and ABI conformance
 
@@ -2447,8 +2483,6 @@ Rules:
       of the checks the reference's (the entry, the descriptor, the
       rest), and does a descriptor opened with O_PATH answer EBADF
       (rule 72)?
-
-
 73. The kernel paths a service of the image opens are part of its
     interface, and which ones it opens is read from the service's own
     code, not from the init jobs alone. The memory manager service of
@@ -2512,6 +2546,16 @@ Rules:
       value that differs from boot to boot (the time of a first call,
       an address) part of its arithmetic, and does the probe print
       where each late wake ended (rule 74)?
+75. A thing that moves takes with it what names it. `mount(2)` with
+    MS_MOVE attached the mount at the new target and registered a row for it,
+    and the row of the old mountpoint stayed: the old path read as mounted and
+    its unmount answered EINVAL (LTP mount06, 2026-12-27,
+    `kernel/src/syscall/file.rs`). The `move_mount` path unregistered the old
+    row; the legacy path did not. An operation that has two entries walks the
+    same steps in both.
+- [ ] An operation with two entries (a legacy and a new request shape, a
+    path and a descriptor form): does each walk every step of the other (rule
+    75)?
 
 ## 6. Error handling and panic discipline
 
@@ -2885,6 +2929,19 @@ Review for:
     expected a zero there (2026-12-19).
 - [ ] A probe that reports a difference: run on the host kernel, and
       is the expected value the reference's (rule 20)?
+21. A kernel thread of the suite hands the processor back to the boot task
+    by parking. The boot task runs only while no kernel thread of the test is
+    runnable, and a thread that waits in a loop of `schedule()` or
+    `yield_cpu()` keeps the processor: the boot task, woken by the thread,
+    never ran, and four rows of the FIFO open test failed in three runs of the
+    suite before the thread parked on a queue the boot task wakes, with a
+    timer of its own as the bound (`kernel/src/tests/fifo_open.rs`,
+    2026-12-27). A thread that must outlive its first action parks
+    (`prepare_to_wait`, `schedule()`), and a bounded loop of a thread is
+    bounded in jiffies, not in calls.
+- [ ] A unit test with a kernel thread that waits for the boot task:
+      does the thread park on a queue the boot task wakes, with a timer as its
+      bound (rule 21)?
 
 ## 10. Build, images, and runtime infrastructure
 

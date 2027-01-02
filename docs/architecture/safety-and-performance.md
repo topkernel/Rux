@@ -8379,3 +8379,63 @@ against 40.35, `p5a_pipe` 0.300 against 0.320, `p5b_dgram_send` 0.661
 against 0.671, `p6_mkdrmdir` 44.59 against 41.17, `p6_unlink` 12.06
 against 11.64, `p6_write_fsync` 6252 against 6270). Report: "The
 merge gate" of `2026-12-27-heap-blocks-from-the-page-allocator.md`.
+
+## A blocking open of a FIFO counts its end first; the debug registers of a
+## traced task; an attach to a stopped task waits for the trace stop; a moved
+## mount takes its row; /proc/[pid]/pagemap (2026-12-27) (ltp-exec lane)
+
+Evidence: LTP pipeio, ptrace08, ptrace09, ptrace10, mount06 and mmap12
+alone on the debug kernels of this tree and of the round before; the
+guest probes `fifoprobe`, `ptraceprobe` and `pagemapprobe`; the unit
+suites of the three architectures (16 rows new, the FIFO rows run once
+without their change); the gate. Report:
+`docs/test/2026-12-27-fifo-open-debug-registers-attach-stop-moved-mount-pagemap.md`.
+
+1. **A waiter that needs a partner is counted before it waits.** A blocking
+   open of a FIFO waited for the other end and counted its own end after it:
+   two blocking opens of one FIFO waited for each other for good (LTP pipeio,
+   killed at the time limit of the runner in every scan), and a writer that
+   did not block found no reader (ENXIO). The reference's `fifo_open` raises
+   its counters, wakes the partners, and then waits for a counter of the other
+   end (`wait_for_partner`), which moves when a partner opens even if it
+   closes again at once. The open here follows that order (`fs/fifo.rs`).
+2. **The debug registers of a traced task are read and written.** The request
+   arms answered EIO past the register set; LTP ptrace09 was broken at its
+   first write of DR0. Eight words on the task hold `u_debugreg[0..8]`; a
+   kernel address is EINVAL, DR7 is decoded without its reserved bits, DR4 and
+   DR5 are EIO (`process/ptrace.rs`). They are not loaded into the processor.
+3. **An attach to a task that is stopped returns once the task is stopped for
+   its tracer.** The attach returned at once and the next request of the
+   tracer answered ESRCH (LTP ptrace08, ptrace10). The reference's
+   `JOBCTL_TRAP_STOP` and `JOBCTL_TRAPPING`: a request on the task is taken by
+   its signal path whatever the mask holds, `ptrace_stop` clears it and wakes
+   the tracer's queue, a continue, a fatal signal, the tracer's death or a
+   resume request withdraws it.
+4. **A moved mount takes its row.** The legacy MS_MOVE path left the row of
+   the old mountpoint in `/proc/mounts`, and its unmount answered EINVAL (LTP
+   mount06).
+5. **`/proc/[pid]/pagemap`** answers the entries of a task under the
+   reference's rules (`pagemap_read`, `mem_lseek`); the frame number is for an
+   opener with CAP_SYS_ADMIN (LTP mmap12).
+
+**Performance.** None of the five changes is on a path a load repeats: the
+FIFO open pays two more atomics, a task carries eight more words and a flag
+for the debug registers and the request, the attach sleeps only for a task
+that was stopped already, the mount row and the pagemap file are off every hot
+path. Tier 1 on two boots taken alone: 24 of the 26 bands pass in both (census 7
+to 8 and 0, tick 100/s, the null syscall 62 ns, context switches 3161 to
+3275/s, 1599 MB free); the two others are rates of what the image does in
+the window, and they take two values on every kernel, the kernel of main
+included. Tier 2, five boards of this kernel against four of the kernel of
+main, the calibration equal on all: the mean of every row is between 0.87
+and 1.15 of the kernel of main, and the six rows that step out of 20 percent
+in single pairs differ by more than that between two boards of one kernel.
+
+**The gate.** Tree `afe14a5cf`. Three builds, the three unit suites (3696,
+3825 and 3554 rows), the regression boot, Tier 1 with 24 of its 26 bands on
+two boots (the two others are rates that take two values on every kernel),
+Tier 2 with nine boards of the two kernels and three of the commits between,
+no row off by more than 15 percent on the mean, the full list with 1171 rows
+passing against 1166 and the row that got worse passing alone twice on each
+kernel, and six boots of the OpenHarmony image without a panic. The report
+has the numbers.

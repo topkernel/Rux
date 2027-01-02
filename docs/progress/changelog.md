@@ -4,6 +4,34 @@ This document records important changes and fixes to the Rux kernel.
 
 ## [Unreleased]
 
+### 2026-12-27: six rows of LTP in one round (LTP pipeio, ptrace08, ptrace09, ptrace10, mount06, mmap12)
+
+Eight commits on main `6f6c55eaf`. Ledger round: "A blocking open of a FIFO
+counts its end first" in `docs/architecture/safety-and-performance.md`.
+Report:
+`docs/test/2026-12-27-fifo-open-debug-registers-attach-stop-moved-mount-pagemap.md`.
+
+- A blocking open of a FIFO counts its end and wakes the partners before it
+  waits for a counter of the other end to move (`fs/fifo.rs`). LTP pipeio
+  passes.
+- The debug registers of a traced task are read and written through
+  `PTRACE_PEEKUSR` and `PTRACE_POKEUSR`, validated as the reference validates
+  them (`process/ptrace.rs`, `process/task.rs`). LTP ptrace09 passes.
+- An attach to a task that is stopped returns once the task is stopped for its
+  tracer (`process/ptrace.rs`, `signal.rs`). LTP ptrace08 and ptrace10 pass.
+- A mount moved with MS_MOVE takes its row of `/proc/mounts` with it
+  (`syscall/file.rs`). LTP mount06 passes.
+- `/proc/[pid]/pagemap` (`fs/procfs/pagemap.rs`). LTP mmap12 passes.
+- The probes `fifoprobe`, `ptraceprobe` and `pagemapprobe` are in the archive
+  (`userspace/probes/probes.tar.gz`).
+- The gate: Three builds, the three unit suites (3696, 3825 and 3554 rows),
+  the regression boot, Tier 1 with 24 of its 26 bands on two boots (the two
+  others are rates that take two values on every kernel), Tier 2 with nine
+  boards of the two kernels and no row off by more than 15 percent on the
+  mean, the full list with 1171 rows passing against 1166 and the row that
+  got worse passing alone twice on each kernel, and six boots of the
+  OpenHarmony image without a panic. The report has the numbers.
+
 ### 2026-12-27: a block the kernel heap has no contiguous room for comes from the page allocator, and the UDP receive path allocates nothing under the socket table lock
 
 Five commits on main `bc473b51c`: `3ba608427` (the blocks),
